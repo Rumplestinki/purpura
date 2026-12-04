@@ -1763,6 +1763,15 @@ mod tests {
     use super::user_resized;
     use eframe::egui;
 
+    pub(super) fn run_ui_once(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        run_ui: impl FnMut(&mut egui::Ui),
+    ) {
+        let mut output = ctx.run_ui(input, run_ui);
+        output.textures_delta.clear();
+    }
+
     fn check(pressed: bool, width: f32, saved: f32) -> bool {
         let ctx = egui::Context::default();
         let mut input = egui::RawInput::default();
@@ -1777,7 +1786,9 @@ mod tests {
             });
         }
         let mut result = false;
-        let _ = ctx.run_ui(input, |ui| result = user_resized(ui.ctx(), width, saved));
+        run_ui_once(&ctx, input, |ui| {
+            result = user_resized(ui.ctx(), width, saved);
+        });
         result
     }
 
