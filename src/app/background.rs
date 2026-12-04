@@ -28,6 +28,7 @@ impl App {
         {
             log::warn!("no se podrá despertar esta ventana desde otra: {e:#}");
         }
+        self.drain_pending_channel_file();
         match tray::Tray::create(self.bridge.clone()) {
             Ok(t) => self.tray = Some(t),
             Err(e) => log::warn!("no se pudo crear el icono de la bandeja: {e:#}"),
@@ -56,14 +57,18 @@ impl App {
         }
     }
 
+    fn drain_pending_channel_file(&mut self) {
+        if let Some(channels) = crate::desktop::take_pending_channel() {
+            log::info!("canal recibido de otra instancia: {channels}");
+            self.enqueue_pending_channels(channels);
+        }
+    }
+
     pub(super) fn handle_desktop(&mut self, cmd: DesktopCmd) {
         match cmd {
             DesktopCmd::Show => {
                 self.pending_show = true;
-                if let Some(channels) = crate::desktop::take_pending_channel() {
-                    log::info!("canal recibido de otra instancia: {channels}");
-                    self.enqueue_pending_channels(channels);
-                }
+                self.drain_pending_channel_file();
             }
             DesktopCmd::Quit => self.pending_quit = true,
             DesktopCmd::OpenLive(login) => {

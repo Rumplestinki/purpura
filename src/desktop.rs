@@ -1,7 +1,11 @@
 //! Integración con el escritorio de Windows: identidad para las notificaciones, inicio con
 //! Windows, una sola instancia (la segunda despierta a la primera) y estado de la batería.
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
@@ -18,10 +22,56 @@ pub const APP_ID: &str = "Purpura.Twitch";
 const APP_NAME: &str = "Purpura";
 const INSTANCE_MUTEX: &str = r"Local\Purpura.Twitch.Instancia";
 const SHOW_EVENT: &str = r"Local\Purpura.Twitch.Mostrar";
-/// Archivo temporal en `data_dir()` para pasar `--channel` de una segunda instancia a la activa.
+/// Archivo clásico en `data_dir()` para compatibilidad si existiera de una versión anterior.
 const PENDING_CHANNEL_FILE: &str = "canal-pendiente.txt";
-/// Tamaño máximo en bytes aceptado para la lista de canales de `canal-pendiente.txt`.
+/// Prefijo de los archivos por petición en `data_dir()` para que dos `--channel` seguidos no se pisen.
+const PENDING_CHANNEL_PREFIX: &str = "canal-pendiente-";
+/// Extensión final de los archivos de canal pendiente ya renombrados de forma atómica.
+const PENDING_CHANNEL_EXT: &str = ".txt";
+/// Tope de bytes al leer un canal pendiente: 6 canales de mosaico (~25 caracteres c/u) con margen de sobra.
 const MAX_PENDING_CHANNEL_BYTES: usize = 512;
+/// Antigüedad máxima aceptada (30 s): cubre arranques lentos y descarta restos de sesiones previas.
+const PENDING_CHANNEL_MAX_AGE: Duration = Duration::from_secs(30);
+
+static PENDING_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_pending_filename(now: SystemTime) -> String {
+    let ms = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PENDING_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{PENDING_CHANNEL_PREFIX}{ms:016}-{}-{seq:04}{PENDING_CHANNEL_EXT}",
+        std::process::id()
+    )
+}
+
+fn is_pending_channel_file(name: &str) -> bool {
+    name == PENDING_CHANNEL_FILE
+        || (name.starts_with(PENDING_CHANNEL_PREFIX) && name.ends_with(PENDING_CHANNEL_EXT))
+}
+
+fn list_pending_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_pending_channel_file))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn remove_pending_file(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("no se pudo borrar {}: {err}", path.display());
+    }
+}
 
 /// Valida uno o varios nombres de canal separados por comas usando `parse_channel`.
 pub fn validate_channel_arg(raw: &str) -> Option<String> {
@@ -36,13 +86,14 @@ pub fn validate_channel_arg(raw: &str) -> Option<String> {
     (!list.is_empty()).then(|| list.join(","))
 }
 
-/// Escribe de forma atómica (`.tmp` + `rename`) los canales validados en `dir`.
+/// Escribe de forma atómica (`.tmp` + `rename`) un archivo único con los canales validados en `dir`.
 pub fn write_pending_channel_in(dir: &Path, raw: &str) -> anyhow::Result<String> {
     let validated =
         validate_channel_arg(raw).context("el argumento --channel no contiene canales válidos")?;
     std::fs::create_dir_all(dir).with_context(|| format!("crear {}", dir.display()))?;
-    let target = dir.join(PENDING_CHANNEL_FILE);
-    let tmp = dir.join(format!("{PENDING_CHANNEL_FILE}.{}.tmp", std::process::id()));
+    let name = next_pending_filename(SystemTime::now());
+    let target = dir.join(&name);
+    let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, validated.as_bytes())
         .with_context(|| format!("escribir {}", tmp.display()))?;
     if let Err(err) = std::fs::rename(&tmp, &target) {
@@ -57,33 +108,89 @@ pub fn write_pending_channel(raw: &str) -> anyhow::Result<String> {
     write_pending_channel_in(&crate::paths::data_dir(), raw)
 }
 
-/// Lee, borra inmediatamente y revalida `canal-pendiente.txt` en `dir`.
-pub fn take_pending_channel_in(dir: &Path) -> Option<String> {
-    let path = dir.join(PENDING_CHANNEL_FILE);
-    let content = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => {
-            log::warn!("no se pudo leer {}: {err}", path.display());
-            if let Err(rm_err) = std::fs::remove_file(&path) {
-                log::warn!("no se pudo borrar {}: {rm_err}", path.display());
-            }
-            return None;
-        }
+fn read_checked_pending(file: File, path: &Path, now: SystemTime) -> (Option<String>, bool) {
+    let Ok(meta) = file.metadata() else {
+        log::warn!("no se pudieron leer los metadatos de {}", path.display());
+        return (None, true);
     };
-    if let Err(err) = std::fs::remove_file(&path) {
-        log::warn!("no se pudo borrar {}: {err}", path.display());
+    if !meta.is_file() {
+        log::warn!(
+            "se ignora {} porque no es un archivo normal",
+            path.display()
+        );
+        return (None, false);
     }
+    if let Ok(modified) = meta.modified()
+        && now.duration_since(modified).unwrap_or(Duration::ZERO) > PENDING_CHANNEL_MAX_AGE
+    {
+        log::warn!(
+            "se descarta {} por superar la antigüedad máxima",
+            path.display()
+        );
+        return (None, true);
+    }
+    let mut buf = Vec::with_capacity(MAX_PENDING_CHANNEL_BYTES + 1);
+    if let Err(err) = file
+        .take((MAX_PENDING_CHANNEL_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        log::warn!("no se pudo leer {}: {err}", path.display());
+        return (None, true);
+    }
+    if buf.len() > MAX_PENDING_CHANNEL_BYTES {
+        log::warn!(
+            "se descarta {} por superar {MAX_PENDING_CHANNEL_BYTES} bytes",
+            path.display()
+        );
+        return (None, true);
+    }
+    let Ok(content) = String::from_utf8(buf) else {
+        log::warn!("contenido no UTF-8 en {} (se descarta)", path.display());
+        return (None, true);
+    };
     match validate_channel_arg(&content) {
-        Some(valid) => Some(valid),
+        Some(valid) => (Some(valid), true),
         None => {
             log::warn!("contenido inválido en {} (se descarta)", path.display());
-            None
+            (None, true)
         }
     }
 }
 
-/// Lee y borra `canal-pendiente.txt` en `data_dir()` si otra instancia dejó canales pendientes.
+fn consume_pending_file(path: &Path, now: SystemTime) -> Option<String> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log::warn!("no se pudo abrir {}: {err}", path.display());
+            remove_pending_file(path);
+            return None;
+        }
+    };
+    let (valid, should_delete) = read_checked_pending(file, path, now);
+    if should_delete {
+        remove_pending_file(path);
+    }
+    valid
+}
+
+/// Lee, borra inmediatamente y revalida los archivos de canal pendiente en `dir` usando `now`.
+pub fn take_pending_channel_in_at(dir: &Path, now: SystemTime) -> Option<String> {
+    let mut combined = Vec::new();
+    for path in list_pending_files(dir) {
+        if let Some(valid) = consume_pending_file(&path, now) {
+            combined.push(valid);
+        }
+    }
+    (!combined.is_empty()).then(|| combined.join(","))
+}
+
+/// Lee, borra inmediatamente y revalida los archivos de canal pendiente en `dir`.
+pub fn take_pending_channel_in(dir: &Path) -> Option<String> {
+    take_pending_channel_in_at(dir, SystemTime::now())
+}
+
+/// Lee y borra los archivos de canal pendiente en `data_dir()` si otra instancia dejó canales.
 pub fn take_pending_channel() -> Option<String> {
     take_pending_channel_in(&crate::paths::data_dir())
 }
@@ -249,5 +356,70 @@ mod tests {
 
         let read = take_pending_channel_in(&tmp.0).expect("debe devolver la lista normalizada");
         assert_eq!(read, "ibai,xqc,auronplay");
+    }
+
+    #[test]
+    fn pending_channel_discards_and_deletes_stale_file() {
+        /// Margen de 1 segundo por encima de `PENDING_CHANNEL_MAX_AGE` para probar la caducidad.
+        const STALE_MARGIN: Duration = Duration::from_secs(1);
+
+        let tmp = TempDir::new("stale");
+        write_pending_channel_in(&tmp.0, "ibai").expect("escribir canal pendiente");
+        let future_now = SystemTime::now() + PENDING_CHANNEL_MAX_AGE + STALE_MARGIN;
+
+        assert_eq!(
+            take_pending_channel_in_at(&tmp.0, future_now),
+            None,
+            "un archivo más viejo que PENDING_CHANNEL_MAX_AGE debe descartarse"
+        );
+        let remaining: Vec<_> = std::fs::read_dir(&tmp.0)
+            .expect("leer carpeta temporal")
+            .flatten()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "el archivo caducado debe borrarse del disco"
+        );
+    }
+
+    #[test]
+    fn pending_channel_discards_and_deletes_oversized_file() {
+        /// Espacios sobrantes para superar `MAX_PENDING_CHANNEL_BYTES` aunque el trim sea corto.
+        const PADDING_SPACES: usize = MAX_PENDING_CHANNEL_BYTES + 16;
+
+        let tmp = TempDir::new("oversized");
+        let payload = format!("ibai{}", " ".repeat(PADDING_SPACES));
+        assert!(payload.len() > MAX_PENDING_CHANNEL_BYTES);
+        let path = tmp.0.join(PENDING_CHANNEL_FILE);
+        std::fs::write(&path, payload).expect("escribir archivo sobredimensionado");
+
+        assert_eq!(
+            take_pending_channel_in_at(&tmp.0, SystemTime::now()),
+            None,
+            "un archivo mayor de MAX_PENDING_CHANNEL_BYTES debe descartarse al leer acotado"
+        );
+        assert!(
+            !path.exists(),
+            "el archivo sobredimensionado debe borrarse del disco"
+        );
+    }
+
+    #[test]
+    fn pending_channel_preserves_two_consecutive_requests_in_order() {
+        let tmp = TempDir::new("two");
+        write_pending_channel_in(&tmp.0, "ibai").expect("primera petición");
+        write_pending_channel_in(&tmp.0, "xqc").expect("segunda petición");
+
+        let read = take_pending_channel_in(&tmp.0)
+            .expect("ambas peticiones consecutivas deben combinarse sin pisarse");
+        assert_eq!(read, "ibai,xqc");
+        let remaining: Vec<_> = std::fs::read_dir(&tmp.0)
+            .expect("leer carpeta temporal")
+            .flatten()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "todos los archivos consumidos deben borrarse"
+        );
     }
 }
