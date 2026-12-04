@@ -1199,7 +1199,7 @@ impl App {
             self.cfg.volume = v;
         }
         if let Some(l) = login {
-            self.cfg.channel_volumes.insert(l, v);
+            self.cfg.set_channel_volume(l, v);
         }
         self.mark_dirty();
     }

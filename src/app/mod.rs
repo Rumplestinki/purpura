@@ -25,7 +25,7 @@ mod widgets;
 
 pub use background::Cmd as DesktopCmd;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -319,6 +319,83 @@ pub const MAX_CHAT_LINES: usize = 1500;
 const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
 /// Intervalo de reposo para sondeos periódicos y cuando la ventana está oculta en la bandeja.
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_secs(5);
+/// Vigencia de los datos de páginas (`streams`, `channel_pages` y `about`) antes de refrescarlos.
+const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
+/// Tope de entradas por caché en memoria de `App` para acotar el crecimiento de RAM.
+const MAX_APP_CACHE_ENTRIES: usize = 300;
+
+/// Registra el instante y orden de inserción de las entradas de una caché `HashMap`
+/// para comprobar su caducidad (`PAGE_DATA_TTL`) y expulsar las más antiguas al superar el tope.
+#[derive(Debug, Default)]
+struct CacheTracker {
+    entries: HashMap<String, (Instant, u64)>,
+    seq: u64,
+}
+
+impl CacheTracker {
+    fn record(&mut self, key: impl Into<String>, now: Instant) {
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key.into(), (now, self.seq));
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn is_stale(&self, key: &str, now: Instant, ttl: Duration) -> bool {
+        self.entries
+            .get(key)
+            .is_none_or(|&(at, _)| now.saturating_duration_since(at) >= ttl)
+    }
+
+    fn evict_excess<V>(
+        &mut self,
+        map: &mut HashMap<String, V>,
+        max: usize,
+        protected: &HashSet<String>,
+    ) -> usize {
+        self.entries.retain(|k, _| map.contains_key(k));
+        let mut evicted = 0;
+        while map.len() > max {
+            let oldest = map
+                .keys()
+                .filter(|k| !protected.contains(k.as_str()))
+                .min_by_key(|k| self.entries.get(k.as_str()).copied())
+                .cloned();
+            let Some(key) = oldest else {
+                break;
+            };
+            map.remove(&key);
+            self.entries.remove(&key);
+            evicted += 1;
+        }
+        evicted
+    }
+}
+
+/// Recoge sin duplicados los identificadores de usuarios cuyo avatar aún no está cacheado.
+fn missing_avatar_ids(
+    live: Option<&[helix::Stream]>,
+    channels: Option<&[helix::FollowedChannel]>,
+    known: &HashSet<String>,
+) -> Vec<String> {
+    let mut missing = HashSet::new();
+    if let Some(streams) = live {
+        for s in streams {
+            if !known.contains(&s.user_id) {
+                missing.insert(s.user_id.clone());
+            }
+        }
+    }
+    if let Some(followed) = channels {
+        for ch in followed {
+            if !known.contains(&ch.broadcaster_id) {
+                missing.insert(ch.broadcaster_id.clone());
+            }
+        }
+    }
+    missing.into_iter().collect()
+}
 
 /// Elige el intervalo de repintado según si la ventana está oculta y si hay vídeo o avisos.
 fn repaint_interval(hidden: bool, has_tiles: bool, has_notices: bool) -> Duration {
@@ -435,6 +512,7 @@ pub struct App {
     pub followed_live: Vec<helix::Stream>,
     pub followed: Vec<helix::FollowedChannel>,
     pub avatars: HashMap<String, String>,
+    avatars_cache: CacheTracker,
     /// Distribución calculada en cada fotograma según el tamaño de la ventana.
     layout: layout::Layout,
     followed_polled: Option<Instant>,
@@ -443,10 +521,13 @@ pub struct App {
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
+    streams_cache: CacheTracker,
     pub search: (String, Loadable<Vec<helix::ChannelResult>>),
     pub channel_pages: HashMap<String, Loadable<ChannelPageData>>,
+    channel_pages_cache: CacheTracker,
     /// Sección «Acerca de» de cada canal (biografía, seguidores, horario…).
     pub about: HashMap<String, Loadable<crate::channel_about::ChannelAbout>>,
+    about_cache: CacheTracker,
     pub stream_info: HashMap<String, helix::Stream>,
     stream_info_polled: Option<Instant>,
 
@@ -461,6 +542,7 @@ pub struct App {
     pub combined_chat_cache: chat_list::CombinedLinesCache,
     pub global_badges: BadgeMap,
     pub channel_badges: HashMap<String, BadgeMap>,
+    channel_badges_cache: CacheTracker,
 
     pub tiles: Vec<Tile>,
     pub focused: usize,
@@ -571,6 +653,7 @@ impl App {
             followed_live: Vec::new(),
             followed: Vec::new(),
             avatars: HashMap::new(),
+            avatars_cache: CacheTracker::default(),
             layout: layout::Layout::compute(
                 1280.0,
                 760.0,
@@ -588,9 +671,12 @@ impl App {
             followed_error: None,
             top_games: Loadable::Idle,
             streams: HashMap::new(),
+            streams_cache: CacheTracker::default(),
             search: (String::new(), Loadable::Idle),
             channel_pages: HashMap::new(),
+            channel_pages_cache: CacheTracker::default(),
             about: HashMap::new(),
+            about_cache: CacheTracker::default(),
             stream_info: HashMap::new(),
             stream_info_polled: None,
             login_state: LoginState::Idle,
@@ -602,6 +688,7 @@ impl App {
             combined_chat_cache: chat_list::CombinedLinesCache::default(),
             global_badges: BadgeMap::new(),
             channel_badges: HashMap::new(),
+            channel_badges_cache: CacheTracker::default(),
             tiles: Vec::new(),
             focused: 0,
             next_tile_id: 1,
@@ -725,8 +812,9 @@ impl App {
         !self.back_stack.is_empty()
     }
 
-    /// Carga los datos que necesita la página al entrar en ella.
+    /// Carga los datos que necesita la página al entrar en ella, refrescándolos si superaron `PAGE_DATA_TTL`.
     fn on_page_enter(&mut self) {
+        let now = Instant::now();
         match self.page.clone() {
             Page::Following => {
                 if self.logged_in()
@@ -742,28 +830,135 @@ impl App {
                     if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
                         self.load_top_games();
                     }
-                    if !self.streams.contains_key("top") {
+                    if self.streams_need_reload("top", now) {
                         self.load_streams("top".into(), None);
                     }
                 }
             }
             Page::Category { id, .. } => {
-                if self.logged_in() && !self.streams.contains_key(&id) {
+                if self.logged_in() && self.streams_need_reload(&id, now) {
                     self.load_streams(id.clone(), Some(id));
                 }
             }
             Page::Channel(login) => {
-                if self.logged_in()
-                    && !matches!(
-                        self.channel_pages.get(&login),
-                        Some(Loadable::Ready(_)) | Some(Loadable::Loading)
-                    )
-                {
-                    self.load_channel_page(login);
+                if self.logged_in() {
+                    self.invalidate_stale_about(&login, now);
+                    if self.channel_page_needs_reload(&login, now) {
+                        self.load_channel_page(login);
+                    }
                 }
             }
-            Page::Search(_) | Page::Watch | Page::Settings => {}
+            Page::Watch => {
+                if self.logged_in()
+                    && let Some(login) = self.focused_chat_login()
+                {
+                    self.invalidate_stale_about(&login, now);
+                }
+            }
+            Page::Search(_) | Page::Settings => {}
         }
+    }
+
+    fn streams_need_reload(&self, key: &str, now: Instant) -> bool {
+        match self.streams.get(key) {
+            Some(Loadable::Loading) => false,
+            Some(Loadable::Ready(_)) => self.streams_cache.is_stale(key, now, PAGE_DATA_TTL),
+            Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
+        }
+    }
+
+    fn channel_page_needs_reload(&self, login: &str, now: Instant) -> bool {
+        match self.channel_pages.get(login) {
+            Some(Loadable::Loading) => false,
+            Some(Loadable::Ready(_)) => {
+                self.channel_pages_cache.is_stale(login, now, PAGE_DATA_TTL)
+            }
+            Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
+        }
+    }
+
+    fn invalidate_stale_about(&mut self, login: &str, now: Instant) {
+        if matches!(self.about.get(login), Some(Loadable::Ready(_)))
+            && self.about_cache.is_stale(login, now, PAGE_DATA_TTL)
+        {
+            self.about.remove(login);
+            self.about_cache.remove(login);
+        }
+    }
+
+    fn protected_avatars(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if let Some(s) = self.session() {
+            protected.insert(s.user_id);
+            protected.insert(s.login.to_lowercase());
+        }
+        for s in &self.followed_live {
+            protected.insert(s.user_id.clone());
+            protected.insert(s.user_login.to_lowercase());
+        }
+        for t in &self.tiles {
+            if let Some(src) = &t.source {
+                protected.insert(src.login().to_lowercase());
+            }
+        }
+        if let Page::Channel(login) = &self.page {
+            protected.insert(login.to_lowercase());
+        }
+        protected
+    }
+
+    fn protected_streams(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        match &self.page {
+            Page::Explore => {
+                protected.insert("top".into());
+            }
+            Page::Category { id, .. } => {
+                protected.insert(id.clone());
+            }
+            _ => {}
+        }
+        protected
+    }
+
+    fn protected_channel_pages(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if let Page::Channel(login) = &self.page {
+            protected.insert(login.clone());
+        }
+        protected
+    }
+
+    fn protected_about(&self) -> HashSet<String> {
+        let mut protected = self.protected_channel_pages();
+        for t in &self.tiles {
+            if let Some(src) = &t.source {
+                protected.insert(src.login().to_lowercase());
+            }
+        }
+        protected
+    }
+
+    fn protected_channel_badges(&self) -> HashSet<String> {
+        let mut protected: HashSet<String> = self.chats.keys().cloned().collect();
+        for t in &self.tiles {
+            if let Some(login) = t.live_login() {
+                protected.insert(login.to_lowercase());
+            }
+        }
+        protected
+    }
+
+    fn insert_avatar(&mut self, key: String, url: String) {
+        let now = Instant::now();
+        self.avatars.insert(key.clone(), url);
+        self.avatars_cache.record(key, now);
+    }
+
+    fn prune_avatars(&mut self) {
+        let protected = self.protected_avatars();
+        self.avatars_cache
+            .evict_excess(&mut self.avatars, MAX_APP_CACHE_ENTRIES, &protected);
     }
 
     // ------------------------------------------------------------ cargas en segundo plano
@@ -781,7 +976,7 @@ impl App {
             self.followed_channels_polled = Some(Instant::now());
         }
         let (b, h) = (self.bridge.clone(), self.helix.clone());
-        let known: Vec<String> = self.avatars.keys().cloned().collect();
+        let known: HashSet<String> = self.avatars.keys().cloned().collect();
         self.bridge.spawn(async move {
             let live = h.followed_streams().await.map_err(|e| format!("{e:#}"));
             let channels = if need_channels {
@@ -795,17 +990,7 @@ impl App {
             } else {
                 None
             };
-            // Avatares que aún no conocemos.
-            let mut ids: Vec<String> = Vec::new();
-            if let Ok(l) = &live {
-                ids.extend(l.iter().map(|s| s.user_id.clone()));
-            }
-            if let Some(c) = &channels {
-                ids.extend(c.iter().map(|c| c.broadcaster_id.clone()));
-            }
-            ids.retain(|id| !known.contains(id));
-            ids.sort();
-            ids.dedup();
+            let ids = missing_avatar_ids(live.as_deref().ok(), channels.as_deref(), &known);
             b.send(Event::Followed { live, channels });
             if !ids.is_empty()
                 && let Ok(users) = h.users_by_id(&ids).await
@@ -828,8 +1013,9 @@ impl App {
         }
         // Marcador vacío para no repetir la petición mientras llega la respuesta.
         for id in &ids {
-            self.avatars.insert(id.clone(), String::new());
+            self.insert_avatar(id.clone(), String::new());
         }
+        self.prune_avatars();
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             match h.users_by_id(&ids).await {
@@ -850,6 +1036,7 @@ impl App {
 
     pub fn load_streams(&mut self, key: String, game_id: Option<String>) {
         self.streams.insert(key.clone(), Loadable::Loading);
+        self.streams_cache.record(key.clone(), Instant::now());
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = h
@@ -882,6 +1069,8 @@ impl App {
 
     pub fn load_channel_page(&mut self, login: String) {
         self.channel_pages.insert(login.clone(), Loadable::Loading);
+        self.channel_pages_cache
+            .record(login.clone(), Instant::now());
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = async {
@@ -1153,7 +1342,7 @@ impl App {
                 }
             }
             Event::ChatHistory(login, lines) => self.insert_history(&login, lines),
-            Event::About(login, result) => self.about_loaded(login, result),
+            Event::About(login, result) => self.handle_about_loaded(login, result),
             Event::TwitchEmotes(login, list) => {
                 if let Some(chat) = self.chats.get_mut(&login) {
                     chat.twitch_emotes = list;
@@ -1172,8 +1361,8 @@ impl App {
                 info,
             } => {
                 if let Some(u) = &info.user {
-                    self.avatars
-                        .insert(u.login.to_lowercase(), u.profile_image_url.clone());
+                    self.insert_avatar(u.login.to_lowercase(), u.profile_image_url.clone());
+                    self.prune_avatars();
                 }
                 let card = self
                     .chats
@@ -1184,32 +1373,14 @@ impl App {
                     card.apply(info);
                 }
             }
-            Event::Users(users) => {
-                for u in users {
-                    self.avatars
-                        .insert(u.id.clone(), u.profile_image_url.clone());
-                    self.avatars
-                        .insert(u.login.to_lowercase(), u.profile_image_url);
-                }
-            }
+            Event::Users(users) => self.handle_users_loaded(users),
             Event::TopGames(r) => {
                 self.top_games = match r {
                     Ok(g) => Loadable::Ready(g),
                     Err(e) => Loadable::Failed(e),
                 }
             }
-            Event::Streams { key, result } => {
-                if let Ok(list) = &result {
-                    self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
-                }
-                self.streams.insert(
-                    key,
-                    match result {
-                        Ok(s) => Loadable::Ready(s),
-                        Err(e) => Loadable::Failed(e),
-                    },
-                );
-            }
+            Event::Streams { key, result } => self.handle_streams_loaded(key, result),
             Event::Search { query, result } => {
                 if self.search.0 == query {
                     self.search.1 = match result {
@@ -1218,19 +1389,7 @@ impl App {
                     };
                 }
             }
-            Event::ChannelPage { login, result } => {
-                if let Ok(data) = &result {
-                    self.avatars
-                        .insert(login.clone(), data.user.profile_image_url.clone());
-                }
-                self.channel_pages.insert(
-                    login,
-                    match result {
-                        Ok(d) => Loadable::Ready(d),
-                        Err(e) => Loadable::Failed(e),
-                    },
-                );
-            }
+            Event::ChannelPage { login, result } => self.handle_channel_page_loaded(login, result),
             Event::StreamInfo { login, stream } => match stream {
                 Some(s) => {
                     self.stream_info.insert(login, s);
@@ -1239,12 +1398,7 @@ impl App {
                     self.stream_info.remove(&login);
                 }
             },
-            Event::Badges { channel, map } => match channel {
-                Some(c) => {
-                    self.channel_badges.insert(c, map);
-                }
-                None => self.global_badges = map,
-            },
+            Event::Badges { channel, map } => self.handle_badges_loaded(channel, map),
             Event::Emotes { channel, map } => match channel {
                 Some(c) => {
                     if let Some(chat) = self.chats.get_mut(&c) {
@@ -1261,6 +1415,84 @@ impl App {
             },
             Event::Chat(ev) => self.handle_chat(ev),
             Event::Player { tile, ev } => self.handle_player(tile, ev),
+        }
+    }
+
+    fn handle_users_loaded(&mut self, users: Vec<helix::User>) {
+        for u in users {
+            self.insert_avatar(u.id, u.profile_image_url.clone());
+            self.insert_avatar(u.login.to_lowercase(), u.profile_image_url);
+        }
+        self.prune_avatars();
+    }
+
+    fn handle_streams_loaded(&mut self, key: String, result: Result<Vec<helix::Stream>, String>) {
+        if let Ok(list) = &result {
+            self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
+        }
+        self.streams.insert(
+            key.clone(),
+            match result {
+                Ok(s) => Loadable::Ready(s),
+                Err(e) => Loadable::Failed(e),
+            },
+        );
+        self.streams_cache.record(key, Instant::now());
+        let protected = self.protected_streams();
+        self.streams_cache
+            .evict_excess(&mut self.streams, MAX_APP_CACHE_ENTRIES, &protected);
+    }
+
+    fn handle_channel_page_loaded(
+        &mut self,
+        login: String,
+        result: Result<ChannelPageData, String>,
+    ) {
+        if let Ok(data) = &result {
+            self.insert_avatar(login.clone(), data.user.profile_image_url.clone());
+            self.prune_avatars();
+        }
+        self.channel_pages.insert(
+            login.clone(),
+            match result {
+                Ok(d) => Loadable::Ready(d),
+                Err(e) => Loadable::Failed(e),
+            },
+        );
+        self.channel_pages_cache.record(login, Instant::now());
+        let protected = self.protected_channel_pages();
+        self.channel_pages_cache.evict_excess(
+            &mut self.channel_pages,
+            MAX_APP_CACHE_ENTRIES,
+            &protected,
+        );
+    }
+
+    fn handle_about_loaded(
+        &mut self,
+        login: String,
+        result: Result<crate::channel_about::ChannelAbout, String>,
+    ) {
+        self.about_loaded(login.clone(), result);
+        self.about_cache.record(login, Instant::now());
+        let protected = self.protected_about();
+        self.about_cache
+            .evict_excess(&mut self.about, MAX_APP_CACHE_ENTRIES, &protected);
+    }
+
+    fn handle_badges_loaded(&mut self, channel: Option<String>, map: BadgeMap) {
+        match channel {
+            Some(c) => {
+                self.channel_badges.insert(c.clone(), map);
+                self.channel_badges_cache.record(c, Instant::now());
+                let protected = self.protected_channel_badges();
+                self.channel_badges_cache.evict_excess(
+                    &mut self.channel_badges,
+                    MAX_APP_CACHE_ENTRIES,
+                    &protected,
+                );
+            }
+            None => self.global_badges = map,
         }
     }
 
@@ -2031,6 +2263,79 @@ mod tests {
         assert_eq!(
             super::repaint_interval(false, false, false),
             super::IDLE_REPAINT_INTERVAL
+        );
+    }
+
+    #[test]
+    fn page_cache_ttl_expires_after_three_minutes() {
+        /// Margen de un segundo antes y después del vencimiento para probar la frontera.
+        const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut tracker = super::CacheTracker::default();
+        assert!(tracker.is_stale("top", t0, super::PAGE_DATA_TTL));
+
+        tracker.record("top", t0);
+        assert!(
+            !tracker.is_stale(
+                "top",
+                t0 + super::PAGE_DATA_TTL - ONE_SECOND,
+                super::PAGE_DATA_TTL
+            ),
+            "antes de PAGE_DATA_TTL los datos siguen vigentes"
+        );
+        assert!(
+            tracker.is_stale("top", t0 + super::PAGE_DATA_TTL, super::PAGE_DATA_TTL),
+            "al alcanzar PAGE_DATA_TTL los datos deben caducar"
+        );
+        assert!(
+            tracker.is_stale(
+                "top",
+                t0 + super::PAGE_DATA_TTL + ONE_SECOND,
+                super::PAGE_DATA_TTL
+            ),
+            "pasado PAGE_DATA_TTL los datos siguen caducados"
+        );
+    }
+
+    #[test]
+    fn cache_eviction_removes_oldest_and_protects_active_keys() {
+        /// Entradas adicionales por encima del tope para forzar expulsión.
+        const EXTRA_ENTRIES: usize = 5;
+        /// Separación temporal artificial entre entradas consecutivas.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+        let total = super::MAX_APP_CACHE_ENTRIES + EXTRA_ENTRIES;
+        for i in 0..total {
+            let key = format!("clave_{i}");
+            let at = t0 + STEP * (i as u32);
+            map.insert(key.clone(), i);
+            tracker.record(key, at);
+        }
+
+        let protected =
+            std::collections::HashSet::from(["clave_0".to_string(), "clave_1".to_string()]);
+        let evicted = tracker.evict_excess(&mut map, super::MAX_APP_CACHE_ENTRIES, &protected);
+
+        assert_eq!(evicted, EXTRA_ENTRIES);
+        assert_eq!(map.len(), super::MAX_APP_CACHE_ENTRIES);
+        assert!(
+            map.contains_key("clave_0") && map.contains_key("clave_1"),
+            "las claves protegidas deben conservarse aunque sean las más antiguas"
+        );
+        for i in 2..(2 + EXTRA_ENTRIES) {
+            let key = format!("clave_{i}");
+            assert!(
+                !map.contains_key(&key),
+                "la entrada más antigua no protegida ({key}) debía expulsarse"
+            );
+        }
+        assert!(
+            map.contains_key(&format!("clave_{}", total - 1)),
+            "la entrada más reciente debe conservarse"
         );
     }
 }

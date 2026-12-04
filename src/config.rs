@@ -29,6 +29,8 @@ pub const DEFAULT_BOTS: &[&str] = &[
 /// Límites del ancho del mini reproductor flotante.
 pub const MINI_MIN_W: f32 = 220.0;
 pub const MINI_MAX_W: f32 = 960.0;
+/// Tope de volúmenes guardados por canal en `config.json` (mismo límite que `vod_positions`).
+pub const MAX_CHANNEL_VOLUMES: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -259,7 +261,14 @@ impl Config {
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
+        trim_channel_volumes(&mut self.channel_volumes);
         self
+    }
+
+    /// Guarda el volumen de un canal manteniendo el mapa dentro de `MAX_CHANNEL_VOLUMES`.
+    pub fn set_channel_volume(&mut self, login: String, volume: f64) {
+        self.channel_volumes.insert(login, volume);
+        trim_channel_volumes(&mut self.channel_volumes);
     }
 
     pub fn clips_dir(&self) -> PathBuf {
@@ -275,6 +284,15 @@ impl Config {
         self.recent_channels.retain(|c| c != &login);
         self.recent_channels.insert(0, login);
         self.recent_channels.truncate(20);
+    }
+}
+
+fn trim_channel_volumes(map: &mut HashMap<String, f64>) {
+    while map.len() > MAX_CHANNEL_VOLUMES {
+        let Some(first) = map.keys().next().cloned() else {
+            break;
+        };
+        map.remove(&first);
     }
 }
 
@@ -442,5 +460,35 @@ mod tests {
         assert_eq!(cfg.preferred_quality, "720p60");
         assert_eq!(cfg.secondary_quality, "480p");
         assert_eq!(cfg.codecs, "h264,h265");
+    }
+
+    #[test]
+    fn channel_volumes_is_capped_on_insert_and_sanitize() {
+        /// Entradas extra por encima del límite para comprobar el recorte.
+        const EXTRA_ENTRIES: usize = 25;
+        /// Volumen de prueba válido dentro del rango permitido.
+        const SAMPLE_VOLUME: f64 = 65.0;
+
+        let mut cfg = Config::default();
+        for i in 0..(MAX_CHANNEL_VOLUMES + EXTRA_ENTRIES) {
+            cfg.set_channel_volume(format!("canal_{i}"), SAMPLE_VOLUME);
+        }
+        assert_eq!(
+            cfg.channel_volumes.len(),
+            MAX_CHANNEL_VOLUMES,
+            "set_channel_volume debe respetar el tope"
+        );
+
+        let mut raw = Config::default();
+        for i in 0..(MAX_CHANNEL_VOLUMES + EXTRA_ENTRIES) {
+            raw.channel_volumes
+                .insert(format!("guardado_{i}"), SAMPLE_VOLUME);
+        }
+        let sanitized = raw.sanitized();
+        assert_eq!(
+            sanitized.channel_volumes.len(),
+            MAX_CHANNEL_VOLUMES,
+            "sanitized debe recortar channel_volumes al tope"
+        );
     }
 }
