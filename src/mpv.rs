@@ -128,7 +128,19 @@ pub enum MpvEvent {
     Closed,
 }
 
+/// Tiempo máximo de espera para una petición IPC síncrona a mpv.
+const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Número máximo de intentos al conectar con la tubería IPC de mpv.
+const IPC_CONNECT_ATTEMPTS: usize = 100;
+/// Pausa entre reintentos de conexión con la tubería IPC de mpv.
+const IPC_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Comprobaciones de salida limpia tras enviar `quit` a mpv antes de forzar el cierre.
+const MPV_EXIT_POLL_ATTEMPTS: usize = 20;
+/// Espera entre comprobaciones de salida limpia de mpv al soltarlo.
+const MPV_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type SharedChild = Arc<Mutex<Option<Child>>>;
 
 /// Canal para enviar órdenes a mpv; se puede clonar y usar desde cualquier tarea.
 #[derive(Clone)]
@@ -140,7 +152,7 @@ pub struct MpvHandle {
 
 /// Proceso de mpv con su canal IPC. Al soltarlo se cierra mpv.
 pub struct Mpv {
-    child: Option<Child>,
+    child: SharedChild,
     handle: MpvHandle,
 }
 
@@ -203,8 +215,9 @@ impl Mpv {
 
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let pending: Pending = Arc::default();
+        let shared_child: SharedChild = Arc::new(Mutex::new(Some(child)));
         let mpv = Self {
-            child: Some(child),
+            child: Arc::clone(&shared_child),
             handle: MpvHandle {
                 tx,
                 pending: pending.clone(),
@@ -214,7 +227,13 @@ impl Mpv {
         for (i, prop) in OBSERVED.iter().enumerate() {
             mpv.send(json!({ "command": ["observe_property", i + 1, prop] }));
         }
-        rt.spawn(run_ipc(pipe_name, rx, pending, Arc::new(on_event)));
+        rt.spawn(run_ipc(
+            pipe_name,
+            rx,
+            pending,
+            shared_child,
+            Arc::new(on_event),
+        ));
         Ok(mpv)
     }
 
@@ -223,7 +242,10 @@ impl Mpv {
     }
 
     pub fn is_running(&mut self) -> bool {
-        match self.child.as_mut() {
+        let Ok(mut guard) = self.child.lock() else {
+            return false;
+        };
+        match guard.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
             None => false,
         }
@@ -244,19 +266,39 @@ impl MpvHandle {
         self.command(json!(["set_property", prop, value.into()]));
     }
 
+    fn remove_pending(&self, id: u64) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&id);
+        }
+    }
+
     /// Ejecuta un comando y espera su respuesta.
     pub async fn request(&self, args: Value) -> anyhow::Result<Value> {
+        self.request_with_timeout(args, IPC_REQUEST_TIMEOUT).await
+    }
+
+    async fn request_with_timeout(&self, args: Value, timeout: Duration) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, tx);
         }
-        self.send(json!({ "command": args, "request_id": id }));
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        let msg = json!({ "command": args, "request_id": id });
+        if self.tx.send(msg.to_string()).is_err() {
+            self.remove_pending(id);
+            bail!("mpv cerró la conexión");
+        }
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => bail!("mpv: {e}"),
-            Ok(Err(_)) => bail!("mpv cerró la conexión"),
-            Err(_) => bail!("mpv no respondió"),
+            Ok(Err(_)) => {
+                self.remove_pending(id);
+                bail!("mpv cerró la conexión")
+            }
+            Err(_) => {
+                self.remove_pending(id);
+                bail!("mpv no respondió")
+            }
         }
     }
 
@@ -296,14 +338,15 @@ impl MpvHandle {
 impl Drop for Mpv {
     fn drop(&mut self) {
         self.command(json!(["quit"]));
-        if let Some(mut child) = self.child.take() {
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
             // Damos un momento a mpv para cerrar limpio (borra su caché en disco) y luego forzamos.
             std::thread::spawn(move || {
-                for _ in 0..20 {
+                for _ in 0..MPV_EXIT_POLL_ATTEMPTS {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(MPV_EXIT_POLL_INTERVAL);
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -413,41 +456,104 @@ fn lists_option(listing: &str, name: &str) -> bool {
         .any(|l| l.split_whitespace().next() == Some(name))
 }
 
-async fn connect(pipe: &str) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    let mut last_err = None;
-    for _ in 0..100 {
-        match ClientOptions::new().open(pipe) {
-            Ok(client) => return Ok(client),
-            Err(err) => last_err = Some(err),
+/// Vacía las peticiones pendientes al soltar el guardia para despertar a quien espera.
+struct ClearPendingOnDrop(Pending);
+
+impl Drop for ClearPendingOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.clear();
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Estado del proceso hijo de mpv consultado entre reintentos de conexión IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildExit {
+    Running,
+    Exited(Option<i32>),
+    Stopped,
+}
+
+fn check_child_exit(child: &SharedChild) -> ChildExit {
+    let Ok(mut guard) = child.lock() else {
+        return ChildExit::Running;
+    };
+    let Some(proc) = guard.as_mut() else {
+        return ChildExit::Stopped;
+    };
+    match proc.try_wait() {
+        Ok(Some(status)) => ChildExit::Exited(status.code()),
+        Ok(None) | Err(_) => ChildExit::Running,
+    }
+}
+
+fn mpv_exited_error(code: Option<i32>) -> anyhow::Error {
+    match code {
+        Some(c) => anyhow!("mpv terminó antes de abrir el canal IPC (código {c})"),
+        None => anyhow!("mpv terminó antes de abrir el canal IPC"),
+    }
+}
+
+async fn connect_with<T, E>(
+    attempts: usize,
+    delay: Duration,
+    mut try_open: impl FnMut() -> Result<T, E>,
+    mut check_exit: impl FnMut() -> ChildExit,
+) -> anyhow::Result<T>
+where
+    E: std::fmt::Display,
+{
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match try_open() {
+            Ok(client) => return Ok(client),
+            Err(err) => last_err = Some(err.to_string()),
+        }
+        match check_exit() {
+            ChildExit::Exited(code) => return Err(mpv_exited_error(code)),
+            ChildExit::Stopped => bail!("mpv se cerró durante la conexión IPC"),
+            ChildExit::Running => {}
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(delay).await;
+        }
     }
     Err(anyhow!(
         "no se pudo conectar con mpv ({})",
-        last_err.map(|e| e.to_string()).unwrap_or_default()
+        last_err.unwrap_or_default()
     ))
 }
 
-async fn run_ipc(
-    pipe: String,
+async fn connect(
+    pipe: &str,
+    child: &SharedChild,
+) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    connect_with(
+        IPC_CONNECT_ATTEMPTS,
+        IPC_CONNECT_RETRY_DELAY,
+        || ClientOptions::new().open(pipe),
+        || check_child_exit(child),
+    )
+    .await
+}
+
+async fn drive_ipc<R, W>(
+    reader: R,
+    mut writer: W,
     mut rx: mpsc::UnboundedReceiver<String>,
     pending: Pending,
     on_event: Arc<dyn Fn(MpvEvent) + Send + Sync>,
-) {
-    let client = match connect(&pipe).await {
-        Ok(c) => c,
-        Err(err) => {
-            log::warn!("{err:#}");
-            on_event(MpvEvent::Closed);
-            return;
-        }
-    };
-    let (reader, mut writer) = tokio::io::split(client);
-
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let clear = ClearPendingOnDrop(Arc::clone(&pending));
     let writer_task = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if writer.write_all(line.as_bytes()).await.is_err()
                 || writer.write_all(b"\n").await.is_err()
+                || writer.flush().await.is_err()
             {
                 break;
             }
@@ -464,7 +570,29 @@ async fn run_ipc(
         }
     }
     writer_task.abort();
+    drop(clear);
     on_event(MpvEvent::Closed);
+}
+
+async fn run_ipc(
+    pipe: String,
+    rx: mpsc::UnboundedReceiver<String>,
+    pending: Pending,
+    child: SharedChild,
+    on_event: Arc<dyn Fn(MpvEvent) + Send + Sync>,
+) {
+    let clear = ClearPendingOnDrop(Arc::clone(&pending));
+    let client = match connect(&pipe, &child).await {
+        Ok(c) => c,
+        Err(err) => {
+            log::warn!("{err:#}");
+            drop(clear);
+            on_event(MpvEvent::Closed);
+            return;
+        }
+    };
+    let (reader, writer) = tokio::io::split(client);
+    drive_ipc(reader, writer, rx, pending, on_event).await;
 }
 
 /// Traduce un mensaje JSON de mpv a un evento (o resuelve una petición pendiente).
@@ -723,5 +851,131 @@ mod tests {
         assert!(use_no_media_controls(Some(true)));
         assert!(!use_no_media_controls(Some(false)));
         assert!(!use_no_media_controls(None));
+    }
+
+    #[tokio::test]
+    async fn request_timeout_clears_pending_entry() {
+        /// Espera corta para provocar timeout rápido en el test sin bloquear.
+        const SHORT_TIMEOUT: Duration = Duration::from_millis(20);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::default();
+        let handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+
+        let err = handle
+            .request_with_timeout(json!(["get_property", "pause"]), SHORT_TIMEOUT)
+            .await
+            .expect_err("la petición sin respuesta debe agotar la espera");
+        assert!(err.to_string().contains("no respondió"), "{err}");
+        assert!(
+            pending.lock().expect("bloqueo de pending").is_empty(),
+            "al expirar la espera debe limpiarse la clave en pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_send_failure_clears_pending_immediately() {
+        /// Límite holgado para confirmar que falla al instante sin esperar 10 s.
+        const FAST_LIMIT: Duration = Duration::from_millis(250);
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let pending: Pending = Arc::default();
+        let handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+
+        let res =
+            tokio::time::timeout(FAST_LIMIT, handle.request(json!(["get_property", "pause"])))
+                .await
+                .expect("no debe agotar la espera si el canal de envío está cerrado");
+        assert!(res.is_err(), "debe devolver error al fallar el envío");
+        assert!(
+            pending.lock().expect("bloqueo de pending").is_empty(),
+            "al fallar el envío debe limpiarse la clave en pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_ipc_wakes_pending_requests_immediately() {
+        /// Capacidad mínima del par dúplex simulado en memoria.
+        const DUPLEX_BUF: usize = 256;
+        /// Límite holgado para comprobar que despierta enseguida y no espera 10 s.
+        const WAKE_LIMIT: Duration = Duration::from_millis(400);
+
+        let (client, server) = tokio::io::duplex(DUPLEX_BUF);
+        let (reader, writer) = tokio::io::split(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::default();
+        let handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_flag = Arc::clone(&closed);
+        let ipc_task = tokio::spawn(drive_ipc(
+            reader,
+            writer,
+            rx,
+            Arc::clone(&pending),
+            Arc::new(move |ev| {
+                if matches!(ev, MpvEvent::Closed) {
+                    closed_flag.store(true, Ordering::SeqCst);
+                }
+            }),
+        ));
+
+        let req_task =
+            tokio::spawn(
+                async move { handle.request(json!(["get_property", "mpv-version"])).await },
+            );
+        tokio::task::yield_now().await;
+        drop(server);
+
+        let result = tokio::time::timeout(WAKE_LIMIT, req_task)
+            .await
+            .expect("el cierre de IPC debe despertar la petición al instante")
+            .expect("la tarea de petición no debe entrar en pánico");
+        assert!(result.is_err(), "la petición debe fallar al cerrarse IPC");
+        ipc_task.await.expect("la tarea IPC debe terminar");
+        assert!(pending.lock().expect("bloqueo de pending").is_empty());
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn connect_stops_immediately_when_child_already_exited() {
+        /// Código de salida simulado de un proceso mpv que falla al arrancar.
+        const EXIT_CODE: i32 = 42;
+        /// Espera máxima holgada para verificar que no agota los 10 s de reintentos.
+        const FAST_FAIL_LIMIT: Duration = Duration::from_millis(400);
+        /// Número de intentos esperado antes de abortar al detectar la salida.
+        const EXPECTED_ATTEMPTS: usize = 1;
+
+        let mut tries = 0usize;
+        let err = tokio::time::timeout(
+            FAST_FAIL_LIMIT,
+            connect_with(
+                IPC_CONNECT_ATTEMPTS,
+                IPC_CONNECT_RETRY_DELAY,
+                || -> Result<(), &'static str> {
+                    tries += 1;
+                    Err("tubería inexistente")
+                },
+                || ChildExit::Exited(Some(EXIT_CODE)),
+            ),
+        )
+        .await
+        .expect("connect no debe agotar los reintentos si mpv ya salió")
+        .expect_err("connect debe devolver error cuando mpv termina");
+        assert_eq!(tries, EXPECTED_ATTEMPTS);
+        assert!(
+            err.to_string().contains(&EXIT_CODE.to_string()),
+            "el error debe incluir el código de salida: {err}"
+        );
     }
 }

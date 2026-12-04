@@ -331,6 +331,8 @@ const MAX_APP_CACHE_ENTRIES: usize = 300;
 const AVATAR_KEYS_PER_USER: usize = 2;
 /// Margen extra en `avatars` para páginas de exploración, categorías, búsquedas y canales.
 const AVATAR_CACHE_EXTRA_MARGIN: usize = 500;
+/// Espera máxima al cerrar la app para que los `quit` lleguen a mpv y borre su caché en disco.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(400);
 /// Tope de URLs de avatares en memoria: cubre todos los canales seguidos (id + login) y margen.
 const MAX_AVATAR_CACHE_ENTRIES: usize =
     crate::helix::MAX_FOLLOWED_CHANNELS * AVATAR_KEYS_PER_USER + AVATAR_CACHE_EXTRA_MARGIN;
@@ -2058,7 +2060,7 @@ impl eframe::App for App {
         self.save_config();
         self.tiles.clear();
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_background();
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }
 

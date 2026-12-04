@@ -316,7 +316,9 @@ impl Drop for Tile {
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
-        self.mpv = None;
+        // Soltamos mpv primero para enviar `quit` antes de destruir la ventana hija,
+        // sin esperar en el hilo de la interfaz (el Job Object evita procesos huérfanos).
+        drop(self.mpv.take());
         win::destroy(self.host);
     }
 }
