@@ -1,5 +1,7 @@
 //! Cliente de la API oficial Helix de Twitch (https://dev.twitch.tv/docs/api/).
 
+use std::sync::Arc;
+
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -271,17 +273,28 @@ struct Pagination {
 pub struct Helix {
     http: reqwest::Client,
     store: SessionStore,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Helix {
     pub fn new(http: reqwest::Client, store: SessionStore) -> Self {
-        Self { http, store }
+        Self {
+            http,
+            store,
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     fn session(&self) -> anyhow::Result<auth::Session> {
         self.store
             .get()
             .ok_or_else(|| anyhow!("inicia sesión para usar esta función"))
+    }
+
+    fn session_with_version(&self) -> anyhow::Result<(auth::Session, u64)> {
+        let (session, version) = self.store.snapshot();
+        let session = session.ok_or_else(|| anyhow!("inicia sesión para usar esta función"))?;
+        Ok((session, version))
     }
 
     /// Envía una petición con el token actual; si Twitch responde 401, renueva el token una
@@ -295,7 +308,7 @@ impl Helix {
     ) -> anyhow::Result<reqwest::Response> {
         let mut retried = false;
         loop {
-            let session = self.session()?;
+            let (session, version) = self.session_with_version()?;
             let mut req = self
                 .http
                 .request(method.clone(), format!("{BASE}{path}"))
@@ -308,8 +321,9 @@ impl Helix {
             let resp = req.send().await.with_context(|| format!("Helix {path}"))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
                 retried = true;
-                self.refresh_session(&session).await?;
-                continue;
+                if self.refresh_session(&session, version).await? {
+                    continue;
+                }
             }
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -332,23 +346,49 @@ impl Helix {
         }
     }
 
-    async fn refresh_session(&self, session: &auth::Session) -> anyhow::Result<()> {
-        let Some(refresh_token) = session.refresh_token.as_deref() else {
-            self.store.set(None);
-            bail!("la sesión caducó; vuelve a iniciar sesión");
-        };
-        match auth::refresh(&self.http, &session.client_id, refresh_token).await {
-            Ok(tokens) => {
-                let new = auth::session_from_tokens(&self.http, &session.client_id, tokens).await?;
-                log::info!("token renovado para {}", new.login);
-                self.store.set(Some(new));
-                Ok(())
-            }
-            Err(err) => {
-                self.store.set(None);
-                Err(err.context("la sesión caducó; vuelve a iniciar sesión"))
-            }
-        }
+    async fn refresh_session(
+        &self,
+        session: &auth::Session,
+        seen_version: u64,
+    ) -> anyhow::Result<bool> {
+        refresh_single_flight(
+            &self.store,
+            &self.refresh_lock,
+            session,
+            seen_version,
+            |client_id, refresh_token| {
+                let http = self.http.clone();
+                let client_id = client_id.to_string();
+                let refresh_token = refresh_token.to_string();
+                let prev = session.clone();
+                async move {
+                    let tokens = auth::refresh(&http, &client_id, &refresh_token).await?;
+                    let new = match auth::validate(&http, &tokens.access_token).await {
+                        Ok(info) => auth::Session {
+                            client_id,
+                            access_token: tokens.access_token,
+                            refresh_token: tokens.refresh_token.or(prev.refresh_token),
+                            login: info.login,
+                            user_id: info.user_id,
+                            scopes: info.scopes,
+                        },
+                        Err(err) if err.is_invalid() => return Err(err),
+                        Err(err) => {
+                            log::warn!(
+                                "token renovado, pero falló /validate ({err}); se conserva el nuevo token"
+                            );
+                            auth::Session {
+                                access_token: tokens.access_token,
+                                refresh_token: tokens.refresh_token.or(prev.refresh_token),
+                                ..prev
+                            }
+                        }
+                    };
+                    Ok(new)
+                }
+            },
+        )
+        .await
     }
 
     async fn get_page<T: DeserializeOwned>(
@@ -742,6 +782,45 @@ impl Helix {
     }
 }
 
+/// Coordina el refresco de token para que varios 401 simultáneos disparen como mucho un
+/// único refresco. Devuelve `Ok(true)` si la sesión en `store` quedó renovada (por esta
+/// tarea o por otra anterior) y conviene reintentar la petición.
+async fn refresh_single_flight<F, Fut>(
+    store: &SessionStore,
+    lock: &tokio::sync::Mutex<()>,
+    session: &auth::Session,
+    seen_version: u64,
+    do_refresh: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&str, &str) -> Fut,
+    Fut: std::future::Future<Output = Result<auth::Session, auth::AuthError>>,
+{
+    let _guard = lock.lock().await;
+    if store.version() != seen_version {
+        if store.get().is_some() {
+            return Ok(true);
+        }
+        bail!("la sesión caducó; vuelve a iniciar sesión");
+    }
+    let Some(refresh_token) = session.refresh_token.as_deref() else {
+        store.set(None);
+        bail!("la sesión caducó; vuelve a iniciar sesión");
+    };
+    match do_refresh(&session.client_id, refresh_token).await {
+        Ok(new) => {
+            log::info!("token renovado para {}", new.login);
+            store.set(Some(new));
+            Ok(true)
+        }
+        Err(err) if err.is_invalid() => {
+            store.set(None);
+            Err(anyhow::Error::new(err).context("la sesión caducó; vuelve a iniciar sesión"))
+        }
+        Err(err) => Err(anyhow::Error::new(err).context("no se pudo renovar la sesión")),
+    }
+}
+
 /// Tiempo transcurrido desde `started_at` (RFC 3339) en formato "2 h 05 min".
 /// Duración de Twitch («6h18m15s», «45m2s», «59s») en segundos.
 pub fn parse_duration(text: &str) -> Option<f64> {
@@ -891,5 +970,124 @@ mod tests {
                 .expect("json");
         assert_eq!(p.data.len(), 1);
         assert!(p.pagination.cursor.is_none());
+    }
+
+    fn test_session(access: &str, refresh: Option<&str>) -> auth::Session {
+        auth::Session {
+            client_id: "client-1".into(),
+            access_token: access.into(),
+            refresh_token: refresh.map(str::to_string),
+            login: "tester".into(),
+            user_id: "1".into(),
+            scopes: vec!["chat:read".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_401_triggers_single_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let initial = test_session("expired-token", Some("refresh-1"));
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = store.version();
+
+        let run = |store: SessionStore,
+                   lock: Arc<tokio::sync::Mutex<()>>,
+                   calls: Arc<AtomicUsize>,
+                   session: auth::Session| async move {
+            refresh_single_flight(&store, &lock, &session, seen, |_cid, _rt| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(test_session("fresh-token", Some("refresh-2")))
+                }
+            })
+            .await
+        };
+
+        let t1 = tokio::spawn(run(
+            store.clone(),
+            lock.clone(),
+            calls.clone(),
+            initial.clone(),
+        ));
+        let t2 = tokio::spawn(run(store.clone(), lock.clone(), calls.clone(), initial));
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert!(r1.expect("tarea 1").expect("refresco 1"));
+        assert!(r2.expect("tarea 2").expect("refresco 2"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.get().expect("sesión renovada").access_token,
+            "fresh-token"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_error_preserves_session() {
+        let initial = test_session("token-1", Some("refresh-1"));
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+
+        let res = refresh_single_flight(&store, &lock, &initial, seen, |_cid, _rt| async {
+            Err(auth::AuthError::new(
+                auth::AuthErrorKind::Unchecked,
+                "HTTP 503 Service Unavailable",
+            ))
+        })
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(store.get(), Some(initial));
+        assert_eq!(store.version(), seen);
+    }
+
+    #[tokio::test]
+    async fn invalid_refresh_error_clears_session_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let initial = test_session("token-1", Some("refresh-revoked"));
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = store.version();
+
+        let run = |store: SessionStore,
+                   lock: Arc<tokio::sync::Mutex<()>>,
+                   calls: Arc<AtomicUsize>,
+                   session: auth::Session| async move {
+            refresh_single_flight(&store, &lock, &session, seen, |_cid, _rt| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(auth::AuthError::new(
+                        auth::AuthErrorKind::Invalid,
+                        "HTTP 400 Invalid refresh token",
+                    ))
+                }
+            })
+            .await
+        };
+
+        let t1 = tokio::spawn(run(
+            store.clone(),
+            lock.clone(),
+            calls.clone(),
+            initial.clone(),
+        ));
+        let t2 = tokio::spawn(run(store.clone(), lock.clone(), calls.clone(), initial));
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert!(r1.expect("tarea 1").is_err());
+        assert!(r2.expect("tarea 2").is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(store.get().is_none());
     }
 }
