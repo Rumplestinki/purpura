@@ -742,7 +742,7 @@ fn mode_tags(ui: &mut egui::Ui, modes: &[(String, String)]) {
         );
     widgets::tag(
         ui,
-        &format!("⚙ {}", modes.len()),
+        &format!("🔒 {}", modes.len()),
         style::TEXT_DIM,
         style::panel_hi(),
     )
