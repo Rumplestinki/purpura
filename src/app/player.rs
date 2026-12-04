@@ -1,4 +1,4 @@
-//! Reproductores: cada "tile" es un mpv incrustado en una ventana hija. Hasta 4 en mosaico.
+//! Reproductores: cada "tile" es un mpv incrustado en una ventana hija. Hasta 6 en mosaico.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -732,8 +732,12 @@ impl App {
         }
         if self.tiles.is_empty() {
             self.focused = 0;
-            if self.fullscreen || self.pip.is_some() {
-                self.fullscreen = false;
+            let ctx = self.bridge.ctx.clone();
+            if self.fullscreen {
+                self.toggle_fullscreen(&ctx);
+            }
+            if self.pip.is_some() {
+                self.toggle_pip(&ctx);
             }
             if self.page == Page::Watch {
                 self.go_back();
@@ -1653,7 +1657,7 @@ impl App {
                     {
                         go_channel = true;
                     }
-                    // El directo ya lo indican el aro rojo del avatar y «EN VIVO» en la barra.
+                    // El directo ya lo indican el aro rojo del avatar y «EN DIRECTO» en la barra.
                     match &source {
                         Some(Source::Vod { .. }) => {
                             widgets::tag(ui, "VÍDEO", style::TEXT, style::panel_hi());

@@ -47,7 +47,7 @@ fn timeline(p: &Props, live: bool) -> (f64, f64, f64) {
 struct Bar {
     idx: usize,
     /// Hay algo reproduciéndose (o a punto). Sin vídeo (desconectado, error) sólo quedan
-    /// los botones de distribución: ni «EN VIVO», ni tiempo, ni calidad.
+    /// los botones de distribución: ni «EN DIRECTO», ni tiempo, ni calidad.
     active: bool,
     props: Props,
     live: bool,
@@ -225,7 +225,7 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mu
         let behind = (hi - pos).max(0.0);
         let at_live = hi <= 0.0 || behind < 6.0;
         let txt = if at_live {
-            RichText::new("● EN VIVO").color(style::LIVE)
+            RichText::new("● EN DIRECTO").color(style::LIVE)
         } else {
             RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
         };

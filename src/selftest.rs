@@ -184,7 +184,8 @@ async fn run_async(rt: tokio::runtime::Handle, channel: Option<String>) -> usize
         let res = chat_check(&rt, login).await;
         r.check("Chat IRC (anónimo)", res, |c| {
             format!(
-                "room-id {}, unido en {} ms, primer mensaje a los {}, {} mensajes en 15 s,                  retraso de entrega mediano {} ms; ejemplo: {}",
+                "room-id {}, unido en {} ms, primer mensaje a los {}, {} mensajes en 15 s, \
+                 retraso de entrega mediano {} ms; ejemplo: {}",
                 c.room,
                 c.joined_ms,
                 c.first_ms.map_or("—".into(), |ms| format!("{ms} ms")),

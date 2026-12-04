@@ -205,7 +205,7 @@ pub(super) fn parse_command(cmd: &str) -> ChatCommand {
         }),
         "shield" => ChatCommand::Mod(Moderation::Shield(true)),
         "shieldoff" => ChatCommand::Mod(Moderation::Shield(false)),
-        _ => ChatCommand::Error("Comando desconocido. Escribe /help.".into()),
+        _ => ChatCommand::Error("Comando desconocido. Escribe /ayuda.".into()),
     }
 }
 

@@ -107,6 +107,7 @@ impl App {
         if self.pip.is_some() {
             self.toggle_pip(ctx);
         }
+        self.flush_settings_list_drafts(ctx);
         self.save_positions_on_exit();
         self.park_players();
         self.chat_window = false;
