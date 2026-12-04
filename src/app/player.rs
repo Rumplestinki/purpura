@@ -300,14 +300,12 @@ impl App {
         }
     }
 
-    fn spawn_mpv(
+    fn build_mpv_options(
         &self,
         host: RawHwnd,
-        id: u64,
-        props: Arc<Mutex<Props>>,
         muted: bool,
         slot: usize,
-    ) -> Result<Mpv, String> {
+    ) -> Result<MpvOptions, String> {
         let exe = self
             .tools
             .mpv
@@ -318,8 +316,9 @@ impl App {
             .input_conf
             .clone()
             .ok_or("No se pudo preparar la configuración de mpv.")?;
-        let no_media_controls = self.media.is_some() && crate::mpv::supports_media_controls(&exe);
-        let opts = MpvOptions {
+        let no_media_controls = self.media.is_some()
+            && crate::mpv::use_no_media_controls(self.tools.mpv_media_controls);
+        Ok(MpvOptions {
             exe,
             wid: Some(host),
             volume: self.cfg.volume,
@@ -332,7 +331,18 @@ impl App {
                 .map(|_| crate::paths::logs_dir().join(format!("mpv-{slot}.log"))),
             // Con nuestra sesión de medios activa, la de mpv sobraría (saldrían dos).
             no_media_controls,
-        };
+        })
+    }
+
+    fn spawn_mpv(
+        &self,
+        host: RawHwnd,
+        id: u64,
+        props: Arc<Mutex<Props>>,
+        muted: bool,
+        slot: usize,
+    ) -> Result<Mpv, String> {
+        let opts = self.build_mpv_options(host, muted, slot)?;
         let bridge = self.bridge.clone();
         let repaint = self.bridge.clone();
         Mpv::spawn(&self.bridge.rt, &opts, move |ev| match ev {

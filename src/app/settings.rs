@@ -798,8 +798,7 @@ impl App {
             );
         });
         if redetect {
-            self.tools.streamlink = crate::streamlink::find_streamlink(&self.cfg.streamlink_path);
-            self.tools.mpv = crate::streamlink::find_mpv(&self.cfg.mpv_path);
+            self.redetect_tools();
         }
         if changed {
             self.mark_dirty();

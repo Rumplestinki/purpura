@@ -319,18 +319,16 @@ fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
     args
 }
 
+/// Decide si se incluye `--media-controls=no` según el resultado de la detección en segundo plano.
+/// Sólo se pasa cuando se confirmó soporte (`Some(true)`) para no romper versiones antiguas de mpv.
+pub fn use_no_media_controls(supported: Option<bool>) -> bool {
+    matches!(supported, Some(true))
+}
+
 /// ¿Admite este mpv `--media-controls`? (desde 0.40; con un mpv más antiguo pasar la opción
-/// impediría que arrancase). Se consulta una vez por ejecutable con `--list-options`.
+/// impediría que arrancase). Se consulta en segundo plano con `--list-options`.
 pub fn supports_media_controls(exe: &std::path::Path) -> bool {
-    static CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = cache.get_or_insert_with(HashMap::new);
-    if let Some(&known) = map.get(exe) {
-        return known;
-    }
-    let found = list_options(exe).is_some_and(|out| lists_option(&out, "--media-controls"));
-    map.insert(exe.to_path_buf(), found);
-    found
+    list_options(exe).is_some_and(|out| lists_option(&out, "--media-controls"))
 }
 
 fn list_options(exe: &std::path::Path) -> Option<String> {
@@ -591,5 +589,12 @@ mod tests {
         let err = next_pipe_name_with(|_| bail!("fallo simulado de CSPRNG"))
             .expect_err("debe fallar si BCryptGenRandom falla");
         assert!(err.to_string().contains("fallo simulado"));
+    }
+
+    #[test]
+    fn media_controls_option_only_enabled_when_confirmed_supported() {
+        assert!(use_no_media_controls(Some(true)));
+        assert!(!use_no_media_controls(Some(false)));
+        assert!(!use_no_media_controls(None));
     }
 }

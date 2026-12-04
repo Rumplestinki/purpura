@@ -148,6 +148,11 @@ pub enum Event {
     },
     /// Bandeja, notificaciones pulsadas, otra instancia o teclas multimedia.
     Desktop(DesktopCmd),
+    /// Resultado en segundo plano de `mpv --list-options` para `--media-controls`.
+    MpvMediaControls {
+        exe: PathBuf,
+        supported: bool,
+    },
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -179,6 +184,28 @@ pub struct Tools {
     pub streamlink: Option<PathBuf>,
     pub mpv: Option<PathBuf>,
     pub input_conf: Option<PathBuf>,
+    /// `None` mientras no se compruebe en segundo plano si `mpv` admite `--media-controls`.
+    pub mpv_media_controls: Option<bool>,
+}
+
+impl Tools {
+    /// Actualiza la ruta de `mpv` y reinicia el soporte detectado si el ejecutable cambió.
+    pub fn update_mpv_path(&mut self, mpv: Option<PathBuf>) {
+        if self.mpv != mpv {
+            self.mpv = mpv;
+            self.mpv_media_controls = None;
+        }
+    }
+
+    /// Guarda el resultado de la detección si sigue correspondiendo al `mpv` actual.
+    pub fn apply_mpv_media_controls(&mut self, exe: &std::path::Path, supported: bool) -> bool {
+        if self.mpv.as_deref() == Some(exe) {
+            self.mpv_media_controls = Some(supported);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub enum LoginState {
@@ -487,6 +514,7 @@ impl App {
             input_conf: crate::mpv::write_input_conf()
                 .map_err(|e| log::warn!("input.conf: {e:#}"))
                 .ok(),
+            mpv_media_controls: None,
         };
         log::info!("streamlink: {:?} | mpv: {:?}", tools.streamlink, tools.mpv);
 
@@ -597,6 +625,27 @@ impl App {
             crate::mpv::clean_video_cache();
             crate::images::prune_disk_cache();
         });
+        self.probe_mpv_media_controls();
+    }
+
+    /// Comprueba en segundo plano si `mpv` admite `--media-controls`, sin bloquear la interfaz.
+    pub(super) fn probe_mpv_media_controls(&self) {
+        let Some(exe) = self.tools.mpv.clone() else {
+            return;
+        };
+        let b = self.bridge.clone();
+        self.bridge.rt.spawn_blocking(move || {
+            let supported = crate::mpv::supports_media_controls(&exe);
+            b.send(Event::MpvMediaControls { exe, supported });
+        });
+    }
+
+    /// Vuelve a detectar Streamlink y mpv desde Ajustes y relanza la comprobación de mpv.
+    pub(super) fn redetect_tools(&mut self) {
+        self.tools.streamlink = crate::streamlink::find_streamlink(&self.cfg.streamlink_path);
+        self.tools
+            .update_mpv_path(crate::streamlink::find_mpv(&self.cfg.mpv_path));
+        self.probe_mpv_media_controls();
     }
 
     pub fn session(&self) -> Option<Session> {
@@ -1044,6 +1093,14 @@ impl App {
         match ev {
             Event::Auth(a) => self.handle_auth(a),
             Event::Desktop(cmd) => self.handle_desktop(cmd),
+            Event::MpvMediaControls { exe, supported } => {
+                if !self.tools.apply_mpv_media_controls(&exe, supported) {
+                    log::debug!(
+                        "resultado obsoleto de mpv --list-options ignorado ({})",
+                        exe.display()
+                    );
+                }
+            }
             Event::Followed { live, channels } => {
                 match live {
                     Ok(live) => {
@@ -1882,5 +1939,30 @@ mod tests {
         chat.record_moment(sample_moment(40), Some(80.0), false);
         assert!(chat.moments.is_empty());
         assert_eq!(chat.unread_moments, 0);
+    }
+
+    #[test]
+    fn tools_media_controls_ignores_stale_path_and_resets_on_change() {
+        let path_a = std::path::PathBuf::from(r"C:\mpv-a\mpv.exe");
+        let path_b = std::path::PathBuf::from(r"C:\mpv-b\mpv.exe");
+        let mut tools = super::Tools {
+            streamlink: None,
+            mpv: Some(path_a.clone()),
+            input_conf: None,
+            mpv_media_controls: None,
+        };
+        assert!(!tools.apply_mpv_media_controls(&path_b, true));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(tools.apply_mpv_media_controls(&path_a, true));
+        assert_eq!(tools.mpv_media_controls, Some(true));
+
+        tools.update_mpv_path(Some(path_a.clone()));
+        assert_eq!(tools.mpv_media_controls, Some(true));
+        tools.update_mpv_path(Some(path_b.clone()));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(!tools.apply_mpv_media_controls(&path_a, false));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(tools.apply_mpv_media_controls(&path_b, false));
+        assert_eq!(tools.mpv_media_controls, Some(false));
     }
 }
