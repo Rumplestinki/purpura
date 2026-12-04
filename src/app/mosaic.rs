@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
-use super::tile::Source;
+use super::tile::{Source, TileStatus};
 use super::{App, Page, controls, modes, style, widgets};
 use crate::helix;
 use crate::win::{PixelRect, VideoMouse};
@@ -424,12 +424,18 @@ impl App {
                 self.set_featured(true);
             }
             TileAction::Channel => {
-                if let Some(login) = self
-                    .tiles
-                    .get(i)
-                    .and_then(|t| t.source.as_ref())
-                    .map(|s| s.login().to_string())
-                {
+                if let Some((login, offline)) = self.tiles.get(i).and_then(|t| {
+                    t.source
+                        .as_ref()
+                        .map(|s| (s.login().to_string(), t.status == TileStatus::Offline))
+                }) {
+                    if offline {
+                        self.close_tile(i);
+                    }
+                    if self.fullscreen {
+                        let ctx = self.bridge.ctx.clone();
+                        self.toggle_fullscreen(&ctx);
+                    }
                     self.navigate(Page::Channel(login));
                 }
             }

@@ -157,10 +157,7 @@ impl App {
 
     pub fn open_live(&mut self, tile: Option<usize>, input: &str) {
         let Some(login) = parse_channel(input) else {
-            self.notice(format!(
-                "«{}» no es un nombre de canal válido.",
-                input.trim()
-            ));
+            self.notice(invalid_channel_notice(input));
             return;
         };
         let Some(idx) = self.target_tile(tile) else {
@@ -584,9 +581,36 @@ fn apply_source_role_state(
     *tile_disk_cache = want_disk_cache;
 }
 
+/// Aviso al intentar abrir un canal con texto vacío o no válido.
+fn invalid_channel_notice(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        "Escribe el nombre de un canal.".to_string()
+    } else {
+        format!("«{trimmed}» no es un nombre de canal válido.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_channel_notice_distinguishes_empty_from_malformed() {
+        assert_eq!(invalid_channel_notice(""), "Escribe el nombre de un canal.");
+        assert_eq!(
+            invalid_channel_notice("   \t\n"),
+            "Escribe el nombre de un canal."
+        );
+        assert_eq!(
+            invalid_channel_notice("hola mundo!"),
+            "«hola mundo!» no es un nombre de canal válido."
+        );
+        assert_eq!(
+            invalid_channel_notice("  hola mundo!  "),
+            "«hola mundo!» no es un nombre de canal válido."
+        );
+    }
 
     #[test]
     fn consecutive_role_passes_after_promotion_trigger_only_one_reload() {

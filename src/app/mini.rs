@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, RichText, Sense};
 
+use super::tile::TileStatus;
 use super::{App, Page, style};
 use crate::config::{MINI_MAX_W, MINI_MIN_W};
 
@@ -22,6 +23,12 @@ impl App {
     pub(super) fn draw_floating_mini(&mut self, ctx: &egui::Context) {
         self.mini_rect = None;
         if self.tiles.is_empty() || self.page == Page::Watch {
+            return;
+        }
+        let Some(tile) = self.tiles.get(self.focused.min(self.tiles.len() - 1)) else {
+            return;
+        };
+        if !mini_shows_tile(&tile.status) {
             return;
         }
         let screen = ctx.content_rect();
@@ -196,9 +203,27 @@ fn clamp_pos(pos: egui::Pos2, size: egui::Vec2, screen: egui::Rect) -> egui::Pos
     egui::pos2(pos.x.clamp(min.x, max.x), pos.y.clamp(min.y, max.y))
 }
 
+/// Decide si el mini reproductor flotante debe mostrarse para el estado del directo enfocado.
+fn mini_shows_tile(status: &TileStatus) -> bool {
+    match status {
+        TileStatus::Starting | TileStatus::Playing => true,
+        TileStatus::Idle | TileStatus::Offline | TileStatus::Ended | TileStatus::Error(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mini_shows_tile_only_when_starting_or_playing() {
+        assert!(!mini_shows_tile(&TileStatus::Idle));
+        assert!(mini_shows_tile(&TileStatus::Starting));
+        assert!(mini_shows_tile(&TileStatus::Playing));
+        assert!(!mini_shows_tile(&TileStatus::Offline));
+        assert!(!mini_shows_tile(&TileStatus::Ended));
+        assert!(!mini_shows_tile(&TileStatus::Error("fallo de red".into())));
+    }
 
     #[test]
     fn width_respects_saved_value_and_window_limits() {
