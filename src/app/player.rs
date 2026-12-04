@@ -732,8 +732,12 @@ impl App {
         }
         if self.tiles.is_empty() {
             self.focused = 0;
-            if self.fullscreen || self.pip.is_some() {
-                self.fullscreen = false;
+            let ctx = self.bridge.ctx.clone();
+            if self.fullscreen {
+                self.toggle_fullscreen(&ctx);
+            }
+            if self.pip.is_some() {
+                self.toggle_pip(&ctx);
             }
             if self.page == Page::Watch {
                 self.go_back();
