@@ -125,7 +125,7 @@ pub fn motion(secs: f32) -> f32 {
 
 /// Ajusta `animation_time` en `ctx` únicamente si difiere del estado deseado, evitando mutar
 /// el estilo global de forma redundante en cada fotograma.
-pub fn sync_context_motion(ctx: &egui::Context, enabled: bool) {
+fn sync_context_motion(ctx: &egui::Context, enabled: bool) {
     let target = motion_duration(enabled, ANIMATION_TIME);
     if ctx.global_style().animation_time != target {
         ctx.global_style_mut(|s| {
@@ -499,12 +499,14 @@ mod tests {
 
     #[test]
     fn set_motion_updates_global_flag_and_context() {
+        static MOTION_TEST_LOCK: Mutex<()> = Mutex::new(());
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
                 MOTION.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        let _lock = MOTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = Restore;
         let ctx = egui::Context::default();
 
