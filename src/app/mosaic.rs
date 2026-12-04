@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
-use super::player::Source;
+use super::tile::Source;
 use super::{App, Page, controls, modes, style, widgets};
 use crate::helix;
 use crate::win::{PixelRect, VideoMouse};

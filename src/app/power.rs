@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::App;
-use super::player::Source;
+use super::tile::Source;
 use crate::streamlink::quality_rank;
 
 /// Cada cuánto se mira si el equipo está enchufado.

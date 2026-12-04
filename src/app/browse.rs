@@ -731,7 +731,7 @@ impl App {
 
     pub(super) fn page_search(&mut self, ui: &mut egui::Ui, query: &str) {
         widgets::section_title(ui, &format!("Resultados para «{query}»"));
-        if let Some(login) = super::player::parse_channel(query)
+        if let Some(login) = super::tile::parse_channel(query)
             && ui
                 .add(widgets::accent_button(&format!(
                     "▶ Abrir directamente el canal «{login}»"

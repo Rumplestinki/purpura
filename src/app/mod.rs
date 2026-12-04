@@ -24,6 +24,7 @@ mod session;
 mod settings;
 mod shell;
 mod style;
+mod tile;
 mod tray;
 mod user_card;
 mod widgets;
@@ -48,7 +49,7 @@ use crate::helix::{self, Helix};
 use crate::images::ImageCache;
 use crate::win::RawHwnd;
 
-pub use player::{PlayerEv, Tile, parse_channel};
+pub use tile::{PlayerEv, Tile, parse_channel};
 
 /// Clave (conjunto, versión) -> (url de la imagen, título).
 pub type BadgeMap = HashMap<(String, String), (String, String)>;
