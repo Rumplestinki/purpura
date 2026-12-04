@@ -1,5 +1,7 @@
 //! Barra superior, barra lateral (con mini reproductor) y páginas de navegación.
 
+use std::collections::HashSet;
+
 use eframe::egui::{self, RichText, Sense};
 
 use super::rail::{SideAction, live_menu};
@@ -8,6 +10,14 @@ use super::{App, ExploreTab, Loadable, Page, style};
 
 /// Si el usuario estrecha la barra lateral por debajo de esto, se reduce a avatares.
 const COLLAPSE_BELOW: f32 = 170.0;
+
+#[derive(Default)]
+struct SideListActions {
+    open: Option<String>,
+    mosaic: Option<String>,
+    channel_page: Option<String>,
+    menu: Option<SideAction>,
+}
 use crate::helix;
 use crate::images::ImgKind;
 
@@ -178,7 +188,23 @@ impl App {
     }
 
     fn draw_side_lists(&mut self, ui: &mut egui::Ui) {
-        // Abrir un canal por nombre (funciona sin sesión).
+        let mut actions = SideListActions::default();
+        self.draw_side_open_bar(ui, &mut actions);
+        let logged_in = self.logged_in();
+        egui::ScrollArea::vertical()
+            .id_salt("side_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if logged_in {
+                    self.draw_side_followed(ui, &mut actions);
+                } else {
+                    self.draw_side_recent(ui, &mut actions);
+                }
+            });
+        self.apply_side_list_actions(actions);
+    }
+
+    fn draw_side_open_bar(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
         let mut collapse = false;
         ui.horizontal(|ui| {
             ui.label(widgets::overline("ABRIR CANAL"));
@@ -192,8 +218,6 @@ impl App {
         if collapse {
             self.set_sidebar_collapsed(true);
         }
-        let mut open: Option<String> = None;
-        let mut mosaic: Option<String> = None;
         let row = egui::vec2(ui.available_width(), 28.0);
         ui.allocate_ui_with_layout(
             row,
@@ -204,7 +228,7 @@ impl App {
                     .on_hover_text("Añadir al mosaico")
                     .clicked()
                 {
-                    mosaic = Some(self.open_input.clone());
+                    actions.mosaic = Some(self.open_input.clone());
                 }
                 let play = ui
                     .add(widgets::ghost_button("▶", 13.0))
@@ -215,93 +239,135 @@ impl App {
                     widgets::search_field(ui, &mut self.open_input, "#", "nombre o enlace", width);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if play || enter {
-                    open = Some(self.open_input.clone());
+                    actions.open = Some(self.open_input.clone());
                 }
             },
         );
         ui.add_space(6.0);
+    }
 
-        let mut channel_page: Option<String> = None;
-        let mut menu_action: Option<SideAction> = None;
-        egui::ScrollArea::vertical().id_salt("side_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            if self.logged_in() {
-                ui.label(widgets::overline(format!("EN DIRECTO · {}", self.followed_live.len())));
-                if self.followed_live.is_empty() {
-                    ui.label(widgets::dim("Ninguno de tus canales está en directo.").size(12.0));
+    fn draw_side_followed(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
+        ui.label(widgets::overline(format!(
+            "EN DIRECTO · {}",
+            self.followed_live.len()
+        )));
+        if self.followed_live.is_empty() {
+            ui.label(widgets::dim("Ninguno de tus canales está en directo.").size(12.0));
+        }
+        let watching: HashSet<String> = self
+            .tiles
+            .iter()
+            .filter_map(|t| t.source.as_ref().map(|s| s.login().to_lowercase()))
+            .collect();
+        for s in &self.followed_live {
+            let avatar = self
+                .avatars
+                .get(&s.user_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let muted = self
+                .cfg
+                .muted_channels
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&s.user_login));
+            let selected = watching.contains(&s.user_login.to_lowercase());
+            let r = side_row(
+                ui,
+                &mut self.images,
+                avatar,
+                &s.user_name,
+                &s.game_name,
+                Some(s.viewer_count),
+                selected,
+            );
+            if r.clicked() {
+                actions.open = Some(s.user_login.clone());
+            }
+            if let Some(a) = live_menu(&r, &s.user_login, muted) {
+                actions.menu = Some(a);
+            }
+            r.on_hover_text(&s.title);
+        }
+        ui.add_space(8.0);
+        self.draw_side_offline(ui, actions);
+    }
+
+    fn draw_side_offline(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
+        let offline_count = self.followed.len().saturating_sub(self.followed_live.len());
+        egui::CollapsingHeader::new(widgets::overline(format!(
+            "DESCONECTADOS · {offline_count}"
+        )))
+        .id_salt("offline_list")
+        .default_open(false)
+        .show(ui, |ui| {
+            let live_logins: HashSet<String> = self
+                .followed_live
+                .iter()
+                .map(|s| s.user_login.to_lowercase())
+                .collect();
+            for c in self
+                .followed
+                .iter()
+                .filter(|c| !live_logins.contains(&c.broadcaster_login.to_lowercase()))
+            {
+                let avatar = self
+                    .avatars
+                    .get(&c.broadcaster_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let r = side_row(
+                    ui,
+                    &mut self.images,
+                    avatar,
+                    &c.broadcaster_name,
+                    "",
+                    None,
+                    false,
+                );
+                if r.clicked() {
+                    actions.channel_page = Some(c.broadcaster_login.clone());
                 }
-                let live = self.followed_live.clone();
-                let watching: Vec<String> = self
-                    .tiles
-                    .iter()
-                    .filter_map(|t| t.source.as_ref().map(|s| s.login().to_lowercase()))
-                    .collect();
-                for s in &live {
-                    let avatar = self.avatars.get(&s.user_id).cloned().unwrap_or_default();
-                    let muted = self.cfg.muted_channels.iter().any(|m| m.eq_ignore_ascii_case(&s.user_login));
-                    let selected = watching.contains(&s.user_login.to_lowercase());
-                    let r = side_row(ui, &mut self.images, &avatar, &s.user_name, &s.game_name, Some(s.viewer_count), selected);
-                    if r.clicked() {
-                        open = Some(s.user_login.clone());
-                    }
-                    if let Some(a) = live_menu(&r, &s.user_login, muted) {
-                        menu_action = Some(a);
-                    }
-                    r.on_hover_text(&s.title);
-                }
-                ui.add_space(8.0);
-                let live_logins: Vec<String> = live.iter().map(|s| s.user_login.to_lowercase()).collect();
-                let offline: Vec<helix::FollowedChannel> = self
-                    .followed
-                    .iter()
-                    .filter(|c| !live_logins.contains(&c.broadcaster_login.to_lowercase()))
-                    .cloned()
-                    .collect();
-                egui::CollapsingHeader::new(widgets::overline(format!("DESCONECTADOS · {}", offline.len())))
-                    .id_salt("offline_list")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for c in &offline {
-                            let avatar = self.avatars.get(&c.broadcaster_id).cloned().unwrap_or_default();
-                            let r = side_row(ui, &mut self.images, &avatar, &c.broadcaster_name, "", None, false);
-                            if r.clicked() {
-                                channel_page = Some(c.broadcaster_login.clone());
-                            }
-                        }
-                    });
-            } else {
-                ui.label(widgets::overline("RECIENTES"));
-                if self.cfg.recent_channels.is_empty() {
-                    ui.label(widgets::dim("Aún no has visto ningún canal.").size(12.0));
-                }
-                for c in self.cfg.recent_channels.clone() {
-                    let r = ui.add(egui::Button::new(RichText::new(&c).size(14.0)).frame(false));
-                    if r.clicked() {
-                        open = Some(c.clone());
-                    }
-                    r.context_menu(|ui| {
-                        if ui.button("⊞ Añadir al mosaico").clicked() {
-                            mosaic = Some(c.clone());
-                            ui.close();
-                        }
-                    });
-                }
-                ui.add_space(10.0);
-                ui.label(widgets::dim("Inicia sesión para ver tus canales seguidos, explorar y recibir avisos.").size(12.0));
             }
         });
+    }
 
-        if let Some(c) = open {
+    fn draw_side_recent(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
+        ui.label(widgets::overline("RECIENTES"));
+        if self.cfg.recent_channels.is_empty() {
+            ui.label(widgets::dim("Aún no has visto ningún canal.").size(12.0));
+        }
+        for c in &self.cfg.recent_channels {
+            let r = ui.add(egui::Button::new(RichText::new(c).size(14.0)).frame(false));
+            if r.clicked() {
+                actions.open = Some(c.clone());
+            }
+            r.context_menu(|ui| {
+                if ui.button("⊞ Añadir al mosaico").clicked() {
+                    actions.mosaic = Some(c.clone());
+                    ui.close();
+                }
+            });
+        }
+        ui.add_space(10.0);
+        ui.label(
+            widgets::dim("Inicia sesión para ver tus canales seguidos, explorar y recibir avisos.")
+                .size(12.0),
+        );
+    }
+
+    fn apply_side_list_actions(&mut self, actions: SideListActions) {
+        if let Some(c) = actions.open {
             self.open_input.clear();
             self.open_live(None, &c);
         }
-        if let Some(c) = mosaic {
+        if let Some(c) = actions.mosaic {
             self.open_input.clear();
             self.add_to_mosaic(&c);
         }
-        if let Some(c) = channel_page {
+        if let Some(c) = actions.channel_page {
             self.navigate(Page::Channel(c.to_lowercase()));
         }
-        if let Some(a) = menu_action {
+        if let Some(a) = actions.menu {
             self.apply_side_action(a);
         }
     }

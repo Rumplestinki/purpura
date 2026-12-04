@@ -245,7 +245,10 @@ pub struct ChannelChat {
     pub login: String,
     pub room_id: Option<String>,
     pub lines: VecDeque<chat::ChatLine>,
+    /// Versión que sube al añadir, borrar o retokenizar mensajes (invalida cachés de lista).
+    pub lines_version: u64,
     pub emotes: EmoteMap,
+    pub emotes_ver: u64,
     pub is_mod: bool,
     pub slow_secs: Option<u64>,
     pub subs_only: bool,
@@ -266,6 +269,7 @@ pub struct ChannelChat {
     pub jump_bottom: bool,
     /// Emotes de Twitch que la cuenta puede usar aquí y los sets de los que salen.
     pub twitch_emotes: Vec<helix::TwitchEmote>,
+    pub twitch_emotes_ver: u64,
     pub emote_sets: Vec<String>,
     pub picker: emote_picker::Picker,
     /// Mostrar sólo los mensajes que me mencionan.
@@ -280,7 +284,9 @@ impl ChannelChat {
             login: login.to_string(),
             room_id: None,
             lines: VecDeque::new(),
+            lines_version: 0,
             emotes: EmoteMap::new(),
+            emotes_ver: 0,
             is_mod: false,
             slow_secs: None,
             subs_only: false,
@@ -299,6 +305,7 @@ impl ChannelChat {
             unread_moments: 0,
             jump_bottom: false,
             twitch_emotes: Vec::new(),
+            twitch_emotes_ver: 0,
             emote_sets: Vec::new(),
             picker: emote_picker::Picker::default(),
             only_mentions: false,
@@ -308,6 +315,19 @@ impl ChannelChat {
 }
 
 pub const MAX_CHAT_LINES: usize = 1500;
+/// Intervalo de repintado mientras la ventana está visible con vídeo o avisos activos.
+const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
+/// Intervalo de reposo para sondeos periódicos y cuando la ventana está oculta en la bandeja.
+const IDLE_REPAINT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Elige el intervalo de repintado según si la ventana está oculta y si hay vídeo o avisos.
+fn repaint_interval(hidden: bool, has_tiles: bool, has_notices: bool) -> Duration {
+    if !hidden && (has_tiles || has_notices) {
+        ACTIVE_REPAINT_INTERVAL
+    } else {
+        IDLE_REPAINT_INTERVAL
+    }
+}
 
 /// Línea informativa local (avisos del sistema o de moderación).
 /// Un panel cambió de ancho porque el usuario arrastró su borde (botón del ratón pulsado),
@@ -345,12 +365,18 @@ pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
 }
 
 impl ChannelChat {
+    /// Incrementa el contador de versión cuando cambian las líneas del chat.
+    pub fn bump_lines(&mut self) {
+        self.lines_version = self.lines_version.wrapping_add(1);
+    }
+
     /// Añade un aviso local a este chat (útil mientras el chat está "prestado" a la vista).
     pub fn local_notice(&mut self, text: &str) {
         self.lines.push_back(make_system_line(&self.login, text));
         while self.lines.len() > MAX_CHAT_LINES {
             self.lines.pop_front();
         }
+        self.bump_lines();
     }
 
     /// Registra un momento detectado en este chat, respetando `enabled`, el contador
@@ -429,6 +455,10 @@ pub struct App {
 
     pub chats: HashMap<String, ChannelChat>,
     pub global_emotes: EmoteMap,
+    pub global_emotes_ver: u64,
+    pub recent_emotes_ver: u64,
+    pub hidden_words_cache: chat_list::NormalizedWords,
+    pub combined_chat_cache: chat_list::CombinedLinesCache,
     pub global_badges: BadgeMap,
     pub channel_badges: HashMap<String, BadgeMap>,
 
@@ -566,6 +596,10 @@ impl App {
             login_state: LoginState::Idle,
             chats: HashMap::new(),
             global_emotes: EmoteMap::new(),
+            global_emotes_ver: 0,
+            recent_emotes_ver: 0,
+            hidden_words_cache: chat_list::NormalizedWords::default(),
+            combined_chat_cache: chat_list::CombinedLinesCache::default(),
             global_badges: BadgeMap::new(),
             channel_badges: HashMap::new(),
             tiles: Vec::new(),
@@ -994,6 +1028,7 @@ impl App {
         while chat.lines.len() > MAX_CHAT_LINES {
             chat.lines.pop_front();
         }
+        chat.bump_lines();
     }
 
     /// Sale de los chats de canales que ya no se ven.
@@ -1122,6 +1157,7 @@ impl App {
             Event::TwitchEmotes(login, list) => {
                 if let Some(chat) = self.chats.get_mut(&login) {
                     chat.twitch_emotes = list;
+                    chat.twitch_emotes_ver = chat.twitch_emotes_ver.wrapping_add(1);
                 }
             }
             Event::VideoMouse(host, gesture) => {
@@ -1213,11 +1249,13 @@ impl App {
                 Some(c) => {
                     if let Some(chat) = self.chats.get_mut(&c) {
                         chat.emotes = map;
+                        chat.emotes_ver = chat.emotes_ver.wrapping_add(1);
                     }
                     self.retokenize(Some(&c));
                 }
                 None => {
                     self.global_emotes = map;
+                    self.global_emotes_ver = self.global_emotes_ver.wrapping_add(1);
                     self.retokenize(None);
                 }
             },
@@ -1325,6 +1363,7 @@ impl App {
                     for l in chat.lines.iter_mut().filter(|l| l.login == login) {
                         l.deleted = true;
                     }
+                    chat.bump_lines();
                 }
                 let what = match seconds {
                     Some(s) => format!("{login} fue expulsado {s} s."),
@@ -1335,6 +1374,7 @@ impl App {
             ChatEvent::ClearAll { channel } => {
                 if let Some(chat) = self.chats.get_mut(&channel) {
                     chat.lines.clear();
+                    chat.bump_lines();
                 }
                 self.system_line(&channel, "Un moderador limpió el chat.");
             }
@@ -1346,6 +1386,7 @@ impl App {
                     && let Some(l) = chat.lines.iter_mut().find(|l| l.id == message_id)
                 {
                     l.deleted = true;
+                    chat.bump_lines();
                 }
             }
             ChatEvent::RoomState {
@@ -1451,6 +1492,7 @@ impl App {
             }
             if let Some(c) = self.chats.get_mut(&login) {
                 c.lines = lines;
+                c.bump_lines();
             }
         }
     }
@@ -1497,6 +1539,7 @@ impl App {
         while chat.lines.len() > MAX_CHAT_LINES {
             chat.lines.pop_front();
         }
+        chat.bump_lines();
         if let Some(m) = detected {
             self.record_moment(&channel, m);
         }
@@ -1518,7 +1561,26 @@ impl App {
             self.on_session_changed();
         }
 
-        // Consultas periódicas.
+        self.tick_periodic_and_moments();
+
+        // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
+        self.power_tick(ctx);
+        self.reminders_tick();
+        self.player_tick();
+
+        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
+            self.save_config();
+        }
+        self.notices
+            .retain(|(t, _)| t.elapsed() < Duration::from_secs(6));
+        ctx.request_repaint_after(repaint_interval(
+            self.hidden,
+            !self.tiles.is_empty(),
+            !self.notices.is_empty(),
+        ));
+    }
+
+    fn tick_periodic_and_moments(&mut self) {
         if self.logged_in() {
             if self
                 .followed_polled
@@ -1545,24 +1607,6 @@ impl App {
         for (channel, m) in detected_moments {
             self.record_moment(&channel, m);
         }
-
-        // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
-        self.power_tick(ctx);
-        self.reminders_tick();
-
-        self.player_tick();
-
-        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
-            self.save_config();
-        }
-        self.notices
-            .retain(|(t, _)| t.elapsed() < Duration::from_secs(6));
-        // Repintado lento mientras se reproduce (posición, búfer) y para los avisos.
-        if !self.tiles.is_empty() || !self.notices.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-        // Revisión periódica aunque no pase nada (sondeos, avisos).
-        ctx.request_repaint_after(Duration::from_secs(5));
     }
 
     pub fn save_config(&mut self) {
@@ -1964,5 +2008,29 @@ mod tests {
         assert_eq!(tools.mpv_media_controls, None);
         assert!(tools.apply_mpv_media_controls(&path_b, false));
         assert_eq!(tools.mpv_media_controls, Some(false));
+    }
+
+    #[test]
+    fn repaint_interval_rests_when_hidden_in_tray() {
+        assert_eq!(
+            super::repaint_interval(true, true, true),
+            super::IDLE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(true, false, false),
+            super::IDLE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, true, false),
+            super::ACTIVE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, false, true),
+            super::ACTIVE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, false, false),
+            super::IDLE_REPAINT_INTERVAL
+        );
     }
 }
