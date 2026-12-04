@@ -2,10 +2,10 @@
 //! animados, descarga limitada en paralelo y caché en disco para las que no cambian.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,19 @@ const EPHEMERAL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Límite de descargas de imágenes en vuelo simultáneas (12).
 const MAX_CONCURRENT_FETCHES: usize = 12;
+
+/// Valor inicial (offset basis) estándar de FNV-1a de 64 bits; produce nombres de caché en
+/// disco deterministas entre versiones del compilador Rust (a diferencia de `DefaultHasher`).
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+
+/// Primo estándar del algoritmo FNV-1a de 64 bits.
+const FNV_PRIME: u64 = 0x100000001b3;
+
+/// Antigüedad máxima (30 días) de los archivos en la caché en disco antes de ser purgados.
+const DISK_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Contador monotónico para nombres de archivo `.tmp` únicos en escrituras atómicas.
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImgKind {
@@ -238,30 +251,25 @@ pub struct ImageCache {
     max_texture_bytes: usize,
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// Archivo de la caché en disco donde se guarda (o guardará) la imagen de `url`.
 pub fn disk_path(url: &str) -> PathBuf {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    url.hash(&mut h);
-    crate::paths::cache_dir().join(format!("{:016x}.img", h.finish()))
+    crate::paths::cache_dir().join(format!("{:016x}.img", fnv1a_64(url.as_bytes())))
 }
 
-async fn fetch(http: &reqwest::Client, url: &str, kind: ImgKind) -> anyhow::Result<Vec<u8>> {
-    let path = disk_path(url);
-    fetch_to(http, url, kind, &path, MAX_IMAGE_BYTES).await
-}
-
-async fn fetch_to(
+async fn download_bounded(
     http: &reqwest::Client,
     url: &str,
-    kind: ImgKind,
-    path: &std::path::Path,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    if kind.persistent()
-        && let Ok(bytes) = tokio::fs::read(path).await
-    {
-        return Ok(bytes);
-    }
     let mut resp = http.get(url).send().await?.error_for_status()?;
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         anyhow::bail!("imagen demasiado grande según Content-Length (> {max_bytes} B)");
@@ -274,10 +282,78 @@ async fn fetch_to(
         );
         buf.extend_from_slice(&chunk);
     }
-    if kind.persistent() {
-        let _ = tokio::fs::write(path, &buf).await;
-    }
     Ok(buf)
+}
+
+async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err.into());
+    }
+    if let Err(err) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+async fn fetch_and_decode(
+    http: &reqwest::Client,
+    url: &str,
+    kind: ImgKind,
+    animated: bool,
+) -> anyhow::Result<Decoded> {
+    let path = disk_path(url);
+    fetch_and_decode_to(http, url, kind, &path, MAX_IMAGE_BYTES, animated).await
+}
+
+async fn fetch_and_decode_to(
+    http: &reqwest::Client,
+    url: &str,
+    kind: ImgKind,
+    path: &Path,
+    max_bytes: usize,
+    animated: bool,
+) -> anyhow::Result<Decoded> {
+    let max_size = kind.max_size();
+    if kind.persistent()
+        && let Ok(disk_bytes) = tokio::fs::read(path).await
+    {
+        if disk_bytes.len() <= max_bytes {
+            let decoded =
+                tokio::task::spawn_blocking(move || decode(&disk_bytes, max_size, animated))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+            match decoded {
+                Ok(img) => return Ok(img),
+                Err(err) => {
+                    log::debug!(
+                        "caché en disco corrupta {}, se elimina y reintenta: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    let bytes = download_bounded(http, url, max_bytes).await?;
+    let (bytes, decoded) = tokio::task::spawn_blocking(move || {
+        let res = decode(&bytes, max_size, animated);
+        (bytes, res)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let decoded = decoded?;
+    if kind.persistent()
+        && let Err(err) = write_atomic(path, &bytes).await
+    {
+        log::debug!("no se pudo guardar caché en {}: {err}", path.display());
+    }
+    Ok(decoded)
 }
 
 impl ImageCache {
@@ -511,14 +587,9 @@ impl ImageCache {
                 let animated = self.animate;
                 self.rt.spawn(async move {
                     let _permit = limit.acquire_owned().await;
-                    let result = match fetch(&http, &url, kind).await {
-                        Ok(bytes) => tokio::task::spawn_blocking(move || {
-                            decode(&bytes, kind.max_size(), animated).map_err(|e| e.to_string())
-                        })
+                    let result = fetch_and_decode(&http, &url, kind, animated)
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string())),
-                        Err(e) => Err(e.to_string()),
-                    };
+                        .map_err(|e| e.to_string());
                     let _ = tx.send((url, kind, result));
                     ctx.request_repaint();
                 });
@@ -540,14 +611,13 @@ pub fn prune_disk_cache() {
     let Ok(entries) = std::fs::read_dir(crate::paths::cache_dir()) else {
         return;
     };
-    let limit = Duration::from_secs(30 * 24 * 3600);
     for entry in entries.flatten() {
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > limit);
+            .is_some_and(|age| age > DISK_CACHE_TTL);
         if old {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -920,7 +990,7 @@ mod tests {
         let path = temp_cache_file("cl-over");
         let http = reqwest::Client::new();
 
-        let err = fetch_to(&http, &url, ImgKind::Emote, &path, 1024).await;
+        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true).await;
         assert!(err.is_err(), "debe rechazar Content-Length > límite");
         assert!(!path.exists(), "no debe escribir en disco al rechazarse");
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
@@ -941,7 +1011,7 @@ mod tests {
         let path = temp_cache_file("chunk-over");
         let http = reqwest::Client::new();
 
-        let err = fetch_to(&http, &url, ImgKind::Emote, &path, 1024).await;
+        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true).await;
         assert!(err.is_err(), "debe cortar descarga en streaming > límite");
         assert!(!path.exists(), "no debe escribir en disco al cortarse");
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
@@ -949,7 +1019,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_accepts_response_at_exact_limit_and_writes_disk() {
-        let body = vec![b'c'; 1024];
+        let body = png(16, 16);
         let mut resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -960,11 +1030,91 @@ mod tests {
         let path = temp_cache_file("exact-ok");
         let http = reqwest::Client::new();
 
-        let got = fetch_to(&http, &url, ImgKind::Emote, &path, 1024)
+        let got = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, body.len(), true)
             .await
             .expect("exact limit must succeed");
-        assert_eq!(got, body);
+        assert_eq!(got.frames.len(), 1);
         assert_eq!(std::fs::read(&path).expect("written to disk"), body);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn disk_path_uses_deterministic_fnv1a_hash() {
+        assert_eq!(fnv1a_64(b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63dc4c8601ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x85944171f73967e8);
+        let p = disk_path("https://cdn.7tv.app/emote/1/1x.webp");
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("dcfcbafc5a0fd56e.img")
+        );
+    }
+
+    #[tokio::test]
+    async fn write_atomic_replaces_target_and_leaves_no_tmp_files() {
+        let path = temp_cache_file("atomic-ok");
+        let dir = path.parent().expect("parent").to_path_buf();
+
+        write_atomic(&path, b"primero").await.expect("primer write");
+        assert_eq!(std::fs::read(&path).expect("read 1"), b"primero");
+
+        write_atomic(&path, b"segundo")
+            .await
+            .expect("reemplazo atómico");
+        assert_eq!(std::fs::read(&path).expect("read 2"), b"segundo");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no deben quedar archivos .tmp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_disk_cache_is_deleted_and_recovered_from_http() {
+        let valid_png = png(24, 24);
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            valid_png.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&valid_png);
+        let url = spawn_raw_http_server(resp).await;
+
+        let path = temp_cache_file("corrupt-recover");
+        std::fs::write(&path, b"bytes corruptos en cache").expect("escribir basura");
+
+        let http = reqwest::Client::new();
+        let decoded =
+            fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, MAX_IMAGE_BYTES, true)
+                .await
+                .expect("debe borrar el archivo corrupto y recuperarse por HTTP");
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(decoded.frames[0].image.dimensions(), (24, 24));
+        assert_eq!(std::fs::read(&path).expect("caché reemplazada"), valid_png);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_disk_cache_is_deleted_even_when_http_retry_fails() {
+        let resp =
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let url = spawn_raw_http_server(resp).await;
+
+        let path = temp_cache_file("corrupt-fail");
+        std::fs::write(&path, b"basura truncada").expect("escribir basura");
+
+        let http = reqwest::Client::new();
+        let err =
+            fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, MAX_IMAGE_BYTES, true).await;
+        assert!(err.is_err(), "HTTP 500 debe devolver error");
+        assert!(
+            !path.exists(),
+            "el archivo corrupto debe quedar borrado de disco aunque falle el reintento HTTP"
+        );
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }
