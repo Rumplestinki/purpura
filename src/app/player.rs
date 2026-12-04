@@ -1,4 +1,4 @@
-//! Reproductores: cada "tile" es un mpv incrustado en una ventana hija. Hasta 4 en mosaico.
+//! Reproductores: cada "tile" es un mpv incrustado en una ventana hija. Hasta 6 en mosaico.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

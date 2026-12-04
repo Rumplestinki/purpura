@@ -455,7 +455,8 @@ impl App {
                     "Cargar los mensajes recientes al abrir un chat",
                 )
                 .on_hover_text(
-                    "Los pide a recent-messages.robotty.de, el servicio que usan Chatterino y                      DankChat. Sólo se envía el nombre del canal.",
+                    "Los pide a recent-messages.robotty.de, el servicio que usan Chatterino y \
+                     DankChat. Sólo se envía el nombre del canal.",
                 )
                 .changed();
             changed |= ui
@@ -659,7 +660,11 @@ impl App {
                     &mut self.cfg.close_to_tray,
                     "Al cerrar la ventana, seguir en la bandeja del sistema para avisar de directos",
                 )
-                .on_hover_text("Los reproductores se cierran; sólo queda el sondeo de directos. Para salir del todo: clic derecho en el icono → Salir.")
+                .on_hover_text(
+                    "El directo principal sigue en sólo audio y los demás del mosaico se detienen; \
+                     al abrir la ventana vuelve todo como estaba. Para salir del todo: clic derecho \
+                     en el icono → Salir.",
+                )
                 .changed();
             changed |= ui
                 .checkbox(
@@ -812,15 +817,32 @@ impl App {
                 .spacing([24.0, 4.0])
                 .show(ui, |ui| {
                     for (k, what) in [
-                        ("Espacio / clic derecho en el vídeo", "Pausa"),
+                        (
+                            "Espacio / clic en el vídeo",
+                            "Pausa o reanuda (en el mosaico, el primer clic elige el directo)",
+                        ),
+                        (
+                            "Clic derecho en el vídeo",
+                            "Pausa o reanuda (en el mosaico: poner en principal o cuadrícula)",
+                        ),
                         ("M", "Silenciar"),
-                        ("F / doble clic en el vídeo", "Pantalla completa"),
+                        (
+                            "F / doble clic en el vídeo",
+                            "Pantalla completa (en el mosaico, doble clic lo ve solo en grande)",
+                        ),
                         ("P", "Ventana flotante siempre visible"),
                         ("← / →", "Retroceder / avanzar 10 s"),
-                        ("↑ / ↓ / rueda del ratón", "Volumen"),
+                        ("↑ / ↓ / rueda sobre el vídeo", "Volumen"),
                         ("L", "Volver al directo"),
                         ("C", "Guardar clip local"),
-                        ("Esc", "Salir de pantalla completa / flotante"),
+                        ("T", "Modo cine"),
+                        ("H", "Ocultar o mostrar el chat"),
+                        ("A", "Modo escucha (sólo audio)"),
+                        ("I", "Mostrar u ocultar «Acerca de» bajo el vídeo"),
+                        (
+                            "Esc",
+                            "Salir de pantalla completa, flotante, vista sola del mosaico o modo cine",
+                        ),
                         ("Retroceso", "Página anterior"),
                         ("Tab (en el chat)", "Completar emotes y nombres"),
                     ] {

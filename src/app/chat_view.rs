@@ -449,7 +449,7 @@ impl App {
             LineAction::Ignore(login) => {
                 let text = if self.toggle_ignored(&login) {
                     format!(
-                        "Ignoras a {login}: sus mensajes no se mostrarán. Se deshace en su tarjeta o en Ajustes → Chat."
+                        "Ignoras a {login}: sus mensajes no se mostrarán. Se deshace en su ficha o en Ajustes → Chat."
                     )
                 } else {
                     format!("Ya no ignoras a {login}.")
