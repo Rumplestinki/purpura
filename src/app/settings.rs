@@ -36,6 +36,165 @@ fn text_to_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListField {
+    IgnoredUsers,
+    BotNames,
+    HighlightWords,
+    HiddenWords,
+    MutedChannels,
+}
+
+impl ListField {
+    const ALL: [Self; 5] = [
+        Self::IgnoredUsers,
+        Self::BotNames,
+        Self::HighlightWords,
+        Self::HiddenWords,
+        Self::MutedChannels,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::IgnoredUsers => 0,
+            Self::BotNames => 1,
+            Self::HighlightWords => 2,
+            Self::HiddenWords => 3,
+            Self::MutedChannels => 4,
+        }
+    }
+
+    fn list_mut(self, cfg: &mut crate::config::Config) -> &mut Vec<String> {
+        match self {
+            Self::IgnoredUsers => &mut cfg.ignored_users,
+            Self::BotNames => &mut cfg.bot_names,
+            Self::HighlightWords => &mut cfg.highlight_words,
+            Self::HiddenWords => &mut cfg.hidden_words,
+            Self::MutedChannels => &mut cfg.muted_channels,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FieldState {
+    has_focus: bool,
+    lost_focus: bool,
+    enter_pressed: bool,
+    changed: bool,
+}
+
+fn commit_text(list: &mut Vec<String>, text: &str) -> bool {
+    let parsed = text_to_list(text);
+    if parsed != *list {
+        *list = parsed;
+        true
+    } else {
+        false
+    }
+}
+
+fn list_drafts_id() -> egui::Id {
+    egui::Id::unique("settings_list_drafts")
+}
+
+#[derive(Debug, Clone, Default)]
+struct ListDrafts {
+    entries: [Option<String>; 5],
+}
+
+impl ListDrafts {
+    fn is_empty(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
+    }
+
+    fn buffer_for(&self, field: ListField, list: &[String]) -> String {
+        self.entries[field.index()]
+            .clone()
+            .unwrap_or_else(|| list_to_text(list))
+    }
+
+    fn update(
+        &mut self,
+        field: ListField,
+        list: &mut Vec<String>,
+        text: String,
+        state: FieldState,
+    ) -> bool {
+        let slot = &mut self.entries[field.index()];
+        let commit_on_enter = state.enter_pressed && (state.has_focus || state.lost_focus);
+        if state.lost_focus || commit_on_enter {
+            *slot = None;
+            return commit_text(list, &text);
+        }
+        if state.has_focus {
+            *slot = Some(text);
+            return false;
+        }
+        if state.changed {
+            *slot = None;
+            return commit_text(list, &text);
+        }
+        if let Some(pending) = slot.take() {
+            return commit_text(list, &pending);
+        }
+        false
+    }
+
+    fn commit_all(&mut self, cfg: &mut crate::config::Config) -> bool {
+        let mut any_changed = false;
+        for field in ListField::ALL {
+            if let Some(pending) = self.entries[field.index()].take() {
+                any_changed |= commit_text(field.list_mut(cfg), &pending);
+            }
+        }
+        any_changed
+    }
+}
+
+fn edit_list_field(
+    ui: &mut egui::Ui,
+    field: ListField,
+    list: &mut Vec<String>,
+    width: f32,
+    hint: Option<&str>,
+    hover: Option<&str>,
+) -> bool {
+    let id = list_drafts_id();
+    let mut drafts = ui
+        .ctx()
+        .data(|d| d.get_temp::<ListDrafts>(id))
+        .unwrap_or_default();
+    let mut text = drafts.buffer_for(field, list);
+    let mut edit = egui::TextEdit::singleline(&mut text).desired_width(width);
+    if let Some(h) = hint {
+        edit = edit.hint_text(h);
+    }
+    let mut resp = ui.add(edit);
+    if let Some(tip) = hover {
+        resp = resp.on_hover_text(tip);
+    }
+    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let changed = drafts.update(
+        field,
+        list,
+        text,
+        FieldState {
+            has_focus: resp.has_focus(),
+            lost_focus: resp.lost_focus(),
+            enter_pressed,
+            changed: resp.changed(),
+        },
+    );
+    ui.ctx().data_mut(|d| {
+        if drafts.is_empty() {
+            d.remove_temp::<ListDrafts>(id);
+        } else {
+            d.insert_temp(id, drafts);
+        }
+    });
+    changed
+}
+
 /// Texto del portapapeles de Windows, sin espacios alrededor.
 fn clipboard_text() -> Option<String> {
     let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
@@ -59,6 +218,24 @@ fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl App {
+    /// Confirma borradores pendientes de listas de Ajustes al salir de esa página.
+    pub(super) fn flush_settings_list_drafts(&mut self, ctx: &egui::Context) {
+        let id = list_drafts_id();
+        let pending = ctx.data_mut(|d| {
+            let has_any = d.get_temp::<ListDrafts>(id).is_some_and(|x| !x.is_empty());
+            if has_any {
+                d.remove_temp::<ListDrafts>(id)
+            } else {
+                None
+            }
+        });
+        if let Some(mut drafts) = pending
+            && drafts.commit_all(&mut self.cfg)
+        {
+            self.mark_dirty();
+        }
+    }
+
     fn paste_client_id(&mut self) {
         match clipboard_text() {
             Some(text) => {
@@ -311,60 +488,47 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label("Usuarios ignorados:");
-                let mut t = list_to_text(&self.cfg.ignored_users);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut t)
-                            .hint_text("nadie")
-                            .desired_width(380.0),
-                    )
-                    .on_hover_text("Separados por comas. También: clic derecho en un nombre del chat → Ignorar.")
-                    .changed()
-                {
-                    self.cfg.ignored_users = text_to_list(&t);
-                    changed = true;
-                }
+                changed |= edit_list_field(
+                    ui,
+                    ListField::IgnoredUsers,
+                    &mut self.cfg.ignored_users,
+                    380.0,
+                    Some("nadie"),
+                    Some("Separados por comas. También: clic derecho en un nombre del chat → Ignorar."),
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("Bots:");
-                let mut t = list_to_text(&self.cfg.bot_names);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut t).desired_width(480.0))
-                    .changed()
-                {
-                    self.cfg.bot_names = text_to_list(&t);
-                    changed = true;
-                }
+                changed |= edit_list_field(
+                    ui,
+                    ListField::BotNames,
+                    &mut self.cfg.bot_names,
+                    480.0,
+                    None,
+                    None,
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("Resaltar palabras:");
-                let mut t = list_to_text(&self.cfg.highlight_words);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut t)
-                            .hint_text("p. ej. sorteo, pregunta")
-                            .desired_width(380.0),
-                    )
-                    .changed()
-                {
-                    self.cfg.highlight_words = text_to_list(&t);
-                    changed = true;
-                }
+                changed |= edit_list_field(
+                    ui,
+                    ListField::HighlightWords,
+                    &mut self.cfg.highlight_words,
+                    380.0,
+                    Some("p. ej. sorteo, pregunta"),
+                    None,
+                );
             });
             ui.horizontal(|ui| {
                 ui.label("Ocultar mensajes con:");
-                let mut t = list_to_text(&self.cfg.hidden_words);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut t)
-                            .hint_text("spoilers, palabras molestas…")
-                            .desired_width(360.0),
-                    )
-                    .changed()
-                {
-                    self.cfg.hidden_words = text_to_list(&t);
-                    changed = true;
-                }
+                changed |= edit_list_field(
+                    ui,
+                    ListField::HiddenWords,
+                    &mut self.cfg.hidden_words,
+                    360.0,
+                    Some("spoilers, palabras molestas…"),
+                    None,
+                );
             });
             ui.separator();
             changed |= ui
@@ -405,14 +569,14 @@ impl App {
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Canales silenciados:");
-                let mut t = list_to_text(&self.cfg.muted_channels);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut t).desired_width(380.0))
-                    .changed()
-                {
-                    self.cfg.muted_channels = text_to_list(&t);
-                    changed = true;
-                }
+                changed |= edit_list_field(
+                    ui,
+                    ListField::MutedChannels,
+                    &mut self.cfg.muted_channels,
+                    380.0,
+                    None,
+                    None,
+                );
             });
             ui.add_space(6.0);
             ui.label(RichText::new("Avisos inteligentes").family(style::bold()));
@@ -699,5 +863,164 @@ mod tests {
     fn list_conversion() {
         assert_eq!(text_to_list(" A, b ,,c "), vec!["a", "b", "c"]);
         assert_eq!(list_to_text(&["x".into(), "y".into()]), "x, y");
+    }
+
+    #[test]
+    fn typing_trailing_comma_keeps_comma_in_draft() {
+        let mut drafts = ListDrafts::default();
+        let mut list = vec!["uno".to_string()];
+        let changed = drafts.update(
+            ListField::HighlightWords,
+            &mut list,
+            "sorteo,".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        assert!(!changed, "no debe confirmar mientras sigue enfocado");
+        assert_eq!(list, vec!["uno"]);
+        assert_eq!(
+            drafts.buffer_for(ListField::HighlightWords, &list),
+            "sorteo,"
+        );
+    }
+
+    #[test]
+    fn typing_space_preserves_space_in_draft() {
+        let mut drafts = ListDrafts::default();
+        let mut list = Vec::new();
+        drafts.update(
+            ListField::HighlightWords,
+            &mut list,
+            "gran ".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        assert_eq!(drafts.buffer_for(ListField::HighlightWords, &list), "gran ");
+        drafts.update(
+            ListField::HighlightWords,
+            &mut list,
+            "gran final".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        assert_eq!(
+            drafts.buffer_for(ListField::HighlightWords, &list),
+            "gran final"
+        );
+    }
+
+    #[test]
+    fn committing_draft_normalizes_commas_and_spaces() {
+        let mut drafts = ListDrafts::default();
+        let mut list = Vec::new();
+        drafts.update(
+            ListField::IgnoredUsers,
+            &mut list,
+            "a, b ,, c".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        let changed = drafts.update(
+            ListField::IgnoredUsers,
+            &mut list,
+            "a, b ,, c".to_string(),
+            FieldState {
+                has_focus: false,
+                lost_focus: true,
+                enter_pressed: false,
+                changed: false,
+            },
+        );
+        assert!(changed);
+        assert_eq!(list, vec!["a", "b", "c"]);
+        assert!(drafts.is_empty());
+
+        // También confirma al pulsar Intro.
+        let changed = drafts.update(
+            ListField::IgnoredUsers,
+            &mut list,
+            "x, y".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: true,
+                changed: true,
+            },
+        );
+        assert!(changed);
+        assert_eq!(list, vec!["x", "y"]);
+        assert!(drafts.is_empty());
+    }
+
+    #[test]
+    fn external_list_change_is_reflected_when_unfocused() {
+        let drafts = ListDrafts::default();
+        let mut list = vec!["uno".to_string()];
+        assert_eq!(drafts.buffer_for(ListField::IgnoredUsers, &list), "uno");
+        list.push("dos".to_string());
+        assert_eq!(
+            drafts.buffer_for(ListField::IgnoredUsers, &list),
+            "uno, dos"
+        );
+    }
+
+    #[test]
+    fn focused_draft_is_not_overwritten_by_external_list_change() {
+        let mut drafts = ListDrafts::default();
+        let mut list = vec!["uno".to_string()];
+        drafts.update(
+            ListField::IgnoredUsers,
+            &mut list,
+            "uno, borrador,".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        list.push("externo".to_string());
+        assert_eq!(
+            drafts.buffer_for(ListField::IgnoredUsers, &list),
+            "uno, borrador,"
+        );
+    }
+
+    #[test]
+    fn leaving_settings_commits_pending_drafts() {
+        let mut drafts = ListDrafts::default();
+        let mut cfg = crate::config::Config::default();
+        drafts.update(
+            ListField::MutedChannels,
+            &mut cfg.muted_channels,
+            "canal_a, canal_b,".to_string(),
+            FieldState {
+                has_focus: true,
+                lost_focus: false,
+                enter_pressed: false,
+                changed: true,
+            },
+        );
+        assert!(cfg.muted_channels.is_empty());
+        assert!(drafts.commit_all(&mut cfg));
+        assert_eq!(cfg.muted_channels, vec!["canal_a", "canal_b"]);
+        assert!(drafts.is_empty());
+        assert!(!drafts.commit_all(&mut cfg));
     }
 }

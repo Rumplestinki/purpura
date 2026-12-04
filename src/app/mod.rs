@@ -1426,6 +1426,9 @@ impl App {
     // ------------------------------------------------------------ bucle
 
     fn tick(&mut self, ctx: &egui::Context) {
+        if self.page != Page::Settings {
+            self.flush_settings_list_drafts(ctx);
+        }
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_event(ev);
         }
