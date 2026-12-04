@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
@@ -35,7 +35,9 @@ pub const OBSERVED: &[&str] = &[
 ];
 
 /// Atajos dentro de la ventana del vídeo: se reenvían a la app como `client-message`.
+/// `CLOSE_WIN quit` hace que mpv salga limpio al destruir su ventana anfitriona (`--wid`).
 pub const INPUT_CONF: &str = "\
+CLOSE_WIN quit
 MBTN_LEFT script-message purpura click
 MBTN_LEFT_DBL script-message purpura dblclick
 MBTN_RIGHT script-message purpura rclick
@@ -126,18 +128,20 @@ pub enum MpvEvent {
     Input(Vec<String>),
     /// Se perdió la conexión IPC (mpv se cerró).
     Closed,
+    /// `mpv` terminó al arrancar antes de abrir su canal IPC, con código de salida si existe.
+    StartupExited(Option<i32>),
 }
 
-/// Tiempo máximo de espera para una petición IPC síncrona a mpv.
+/// Espera máxima de una petición IPC (10 s): da margen a `dump-cache` en disco sin colgarse.
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Número máximo de intentos al conectar con la tubería IPC de mpv.
+/// Intentos de conexión IPC (100 × 100 ms = 10 s): cubre arranques lentos de mpv en frío.
 const IPC_CONNECT_ATTEMPTS: usize = 100;
-/// Pausa entre reintentos de conexión con la tubería IPC de mpv.
+/// Pausa entre intentos IPC (100 ms × 100 = 10 s): responde pronto sin quemar CPU.
 const IPC_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
-/// Comprobaciones de salida limpia tras enviar `quit` a mpv antes de forzar el cierre.
+/// Sondeos de salida limpia al soltar mpv (20 × 100 ms = 2 s): tiempo para borrar `mpv-cache`.
 const MPV_EXIT_POLL_ATTEMPTS: usize = 20;
-/// Espera entre comprobaciones de salida limpia de mpv al soltarlo.
-const MPV_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Pausa entre sondeos de salida limpia de mpv (100 ms × 20 = 2 s) antes de forzar `kill`.
+const MPV_EXIT_POLL_DELAY: Duration = Duration::from_millis(100);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 type SharedChild = Arc<Mutex<Option<Child>>>;
@@ -356,7 +360,7 @@ impl Drop for Mpv {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         return;
                     }
-                    std::thread::sleep(MPV_EXIT_POLL_INTERVAL);
+                    std::thread::sleep(MPV_EXIT_POLL_DELAY);
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -381,7 +385,7 @@ fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
     args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
 }
 
-fn push_optional_args(args: &mut Vec<String>, opts: &MpvOptions, video_enabled: bool) {
+fn push_window_and_extra_args(args: &mut Vec<String>, opts: &MpvOptions, video_enabled: bool) {
     match opts.wid {
         Some(wid) => {
             args.push(format!("--wid={wid}"));
@@ -433,7 +437,7 @@ fn build_args_with_video(opts: &MpvOptions, pipe: &str, video_enabled: bool) -> 
         format!("--hwdec={}", if opts.hwdec { "auto-safe" } else { "no" }),
     ];
     push_cache_args(&mut args, opts);
-    push_optional_args(&mut args, opts, video_enabled);
+    push_window_and_extra_args(&mut args, opts, video_enabled);
     args
 }
 
@@ -505,10 +509,27 @@ fn check_child_exit(child: &SharedChild) -> ChildExit {
     }
 }
 
-fn mpv_exited_error(code: Option<i32>) -> anyhow::Error {
-    match code {
-        Some(c) => anyhow!("mpv terminó antes de abrir el canal IPC (código {c})"),
-        None => anyhow!("mpv terminó antes de abrir el canal IPC"),
+/// Motivo por el que falló la conexión inicial con la tubería IPC de mpv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectError {
+    /// El reproductor se cerró voluntariamente mientras aún conectaba.
+    Stopped,
+    /// El proceso hijo salió antes de abrir el canal IPC.
+    Exited(Option<i32>),
+    /// Se agotaron los reintentos de conexión.
+    Timeout(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::Stopped => write!(f, "mpv se cerró durante la conexión IPC"),
+            ConnectError::Exited(Some(c)) => {
+                write!(f, "mpv terminó antes de abrir el canal IPC (código {c})")
+            }
+            ConnectError::Exited(None) => write!(f, "mpv terminó antes de abrir el canal IPC"),
+            ConnectError::Timeout(err) => write!(f, "no se pudo conectar con mpv ({err})"),
+        }
     }
 }
 
@@ -517,7 +538,7 @@ async fn connect_with<T, E>(
     delay: Duration,
     mut try_open: impl FnMut() -> Result<T, E>,
     mut check_exit: impl FnMut() -> ChildExit,
-) -> anyhow::Result<T>
+) -> Result<T, ConnectError>
 where
     E: std::fmt::Display,
 {
@@ -528,24 +549,21 @@ where
             Err(err) => last_err = Some(err.to_string()),
         }
         match check_exit() {
-            ChildExit::Exited(code) => return Err(mpv_exited_error(code)),
-            ChildExit::Stopped => bail!("mpv se cerró durante la conexión IPC"),
+            ChildExit::Exited(code) => return Err(ConnectError::Exited(code)),
+            ChildExit::Stopped => return Err(ConnectError::Stopped),
             ChildExit::Running => {}
         }
         if attempt + 1 < attempts {
             tokio::time::sleep(delay).await;
         }
     }
-    Err(anyhow!(
-        "no se pudo conectar con mpv ({})",
-        last_err.unwrap_or_default()
-    ))
+    Err(ConnectError::Timeout(last_err.unwrap_or_default()))
 }
 
 async fn connect(
     pipe: &str,
     child: &SharedChild,
-) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ConnectError> {
     connect_with(
         IPC_CONNECT_ATTEMPTS,
         IPC_CONNECT_RETRY_DELAY,
@@ -587,6 +605,7 @@ async fn drive_ipc<R, W>(
         }
     }
     writer_task.abort();
+    let _ = writer_task.await;
     drop(clear);
     on_event(MpvEvent::Closed);
 }
@@ -601,8 +620,20 @@ async fn run_ipc(
     let clear = ClearPendingOnDrop(Arc::clone(&pending));
     let client = match connect(&pipe, &child).await {
         Ok(c) => c,
-        Err(err) => {
-            log::warn!("{err:#}");
+        Err(ConnectError::Stopped) => {
+            log::debug!("mpv se cerró voluntariamente durante la conexión IPC");
+            drop(clear);
+            on_event(MpvEvent::Closed);
+            return;
+        }
+        Err(err @ ConnectError::Exited(code)) => {
+            log::warn!("{err}");
+            drop(clear);
+            on_event(MpvEvent::StartupExited(code));
+            return;
+        }
+        Err(err @ ConnectError::Timeout(_)) => {
+            log::warn!("{err}");
             drop(clear);
             on_event(MpvEvent::Closed);
             return;
@@ -1027,5 +1058,33 @@ mod tests {
             !on.contains(&"--vid=no".to_string()),
             "arrancar con vídeo activo no debe incluir --vid=no"
         );
+    }
+
+    #[test]
+    fn input_conf_includes_close_win_quit() {
+        assert!(
+            INPUT_CONF.lines().any(|l| l.trim() == "CLOSE_WIN quit"),
+            "INPUT_CONF debe incluir CLOSE_WIN quit para cerrar limpio al destruir --wid"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_reports_stopped_when_tile_closes_voluntarily() {
+        /// Límite holgado para confirmar salida inmediata al soltar el reproductor.
+        const FAST_LIMIT: Duration = Duration::from_millis(250);
+
+        let err = tokio::time::timeout(
+            FAST_LIMIT,
+            connect_with(
+                IPC_CONNECT_ATTEMPTS,
+                IPC_CONNECT_RETRY_DELAY,
+                || -> Result<(), &'static str> { Err("tubería aún no creada") },
+                || ChildExit::Stopped,
+            ),
+        )
+        .await
+        .expect("debe detenerse al instante si el reproductor se cerró")
+        .expect_err("debe devolver ConnectError::Stopped");
+        assert_eq!(err, ConnectError::Stopped);
     }
 }

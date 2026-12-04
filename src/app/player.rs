@@ -316,8 +316,8 @@ impl Drop for Tile {
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
-        // Soltamos mpv primero para enviar `quit` antes de destruir la ventana hija,
-        // sin esperar en el hilo de la interfaz (el Job Object evita procesos huérfanos).
+        // `self.mpv` encola `quit` y al destruir `self.host` (`DestroyWindow`), `mpv` recibe
+        // `CLOSE_WIN quit` para salir limpio sea cual sea el orden, sin bloquear la interfaz.
         drop(self.mpv.take());
         win::destroy(self.host);
     }
@@ -1006,35 +1006,7 @@ impl App {
 
     fn handle_mpv(&mut self, idx: usize, ev: MpvEvent) {
         match ev {
-            MpvEvent::Event(name, msg) => {
-                let tile = &mut self.tiles[idx];
-                match name.as_str() {
-                    "file-loaded" | "playback-restart" => {
-                        if tile.status == TileStatus::Starting {
-                            tile.status = TileStatus::Playing;
-                        }
-                    }
-                    "end-file" => {
-                        let reason = msg.get("reason").and_then(Value::as_str).unwrap_or("");
-                        match reason {
-                            "eof" if tile.status == TileStatus::Playing => {
-                                if matches!(tile.source, Some(Source::Live { .. })) {
-                                    tile.status = TileStatus::Ended;
-                                }
-                            }
-                            "error" if tile.status != TileStatus::Offline => {
-                                let err = msg
-                                    .get("file_error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("error de reproducción");
-                                tile.status = TileStatus::Error(format!("mpv: {err}"));
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            MpvEvent::Event(name, msg) => self.handle_mpv_event(idx, &name, &msg),
             MpvEvent::Input(args) => {
                 let ctx = self.bridge.ctx.clone();
                 match args.first().map(String::as_str) {
@@ -1052,14 +1024,50 @@ impl App {
                 }
             }
             MpvEvent::Closed => {
-                let tile = &mut self.tiles[idx];
-                tile.mpv = None;
-                if !matches!(tile.status, TileStatus::Offline | TileStatus::Idle) {
-                    tile.status =
-                        TileStatus::Error("El reproductor se cerró inesperadamente.".into());
-                }
+                self.mark_mpv_closed(idx, "El reproductor se cerró inesperadamente.".into());
+            }
+            MpvEvent::StartupExited(code) => {
+                self.mark_mpv_closed(idx, startup_exit_message(code));
             }
             MpvEvent::Prop(..) => {}
+        }
+    }
+
+    fn handle_mpv_event(&mut self, idx: usize, name: &str, msg: &Value) {
+        let tile = &mut self.tiles[idx];
+        match name {
+            "file-loaded" | "playback-restart" => {
+                if tile.status == TileStatus::Starting {
+                    tile.status = TileStatus::Playing;
+                }
+            }
+            "end-file" => {
+                let reason = msg.get("reason").and_then(Value::as_str).unwrap_or("");
+                match reason {
+                    "eof" if tile.status == TileStatus::Playing => {
+                        if matches!(tile.source, Some(Source::Live { .. })) {
+                            tile.status = TileStatus::Ended;
+                        }
+                    }
+                    "error" if tile.status != TileStatus::Offline => {
+                        let err = msg
+                            .get("file_error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error de reproducción");
+                        tile.status = TileStatus::Error(format!("mpv: {err}"));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_mpv_closed(&mut self, idx: usize, msg: String) {
+        let tile = &mut self.tiles[idx];
+        tile.mpv = None;
+        if !matches!(tile.status, TileStatus::Offline | TileStatus::Idle) {
+            tile.status = TileStatus::Error(msg);
         }
     }
 
@@ -1991,6 +1999,14 @@ fn mark_live_offline(tile: &mut Tile) {
     }
 }
 
+/// Mensaje visible en el reproductor cuando `mpv` termina antes de abrir su canal IPC.
+fn startup_exit_message(code: Option<i32>) -> String {
+    match code {
+        Some(c) => format!("mpv se cerró al arrancar (código {c})"),
+        None => "mpv se cerró al arrancar.".into(),
+    }
+}
+
 fn status_text(t: &Tile) -> String {
     match &t.status {
         TileStatus::Starting | TileStatus::Idle => "Conectando…".into(),
@@ -2217,5 +2233,16 @@ mod tests {
                 "la caché pedida debe quedar fijada al iniciar la recarga"
             );
         }
+    }
+
+    #[test]
+    fn startup_exit_message_includes_exit_code_when_present() {
+        /// Código de salida de ejemplo al fallar el arranque de mpv.
+        const SAMPLE_EXIT_CODE: i32 = 2;
+        assert_eq!(
+            startup_exit_message(Some(SAMPLE_EXIT_CODE)),
+            "mpv se cerró al arrancar (código 2)"
+        );
+        assert_eq!(startup_exit_message(None), "mpv se cerró al arrancar.");
     }
 }
