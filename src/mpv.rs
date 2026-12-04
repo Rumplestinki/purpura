@@ -74,6 +74,31 @@ const MAX_PRIMARY_BACK_MIB: u32 = 4096;
 /// Búfer de retroceso en RAM para reproductores secundarios del mosaico sin caché en disco.
 const SECONDARY_DEMUXER_BACK_MIB: u32 = 16;
 
+/// Configuración de caché de mpv derivada del papel del reproductor (principal o secundario).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub disk_cache: bool,
+    pub max_back_mib: u32,
+}
+
+/// Decide los parámetros de caché de mpv según si el reproductor usa caché en disco
+/// (principal) o sólo un búfer reducido en RAM (secundario del mosaico).
+pub fn cache_config_for_role(disk_cache: bool, rewind_minutes: u32) -> CacheConfig {
+    if disk_cache {
+        let max_back_mib =
+            (rewind_minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB);
+        CacheConfig {
+            disk_cache: true,
+            max_back_mib,
+        }
+    } else {
+        CacheConfig {
+            disk_cache: false,
+            max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MpvOptions {
     pub exe: PathBuf,
@@ -235,6 +260,19 @@ impl MpvHandle {
         }
     }
 
+    /// Aplica las propiedades de caché del papel actual justo antes de cargar un flujo.
+    pub fn apply_cache_config(&self, config: &CacheConfig, cache_dir: &std::path::Path) {
+        self.set("demuxer-cache-dir", cache_dir.display().to_string());
+        self.set(
+            "cache-on-disk",
+            if config.disk_cache { "yes" } else { "no" },
+        );
+        self.set(
+            "demuxer-max-back-bytes",
+            format!("{}MiB", config.max_back_mib),
+        );
+    }
+
     /// Carga una URL. `options` son opciones por archivo (p. ej. `start=120`).
     pub fn load(&self, url: &str, options: &[(&str, String)]) {
         let opts: serde_json::Map<String, Value> = options
@@ -275,19 +313,19 @@ impl Drop for Mpv {
 }
 
 fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
-    if opts.disk_cache {
-        let cache_dir = crate::paths::video_cache_dir();
-        let back_mib =
-            (opts.rewind_minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB);
-        args.push(format!("--demuxer-max-back-bytes={back_mib}MiB"));
-        args.push("--cache-on-disk=yes".into());
-        args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
-    } else {
-        args.push(format!(
-            "--demuxer-max-back-bytes={SECONDARY_DEMUXER_BACK_MIB}MiB"
-        ));
-        args.push("--cache-on-disk=no".into());
-    }
+    let cache = cache_config_for_role(opts.disk_cache, opts.rewind_minutes);
+    let cache_dir = crate::paths::video_cache_dir();
+    args.push(format!(
+        "--demuxer-max-back-bytes={}MiB",
+        cache.max_back_mib
+    ));
+    args.push(format!(
+        "--cache-on-disk={}",
+        if cache.disk_cache { "yes" } else { "no" }
+    ));
+    // Siempre apuntamos a `mpv-cache` incluso en secundarios: si se promocionan después
+    // activando `cache-on-disk` por IPC, mpv escribirá en nuestra carpeta y nunca en `~~cache`.
+    args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
 }
 
 fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
@@ -598,10 +636,47 @@ mod tests {
         let args = build_args(&opts, r"\\.\pipe\sec");
         assert!(args.contains(&"--cache-on-disk=no".to_string()));
         assert!(!args.contains(&"--cache-on-disk=yes".to_string()));
-        assert!(!args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")));
+        assert!(
+            args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")),
+            "los secundarios también deben apuntar a mpv-cache para futuras promociones"
+        );
         assert!(args.contains(&format!(
             "--demuxer-max-back-bytes={SECONDARY_DEMUXER_BACK_MIB}MiB"
         )));
+    }
+
+    #[test]
+    fn cache_config_for_role_computes_primary_and_secondary_limits() {
+        /// Minutos de retroceso habituales para el reproductor principal.
+        const REWIND_FIVE_MIN: u32 = 5;
+        /// Minutos exagerados para verificar el tope superior en disco.
+        const REWIND_EXCESSIVE_MIN: u32 = 1000;
+        /// Cero minutos debe acotarse a un mínimo de un minuto en el principal.
+        const REWIND_ZERO_MIN: u32 = 0;
+
+        let primary = cache_config_for_role(true, REWIND_FIVE_MIN);
+        assert_eq!(
+            primary,
+            CacheConfig {
+                disk_cache: true,
+                max_back_mib: REWIND_FIVE_MIN * PRIMARY_BACK_MIB_PER_MIN,
+            }
+        );
+
+        let min_primary = cache_config_for_role(true, REWIND_ZERO_MIN);
+        assert_eq!(min_primary.max_back_mib, PRIMARY_BACK_MIB_PER_MIN);
+
+        let capped = cache_config_for_role(true, REWIND_EXCESSIVE_MIN);
+        assert_eq!(capped.max_back_mib, MAX_PRIMARY_BACK_MIB);
+
+        let secondary = cache_config_for_role(false, REWIND_FIVE_MIN);
+        assert_eq!(
+            secondary,
+            CacheConfig {
+                disk_cache: false,
+                max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
+            }
+        );
     }
 
     #[test]

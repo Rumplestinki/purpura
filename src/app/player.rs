@@ -178,10 +178,19 @@ pub struct Tile {
     /// Recorte aplicado a la ventana del vídeo: (ancho, alto, agujeros); vacío = sin recorte.
     cut: (i32, i32, Vec<PixelRect>),
     log_slot: usize,
+    /// Estado actual de `--cache-on-disk` en el proceso mpv de este reproductor.
+    pub(super) disk_cache: bool,
 }
 
 impl Tile {
-    fn new(id: u64, host: RawHwnd, mpv: Mpv, props: Arc<Mutex<Props>>, log_slot: usize) -> Self {
+    fn new(
+        id: u64,
+        host: RawHwnd,
+        mpv: Mpv,
+        props: Arc<Mutex<Props>>,
+        log_slot: usize,
+        disk_cache: bool,
+    ) -> Self {
         Self {
             id,
             host,
@@ -205,6 +214,7 @@ impl Tile {
             extra_audio: false,
             cut: (0, 0, Vec::new()),
             log_slot,
+            disk_cache,
         }
     }
 
@@ -319,7 +329,16 @@ pub fn parse_channel(input: &str) -> Option<String> {
     valid.then_some(s)
 }
 
+/// Decide si el reproductor `idx` debe usar caché de retroceso en disco (papel principal).
+pub(super) fn tile_uses_disk_cache(idx: usize, focused: usize, total: usize) -> bool {
+    total <= 1 || idx == focused
+}
+
 impl App {
+    pub(super) fn tile_wants_disk_cache(&self, idx: usize) -> bool {
+        tile_uses_disk_cache(idx, self.focused, self.tiles.len())
+    }
+
     fn stream_opts(&self) -> StreamOpts {
         StreamOpts {
             low_latency: self.cfg.low_latency,
@@ -419,7 +438,8 @@ impl App {
                 return Err(e);
             }
         };
-        self.tiles.push(Tile::new(id, host, mpv, props, slot));
+        self.tiles
+            .push(Tile::new(id, host, mpv, props, slot, disk_cache));
         Ok(self.tiles.len() - 1)
     }
 
@@ -431,7 +451,8 @@ impl App {
         if !self.tiles.is_empty() {
             return Some(self.focused.min(self.tiles.len() - 1));
         }
-        match self.create_tile(false, true) {
+        let disk_cache = tile_uses_disk_cache(0, 0, 1);
+        match self.create_tile(false, disk_cache) {
             Ok(i) => {
                 self.focused = i;
                 Some(i)
@@ -493,7 +514,9 @@ impl App {
         }
         // Si se veía uno solo en grande, se vuelve al mosaico para ver el nuevo.
         self.solo = None;
-        match self.create_tile(true, false) {
+        let next_idx = self.tiles.len();
+        let disk_cache = tile_uses_disk_cache(next_idx, self.focused, next_idx + 1);
+        match self.create_tile(true, disk_cache) {
             Ok(idx) => {
                 self.ensure_chat(&login);
                 self.cfg.remember_channel(&login);
@@ -605,10 +628,11 @@ impl App {
             idx != self.focused && !t.extra_audio,
             t.log_slot,
         );
-        let disk_cache = self.tiles.len() <= 1 || idx == self.focused;
+        let disk_cache = self.tile_wants_disk_cache(idx);
         match self.spawn_mpv(host, id, props, muted, slot, disk_cache) {
             Ok(m) => {
                 self.tiles[idx].mpv = Some(m);
+                self.tiles[idx].disk_cache = disk_cache;
                 true
             }
             Err(e) => {
@@ -893,12 +917,15 @@ impl App {
         epoch: u64,
         result: Result<streamlink::LiveServer, String>,
     ) {
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
+        let rewind_minutes = self.cfg.rewind_minutes;
         let tile = &mut self.tiles[idx];
         if tile.epoch != epoch || tile.status == TileStatus::Offline {
             return; // el servidor sobrante se mata al soltarlo
         }
         match result {
             Ok(server) => {
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
                 if let Some(m) = tile.mpv() {
                     m.load(&server.url, &[]);
                 }
@@ -924,6 +951,8 @@ impl App {
     ) {
         /// Umbral mínimo en segundos para reanudar un vídeo desde la posición guardada.
         const MIN_RESUME_SECS: f64 = 5.0;
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
+        let rewind_minutes = self.cfg.rewind_minutes;
         let tile = &mut self.tiles[idx];
         if tile.epoch != epoch {
             return;
@@ -935,6 +964,7 @@ impl App {
                     .filter(|s| *s > MIN_RESUME_SECS)
                     .map(|s| vec![("start", format!("{s:.1}"))])
                     .unwrap_or_default();
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
                 if let Some(m) = tile.mpv() {
                     m.load(&direct.url, &opts);
                 }
@@ -1849,6 +1879,14 @@ struct SourceLaunch {
     light: bool,
 }
 
+fn apply_tile_cache_before_load(tile: &mut Tile, want_disk_cache: bool, rewind_minutes: u32) {
+    let cache = crate::mpv::cache_config_for_role(want_disk_cache, rewind_minutes);
+    if let Some(m) = tile.mpv() {
+        m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
+    }
+    tile.disk_cache = cache.disk_cache;
+}
+
 fn apply_probe_meta(tile: &mut Tile, p: streamlink::Probe) {
     tile.qualities = p.qualities;
     tile.meta = Meta {
@@ -1927,5 +1965,23 @@ mod tests {
             &json!({"seekable-ranges":[{"start":1.0,"end":9.0}]}),
         );
         assert_eq!(p.cache, Some((1.0, 9.0)));
+    }
+
+    #[test]
+    fn tile_disk_cache_role_follows_focus_and_single_tile() {
+        /// Índice del primer reproductor del mosaico.
+        const FIRST_IDX: usize = 0;
+        /// Índice de un reproductor secundario del mosaico.
+        const SECOND_IDX: usize = 1;
+        /// Reproducción de un único directo.
+        const SINGLE_TILE: usize = 1;
+        /// Mosaico con varios directos activos.
+        const MULTI_TILES: usize = 3;
+
+        assert!(tile_uses_disk_cache(FIRST_IDX, FIRST_IDX, SINGLE_TILE));
+        assert!(tile_uses_disk_cache(FIRST_IDX, FIRST_IDX, MULTI_TILES));
+        assert!(tile_uses_disk_cache(SECOND_IDX, SECOND_IDX, MULTI_TILES));
+        assert!(!tile_uses_disk_cache(SECOND_IDX, FIRST_IDX, MULTI_TILES));
+        assert!(!tile_uses_disk_cache(FIRST_IDX, SECOND_IDX, MULTI_TILES));
     }
 }
