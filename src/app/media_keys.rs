@@ -95,29 +95,46 @@ pub fn map_event(e: &MediaControlEvent) -> Option<MediaCmd> {
     })
 }
 
+fn build_now_playing(
+    source: Option<&super::player::Source>,
+    paused: bool,
+    stream_info: &std::collections::HashMap<String, crate::helix::Stream>,
+    avatars: &std::collections::HashMap<String, String>,
+) -> NowPlaying {
+    let login = source.map_or("—", super::player::Source::login);
+    let key = login.to_lowercase();
+    let info = stream_info.get(&key);
+    let artist = info
+        .map(|s| s.user_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| login.to_string());
+    let title = match source {
+        Some(super::player::Source::Vod { title, .. })
+        | Some(super::player::Source::Clip { title, .. }) => title.clone(),
+        _ => info.map(|s| s.title.clone()).unwrap_or_default(),
+    };
+    NowPlaying {
+        title: if title.is_empty() {
+            artist.clone()
+        } else {
+            title
+        },
+        artist,
+        cover: avatars.get(&key).cloned().unwrap_or_default(),
+        playing: !paused,
+    }
+}
+
 impl App {
     /// Datos del reproductor enfocado para el panel de medios.
     pub(super) fn now_playing(&self) -> Option<NowPlaying> {
         let t = self.tiles.get(self.focused)?;
-        let login = t.label();
-        let key = login.to_lowercase();
-        let info = self.stream_info.get(&key);
-        let artist = info.map_or(login.clone(), |s| s.user_name.clone());
-        let title = match &t.source {
-            Some(super::player::Source::Vod { title, .. })
-            | Some(super::player::Source::Clip { title, .. }) => title.clone(),
-            _ => info.map(|s| s.title.clone()).unwrap_or_default(),
-        };
-        Some(NowPlaying {
-            title: if title.is_empty() {
-                artist.clone()
-            } else {
-                title
-            },
-            artist,
-            cover: self.avatars.get(&key).cloned().unwrap_or_default(),
-            playing: !t.props().pause,
-        })
+        Some(build_now_playing(
+            t.source.as_ref(),
+            t.props().pause,
+            &self.stream_info,
+            &self.avatars,
+        ))
     }
 
     pub(super) fn media_tick(&mut self) {
@@ -164,5 +181,51 @@ mod tests {
         assert_eq!(map_event(&MediaControlEvent::Stop), Some(MediaCmd::Pause));
         assert_eq!(map_event(&MediaControlEvent::Next), Some(MediaCmd::Next));
         assert_eq!(map_event(&MediaControlEvent::SetVolume(0.5)), None);
+    }
+
+    #[test]
+    fn vod_and_clip_resolve_artist_and_avatar_from_channel_login() {
+        let mut stream_info = std::collections::HashMap::new();
+        stream_info.insert(
+            "ibai".to_string(),
+            crate::helix::Stream {
+                user_id: "1".into(),
+                user_login: "ibai".into(),
+                user_name: "Ibai".into(),
+                game_id: String::new(),
+                game_name: String::new(),
+                title: "Directo actual".into(),
+                viewer_count: 100,
+                started_at: String::new(),
+                thumbnail_url: String::new(),
+            },
+        );
+        let mut avatars = std::collections::HashMap::new();
+        avatars.insert("ibai".to_string(), "https://cdn.example/ibai.png".into());
+        avatars.insert("xqc".to_string(), "https://cdn.example/xqc.png".into());
+
+        // VOD con canal presente en stream_info y avatars.
+        let vod = super::super::player::Source::Vod {
+            id: "999".into(),
+            login: "Ibai".into(),
+            title: "Resumen del torneo".into(),
+        };
+        let np_vod = build_now_playing(Some(&vod), false, &stream_info, &avatars);
+        assert_eq!(np_vod.title, "Resumen del torneo");
+        assert_eq!(np_vod.artist, "Ibai");
+        assert_eq!(np_vod.cover, "https://cdn.example/ibai.png");
+        assert!(np_vod.playing);
+
+        // Clip cuyo canal no está en directo (sin stream_info): usa el login, no el título.
+        let clip = super::super::player::Source::Clip {
+            url: "https://clips.twitch.tv/ejemplo".into(),
+            login: "xQc".into(),
+            title: "Jugada imposible".into(),
+        };
+        let np_clip = build_now_playing(Some(&clip), true, &stream_info, &avatars);
+        assert_eq!(np_clip.title, "Jugada imposible");
+        assert_eq!(np_clip.artist, "xQc");
+        assert_eq!(np_clip.cover, "https://cdn.example/xqc.png");
+        assert!(!np_clip.playing);
     }
 }
