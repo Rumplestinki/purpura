@@ -82,6 +82,31 @@ pub fn double_click_time() -> std::time::Duration {
     std::time::Duration::from_millis(u64::from(ms.clamp(100, 5000)))
 }
 
+/// Indica si Windows tiene activadas las animaciones de interfaz (Accesibilidad → Efectos
+/// visuales). Si la consulta al sistema falla, devuelve `true`.
+pub fn system_animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use windows::core::BOOL;
+
+    let mut enabled = BOOL(1);
+    // SAFETY: `SPI_GETCLIENTAREAANIMATION` escribe un `BOOL` en `pvParam`; `&raw mut enabled`
+    // apunta a memoria válida, alineada y viva durante toda la llamada.
+    let res = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    match res {
+        Ok(()) => enabled.as_bool(),
+        Err(_) => true,
+    }
+}
+
 type MouseSink = Box<dyn Fn(RawHwnd, VideoMouse) + Send + Sync>;
 static MOUSE_SINK: OnceLock<MouseSink> = OnceLock::new();
 

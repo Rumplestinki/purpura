@@ -169,9 +169,11 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egu
         .layout_no_wrap(label.to_string(), font, style::TEXT);
     let pad = egui::vec2(size + 1.0, size - 1.0);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + pad, Sense::click());
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("tab"), selected || resp.hovered(), 0.1);
+    let t = ui.ctx().animate_bool_with_time(
+        resp.id.with("tab"),
+        selected || resp.hovered(),
+        style::motion(0.1),
+    );
     let color = if selected {
         style::TEXT
     } else {
@@ -272,7 +274,7 @@ pub fn mini_slider(
     let t = ui.ctx().animate_bool_with_time(
         resp.id.with("grow"),
         resp.hovered() || resp.dragged(),
-        0.1,
+        style::motion(0.1),
     );
     let track =
         egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0 + 2.0 * t));
@@ -353,9 +355,11 @@ pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData
         ui.set_width(width);
         let h = (width * 9.0 / 16.0).round();
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), Sense::click());
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        let t = ui.ctx().animate_bool_with_time(
+            resp.id.with("lift"),
+            resp.hovered(),
+            style::motion(0.12),
+        );
         if ui.is_rect_visible(rect) {
             paint_lifted_thumb(ui, images, rect, t, d);
         }
@@ -522,9 +526,11 @@ pub fn box_art(
         ui.set_width(width);
         let size = egui::vec2(width, (width * 4.0 / 3.0).round());
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        let t = ui.ctx().animate_bool_with_time(
+            resp.id.with("lift"),
+            resp.hovered(),
+            style::motion(0.12),
+        );
         if ui.is_rect_visible(rect) {
             let radius = CornerRadius::same(style::R_CARD);
             if t > 0.0 {

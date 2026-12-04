@@ -282,6 +282,8 @@ pub struct App {
     media: Option<media_keys::MediaKeys>,
     /// Ventana oculta en la bandeja.
     hidden: bool,
+    /// Animaciones del sistema en Windows, leídas una sola vez al arrancar.
+    system_animations: bool,
     /// Cierre real (desde «Salir»), no a la bandeja.
     quitting: bool,
     pending_show: bool,
@@ -321,7 +323,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open_channel: Option<String>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let cfg = Config::load();
+        let system_animations = crate::win::system_animations_enabled();
         style::apply(&ctx, &cfg);
+        style::set_motion(
+            &ctx,
+            style::effective_motion(cfg.animations, system_animations, false),
+        );
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -430,6 +437,7 @@ impl App {
             tray: None,
             media: None,
             hidden: false,
+            system_animations,
             quitting: false,
             pending_show: false,
             pending_quit: false,
@@ -510,6 +518,12 @@ impl App {
 
     pub fn mark_dirty(&mut self) {
         self.cfg_dirty = true;
+    }
+
+    pub(super) fn sync_motion(&self, ctx: &egui::Context) {
+        let paused = self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let enabled = style::effective_motion(self.cfg.animations, self.system_animations, paused);
+        style::set_motion(ctx, enabled);
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -682,6 +696,7 @@ impl eframe::App for App {
         self.tick(ctx);
         self.click_tick(ctx);
         self.window_tick(ctx);
+        self.sync_motion(ctx);
         self.media_tick();
     }
 
