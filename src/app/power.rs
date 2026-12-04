@@ -25,10 +25,28 @@ pub struct PowerState {
     pub on_battery: bool,
 }
 
+impl PowerState {
+    /// Decide si un reproductor recién creado o relanzado debe arrancar con el vídeo activo.
+    pub(super) fn tile_should_enable_video(
+        &self,
+        audio_only_when_minimized: bool,
+        tile_id: u64,
+    ) -> bool {
+        let video_off = audio_only_when_minimized && self.video_off;
+        tile_video_enabled(video_off, self.solo, tile_id)
+    }
+}
+
 /// `true` cuando el vídeo debe apagarse por ahorro: sólo con la ventana minimizada y la opción
 /// activada.
 fn video_should_be_off(audio_only_when_minimized: bool, minimized: bool) -> bool {
     audio_only_when_minimized && minimized
+}
+
+/// Decide si el reproductor `tile_id` debe tener vídeo activo según ahorro al minimizar y modo solo.
+pub(super) fn tile_video_enabled(video_off: bool, solo_id: Option<u64>, tile_id: u64) -> bool {
+    let hidden_by_solo = solo_id.is_some_and(|id| id != tile_id);
+    !(video_off || hidden_by_solo)
 }
 
 /// Calidad a usar con batería en lugar de `wanted`, si hay que bajarla.
@@ -55,8 +73,7 @@ impl App {
             || ((want_off || solo.is_some()) && tiles_changed)
         {
             for t in &self.tiles {
-                let hidden = solo.is_some_and(|id| id != t.id);
-                t.set_video_enabled(!(want_off || hidden));
+                t.set_video_enabled(tile_video_enabled(want_off, solo, t.id));
             }
             p.video_off = want_off;
             p.solo = solo;
@@ -185,5 +202,40 @@ mod tests {
                 "audio_only_when_minimized={audio_only_when_minimized}, minimized={minimized}"
             );
         }
+    }
+
+    #[test]
+    fn new_or_relaunched_tile_respects_minimized_video_off_and_solo_state() {
+        /// Identificador del reproductor visible en modo solo.
+        const SOLO_TILE_ID: u64 = 1;
+        /// Identificador de otro reproductor oculto mientras hay un solo activo.
+        const OTHER_TILE_ID: u64 = 2;
+
+        let mut power = PowerState {
+            video_off: true,
+            solo: None,
+            ..Default::default()
+        };
+        assert!(
+            !power.tile_should_enable_video(true, SOLO_TILE_ID),
+            "al minimizar con ahorro activo un mpv nuevo o relanzado debe arrancar sin vídeo"
+        );
+        assert!(
+            power.tile_should_enable_video(false, SOLO_TILE_ID),
+            "si se desactivó el ahorro al minimizar debe arrancar con vídeo"
+        );
+
+        power.video_off = false;
+        assert!(
+            power.tile_should_enable_video(true, SOLO_TILE_ID),
+            "con la ventana restaurada el vídeo debe arrancar activo"
+        );
+
+        power.solo = Some(SOLO_TILE_ID);
+        assert!(power.tile_should_enable_video(true, SOLO_TILE_ID));
+        assert!(
+            !power.tile_should_enable_video(true, OTHER_TILE_ID),
+            "un reproductor oculto por modo solo debe arrancar sin vídeo"
+        );
     }
 }

@@ -506,6 +506,30 @@ pub async fn probe(exe: &Path, url: &str, opts: &StreamOpts) -> Result<Probe, Pr
     parse_probe(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Extrae la URL de `streamlink --stream-url`, recurriendo a `stderr` si `stdout` no trae URL ni error.
+pub fn parse_stream_url_output(stdout: &str, stderr: &str) -> anyhow::Result<String> {
+    if let Some(url) = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+    {
+        return Ok(url.to_string());
+    }
+    let trimmed = stdout.trim();
+    let stdout_has_error = trimmed.to_lowercase().contains("error")
+        || trimmed.contains("No playable streams")
+        || trimmed.contains("offline");
+    if !trimmed.is_empty() && stdout_has_error {
+        bail!("{trimmed}");
+    }
+    let fallback = if trimmed.is_empty() {
+        "streamlink no devolvió ninguna URL de reproducción"
+    } else {
+        trimmed
+    };
+    bail!("{}", stderr_probe_error(stderr, fallback))
+}
+
 /// Devuelve la URL directa (HLS/MP4) de un vídeo o clip, para que mpv pueda buscar en él.
 pub async fn stream_url(
     exe: &Path,
@@ -519,16 +543,14 @@ pub async fn stream_url(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
-    let out = tokio::time::timeout(Duration::from_secs(30), fut)
+    let out = tokio::time::timeout(PROBE_TIMEOUT, fut)
         .await
         .context("streamlink tardó demasiado")?
         .context("no se pudo ejecutar streamlink")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().map(str::trim).find(|l| l.starts_with("http"));
-    match line {
-        Some(u) => Ok(u.to_string()),
-        None => bail!("{}", text.trim()),
-    }
+    parse_stream_url_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
 }
 
 /// Servidor HTTP local de Streamlink para un directo. Al soltarlo se mata el proceso.
@@ -1026,6 +1048,43 @@ mod tests {
         let err_offline = parse_direct_output("", "error: No playable streams found\n", "best")
             .expect_err("stderr de canal offline debe detectarse");
         assert!(matches!(err_offline, ProbeError::Offline));
+    }
+
+    #[test]
+    fn stream_url_output_uses_stderr_when_stdout_lacks_url_or_error() {
+        let ok = parse_stream_url_output("https://cdn.example/video.m3u8\n", "")
+            .expect("debe extraer la URL válida");
+        assert_eq!(ok, "https://cdn.example/video.m3u8");
+
+        let stderr = "uno\ndos\ntres\nerror: fallo de conexión\n";
+        let err_empty = parse_stream_url_output("", stderr)
+            .expect_err("stdout vacío debe fallar usando las últimas líneas de stderr");
+        let msg = err_empty.to_string();
+        assert!(
+            msg.contains("error: fallo de conexión") && msg.contains("tres"),
+            "debe incluir las últimas líneas de stderr: {msg}"
+        );
+        assert!(
+            !msg.contains("uno"),
+            "sólo debe incluir las últimas {MAX_STDERR_TAIL_LINES} líneas de stderr: {msg}"
+        );
+
+        let err_info = parse_stream_url_output(
+            "[cli][info] Found matching plugin twitch\n",
+            "error: tiempo agotado\n",
+        )
+        .expect_err("stdout sin URL ni error debe recurrir a stderr");
+        assert!(
+            err_info.to_string().contains("tiempo agotado"),
+            "debe reportar el detalle de stderr: {err_info}"
+        );
+
+        let err_both_empty = parse_stream_url_output("", "")
+            .expect_err("stdout y stderr vacíos deben devolver mensaje claro");
+        assert!(
+            !err_both_empty.to_string().trim().is_empty(),
+            "el mensaje de error nunca debe quedar vacío"
+        );
     }
 
     #[test]

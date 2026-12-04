@@ -42,7 +42,7 @@ use crate::helix::{self, Helix};
 use crate::images::ImageCache;
 use crate::win::RawHwnd;
 
-pub use player::{PlayerEv, Tile};
+pub use player::{PlayerEv, Tile, parse_channel};
 
 /// Clave (conjunto, versión) -> (url de la imagen, título).
 pub type BadgeMap = HashMap<(String, String), (String, String)>;
@@ -98,6 +98,8 @@ pub enum AuthEvent {
 pub enum Event {
     Auth(AuthEvent),
     Followed {
+        session_epoch: u64,
+        user_id: String,
         live: Result<Vec<helix::Stream>, String>,
         channels: Option<Vec<helix::FollowedChannel>>,
     },
@@ -331,6 +333,12 @@ const MAX_APP_CACHE_ENTRIES: usize = 300;
 const AVATAR_KEYS_PER_USER: usize = 2;
 /// Margen extra en `avatars` para páginas de exploración, categorías, búsquedas y canales.
 const AVATAR_CACHE_EXTRA_MARGIN: usize = 500;
+/// Margen al salir (400 ms) para que `shutdown_timeout` deje acabar tareas `spawn_blocking` en curso
+/// (p. ej. decodificación o escrituras `.tmp` de caché de imágenes) sin retrasar el cierre.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(400);
+/// Tope de espera (3 s) para detectar `--media-controls` antes de abrir `pending_channel`: sobra para
+/// `mpv --list-options` (~50-150 ms) y evita bloquear el arranque si mpv tarda o se queda colgado.
+const MEDIA_CONTROLS_WAIT_MAX: Duration = Duration::from_secs(3);
 /// Tope de URLs de avatares en memoria: cubre todos los canales seguidos (id + login) y margen.
 const MAX_AVATAR_CACHE_ENTRIES: usize =
     crate::helix::MAX_FOLLOWED_CHANNELS * AVATAR_KEYS_PER_USER + AVATAR_CACHE_EXTRA_MARGIN;
@@ -468,6 +476,26 @@ fn missing_avatar_ids(
     missing.into_iter().collect()
 }
 
+/// Acepta una respuesta `Event::Followed` sólo si corresponde a la sesión activa actual.
+fn followed_matches_session(
+    ev_epoch: u64,
+    current_epoch: u64,
+    ev_user_id: &str,
+    current_user_id: Option<&str>,
+) -> bool {
+    ev_epoch == current_epoch && current_user_id == Some(ev_user_id)
+}
+
+/// Decide si ya toca abrir `pending_channel` o conviene esperar a detectar `--media-controls`.
+fn pending_channel_ready(
+    has_mpv: bool,
+    media_controls_known: bool,
+    waited: Duration,
+    max_wait: Duration,
+) -> bool {
+    !has_mpv || media_controls_known || waited >= max_wait
+}
+
 /// Elige el intervalo de repintado según si la ventana está oculta y si hay vídeo o avisos.
 fn repaint_interval(hidden: bool, has_tiles: bool, has_notices: bool) -> Duration {
     if !hidden && (has_tiles || has_notices) {
@@ -570,6 +598,8 @@ pub struct App {
     pub store: SessionStore,
     pub helix: Helix,
     session_seen: u64,
+    /// Época de sesión que sube al iniciar, restaurar o cerrar sesión para descartar sondeos tardíos.
+    session_epoch: u64,
     session_checked: bool,
     pub chat_tx: tokio::sync::mpsc::UnboundedSender<ChatCmd>,
     pub images: ImageCache,
@@ -657,6 +687,8 @@ pub struct App {
     pub search_input: String,
     pub notices: VecDeque<(Instant, String)>,
     pending_channel: Option<String>,
+    /// Instante desde el que espera `pending_channel` a que concluya la detección de `--media-controls`.
+    pending_channel_since: Option<Instant>,
     mini_rect: Option<egui::Rect>,
     /// Cambia al reducir la barra lateral arrastrándola, para que el panel nuevo recupere
     /// el ancho guardado.
@@ -716,6 +748,7 @@ impl App {
             store,
             helix,
             session_seen: 0,
+            session_epoch: 0,
             session_checked: false,
             chat_tx,
             images,
@@ -792,6 +825,7 @@ impl App {
             open_input: String::new(),
             search_input: String::new(),
             notices: VecDeque::new(),
+            pending_channel_since: open_channel.as_ref().map(|_| Instant::now()),
             pending_channel: open_channel,
             mini_rect: None,
             sidebar_gen: 0,
@@ -1087,9 +1121,11 @@ impl App {
     // ------------------------------------------------------------ cargas en segundo plano
 
     pub fn poll_followed(&mut self, with_channels: bool) {
-        if !self.logged_in() {
+        let Some(session) = self.session() else {
             return;
-        }
+        };
+        let session_epoch = self.session_epoch;
+        let user_id = session.user_id;
         self.followed_polled = Some(Instant::now());
         let need_channels = with_channels
             || self
@@ -1114,7 +1150,12 @@ impl App {
                 None
             };
             let ids = missing_avatar_ids(live.as_deref().ok(), channels.as_deref(), &known);
-            b.send(Event::Followed { live, channels });
+            b.send(Event::Followed {
+                session_epoch,
+                user_id,
+                live,
+                channels,
+            });
             if !ids.is_empty()
                 && let Ok(users) = h.users_by_id(&ids).await
             {
@@ -1399,6 +1440,11 @@ impl App {
         });
     }
 
+    fn start_session_epoch(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.alert_state.reset();
+    }
+
     pub fn logout(&mut self) {
         if let Some(s) = self.session() {
             let http = self.http.clone();
@@ -1407,11 +1453,14 @@ impl App {
             });
         }
         self.store.set(None);
+        // Sincronizamos `session_seen` para que `on_session_changed` no vuelva a subir la época.
+        self.session_seen = self.store.version();
+        self.start_session_epoch();
+        let _ = self.chat_tx.send(ChatCmd::Login(None));
         self.followed_live.clear();
         self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
         self.followed.clear();
         self.followed_ver = self.followed_ver.wrapping_add(1);
-        self.alert_state.reset();
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
     }
@@ -1434,6 +1483,8 @@ impl App {
                 self.load_badges(Some(room));
             }
             self.poll_stream_info();
+        } else {
+            self.start_session_epoch();
         }
     }
 
@@ -1451,24 +1502,12 @@ impl App {
                     );
                 }
             }
-            Event::Followed { live, channels } => {
-                match live {
-                    Ok(live) => {
-                        self.followed_error = None;
-                        self.check_alerts(&live);
-                        self.followed_live = live;
-                        self.followed_live
-                            .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
-                        self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
-                    }
-                    Err(e) => self.followed_error = Some(e),
-                }
-                if let Some(mut c) = channels {
-                    c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
-                    self.followed = c;
-                    self.followed_ver = self.followed_ver.wrapping_add(1);
-                }
-            }
+            Event::Followed {
+                session_epoch,
+                user_id,
+                live,
+                channels,
+            } => self.handle_followed_loaded(session_epoch, &user_id, live, channels),
             Event::ChatHistory(login, lines) => self.insert_history(&login, lines),
             Event::About(login, result) => self.handle_about_loaded(login, result),
             Event::TwitchEmotes(login, list) => {
@@ -1543,6 +1582,44 @@ impl App {
             },
             Event::Chat(ev) => self.handle_chat(ev),
             Event::Player { tile, ev } => self.handle_player(tile, ev),
+        }
+    }
+
+    fn handle_followed_loaded(
+        &mut self,
+        session_epoch: u64,
+        user_id: &str,
+        live: Result<Vec<helix::Stream>, String>,
+        channels: Option<Vec<helix::FollowedChannel>>,
+    ) {
+        let current_user = self.session().map(|s| s.user_id);
+        if !followed_matches_session(
+            session_epoch,
+            self.session_epoch,
+            user_id,
+            current_user.as_deref(),
+        ) {
+            log::debug!(
+                "respuesta tardía de canales seguidos descartada (época {session_epoch} != {})",
+                self.session_epoch
+            );
+            return;
+        }
+        match live {
+            Ok(live) => {
+                self.followed_error = None;
+                self.check_alerts(&live);
+                self.followed_live = live;
+                self.followed_live
+                    .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
+                self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
+            }
+            Err(e) => self.followed_error = Some(e),
+        }
+        if let Some(mut c) = channels {
+            c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
+            self.followed = c;
+            self.followed_ver = self.followed_ver.wrapping_add(1);
         }
     }
 
@@ -1654,6 +1731,7 @@ impl App {
             }
             AuthEvent::Done(Ok(session)) => {
                 self.notice(format!("Sesión iniciada como {}", session.login));
+                self.start_session_epoch();
                 self.store.set(Some(session));
                 self.login_state = LoginState::Idle;
                 if self.page == Page::Settings {
@@ -1666,6 +1744,7 @@ impl App {
                 match outcome {
                     auth::RestoreOutcome::Valid { session, changed } => {
                         log::info!("sesión restaurada: {}", session.login);
+                        self.start_session_epoch();
                         if changed {
                             self.store.set(Some(session));
                         } else {
@@ -1676,6 +1755,7 @@ impl App {
                         log::warn!(
                             "no se pudo comprobar la sesión al arrancar ({reason}); se conserva la guardada"
                         );
+                        self.start_session_epoch();
                         self.store.set_loaded(session);
                     }
                     auth::RestoreOutcome::Invalid(reason) => {
@@ -1997,6 +2077,54 @@ impl App {
         }
     }
 
+    /// Encola uno o varios canales separados por comas en el flujo de `pending_channel`.
+    pub(super) fn enqueue_pending_channels(&mut self, channels: String) {
+        self.pending_channel_since.get_or_insert_with(Instant::now);
+        match &mut self.pending_channel {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(',');
+                existing.push_str(&channels);
+            }
+            slot => *slot = Some(channels),
+        }
+    }
+
+    /// Abre `pending_channel` cuando `--media-controls` ya se detectó, expiró el tope o falta mpv.
+    fn maybe_open_pending_channels(&mut self, ctx: &egui::Context) {
+        if self.main_hwnd.is_none() || self.pending_channel.is_none() {
+            return;
+        }
+        let waited = self
+            .pending_channel_since
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if !pending_channel_ready(
+            self.tools.mpv.is_some(),
+            self.tools.mpv_media_controls.is_some(),
+            waited,
+            MEDIA_CONTROLS_WAIT_MAX,
+        ) {
+            ctx.request_repaint_after(MEDIA_CONTROLS_WAIT_MAX.saturating_sub(waited));
+            return;
+        }
+        self.pending_channel_since = None;
+        if let Some(list) = self.pending_channel.take() {
+            // "--channel a,b,c": el primero en grande y el resto en el mosaico.
+            for (i, login) in list
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .enumerate()
+            {
+                if i == 0 {
+                    self.open_live(None, login);
+                } else {
+                    self.add_to_mosaic(login);
+                }
+            }
+        }
+    }
+
     fn capture_hwnd(&mut self, frame: &eframe::Frame) {
         if self.main_hwnd.is_some() {
             return;
@@ -2026,23 +2154,7 @@ impl eframe::App for App {
             self.setup_desktop();
         }
         self.images.poll();
-        if self.main_hwnd.is_some()
-            && let Some(list) = self.pending_channel.take()
-        {
-            // "--channel a,b,c": el primero en grande y el resto en el mosaico.
-            for (i, login) in list
-                .split(',')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .enumerate()
-            {
-                if i == 0 {
-                    self.open_live(None, login);
-                } else {
-                    self.add_to_mosaic(login);
-                }
-            }
-        }
+        self.maybe_open_pending_channels(ui.ctx());
         self.handle_shortcuts(ui.ctx());
         self.draw(ui);
         let ctx = ui.ctx().clone();
@@ -2058,7 +2170,10 @@ impl eframe::App for App {
         self.save_config();
         self.tiles.clear();
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_background();
+            // `shutdown_timeout` deja terminar tareas `spawn_blocking` en curso (p. ej.
+            // decodificación/escrituras `.tmp` de caché de imágenes) hasta 400 ms; no espera
+            // tareas async pendientes.
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }
 
@@ -2646,5 +2761,68 @@ mod tests {
             expired_at + ONE_SECOND,
             super::PAGE_DATA_TTL
         ));
+    }
+
+    #[test]
+    fn followed_event_from_previous_session_or_user_is_rejected() {
+        /// Época de sesión en la que se lanzó la consulta de canales seguidos.
+        const EPOCH_A: u64 = 1;
+        /// Época siguiente tras cerrar sesión o cambiar de cuenta.
+        const EPOCH_B: u64 = 2;
+
+        assert!(
+            super::followed_matches_session(EPOCH_A, EPOCH_A, "cuenta_a", Some("cuenta_a")),
+            "misma época y mismo usuario deben aceptarse"
+        );
+        assert!(
+            !super::followed_matches_session(EPOCH_A, EPOCH_B, "cuenta_a", None),
+            "tras cerrar sesión debe descartarse la respuesta tardía"
+        );
+        assert!(
+            !super::followed_matches_session(EPOCH_A, EPOCH_B, "cuenta_a", Some("cuenta_b")),
+            "tras cambiar de cuenta debe descartarse la respuesta de la cuenta anterior"
+        );
+        assert!(
+            !super::followed_matches_session(EPOCH_A, EPOCH_B, "cuenta_a", Some("cuenta_a")),
+            "si se cerró y volvió a iniciar sesión, la época antigua debe descartarse"
+        );
+        assert!(
+            !super::followed_matches_session(EPOCH_A, EPOCH_A, "cuenta_a", None),
+            "sin sesión activa nunca debe aceptarse una respuesta de seguidos"
+        );
+    }
+
+    #[test]
+    fn pending_channel_waits_until_media_controls_known_timeout_or_no_mpv() {
+        /// Espera parcial inferior al tope de 3 s.
+        const HALF_SECOND: std::time::Duration = std::time::Duration::from_millis(500);
+        /// Espera superior al tope para comprobar la salida por tiempo límite.
+        const OVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+        assert!(
+            !super::pending_channel_ready(true, false, HALF_SECOND, super::MEDIA_CONTROLS_WAIT_MAX),
+            "con mpv presente y detección en curso dentro del límite debe esperar"
+        );
+        assert!(
+            super::pending_channel_ready(true, true, HALF_SECOND, super::MEDIA_CONTROLS_WAIT_MAX),
+            "en cuanto se conoce soporte de --media-controls debe abrir ya"
+        );
+        assert!(
+            super::pending_channel_ready(
+                true,
+                false,
+                super::MEDIA_CONTROLS_WAIT_MAX,
+                super::MEDIA_CONTROLS_WAIT_MAX
+            ),
+            "al alcanzar el límite de espera debe abrir ya sin bloquear"
+        );
+        assert!(
+            super::pending_channel_ready(true, false, OVER_LIMIT, super::MEDIA_CONTROLS_WAIT_MAX),
+            "pasado el límite debe abrir ya"
+        );
+        assert!(
+            super::pending_channel_ready(false, false, HALF_SECOND, super::MEDIA_CONTROLS_WAIT_MAX),
+            "si no hay mpv configurado no tiene sentido esperar"
+        );
     }
 }
