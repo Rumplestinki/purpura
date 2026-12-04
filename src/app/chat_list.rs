@@ -500,7 +500,7 @@ fn empty_list(ui: &mut egui::Ui, chat: &ChannelChat) {
         return;
     }
     ui.horizontal(|ui| {
-        ui.spinner();
+        widgets::loading(ui);
         ui.label(widgets::dim("Conectado. Esperando mensajes…").size(13.0));
     });
 }

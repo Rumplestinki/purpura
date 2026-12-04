@@ -248,7 +248,7 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mu
         );
     }
     if p.buffering {
-        ui.spinner();
+        widgets::loading(ui);
     }
 }
 

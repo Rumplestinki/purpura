@@ -67,7 +67,7 @@ impl App {
             }
             _ => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    widgets::loading(ui);
                     ui.label(widgets::dim("Cargando la información del canal…"));
                 });
             }

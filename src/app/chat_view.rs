@@ -80,7 +80,7 @@ impl App {
             return;
         };
         let Some(mut chat) = self.chats.remove(&login) else {
-            ui.spinner();
+            widgets::loading(ui);
             return;
         };
 

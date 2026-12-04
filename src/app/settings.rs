@@ -138,7 +138,7 @@ impl App {
                 }
                 LoginState::Requesting => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        widgets::loading(ui);
                         ui.label("Contactando con Twitch…");
                     });
                 }
@@ -158,7 +158,7 @@ impl App {
                         if ui.button("Copiar código").clicked() {
                             ui.ctx().copy_text(code.user_code.clone());
                         }
-                        ui.spinner();
+                        widgets::loading(ui);
                         ui.label(widgets::dim("Esperando la autorización…"));
                     });
                 }
