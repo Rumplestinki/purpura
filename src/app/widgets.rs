@@ -358,6 +358,19 @@ pub fn nav_tab(
     selected: bool,
     size: f32,
 ) -> egui::Response {
+    nav_tab_tinted(ui, group, label, selected, size, 0.0)
+}
+
+/// Como [`nav_tab`], con el texto teñido hacia el color de acento en proporción `tint`
+/// (0 = color normal, 1 = acento), p. ej. el pulso de «Momentos (n)».
+pub fn nav_tab_tinted(
+    ui: &mut egui::Ui,
+    group: &mut TabGroup,
+    label: &str,
+    selected: bool,
+    size: f32,
+    tint: f32,
+) -> egui::Response {
     let font = style::bold_font(size);
     let galley = ui
         .painter()
@@ -369,10 +382,15 @@ pub fn nav_tab(
         selected || resp.hovered(),
         style::motion(0.1),
     );
-    let color = if selected {
+    let base = if selected {
         style::TEXT
     } else {
         lerp_color(style::TEXT_DIM, style::TEXT, t)
+    };
+    let color = if tint > 0.0 {
+        lerp_color(base, style::accent(), tint.min(1.0))
+    } else {
+        base
     };
     let pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(pos, galley, color);
