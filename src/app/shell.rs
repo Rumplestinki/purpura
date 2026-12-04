@@ -4,6 +4,23 @@ use eframe::egui;
 
 use super::{App, Page, SavedWindow, layout, style};
 
+/// Duración del fundido del contenido al cambiar de página.
+const PAGE_FADE_SECS: f32 = 0.15;
+
+/// Opacidad del contenido de la página: cuando `epoch` cambia arranca en 0 y sube a 1 en
+/// `dur` segundos (con `dur == 0` queda en 1 al instante). El primer fotograma no se funde.
+fn page_fade(ctx: &egui::Context, epoch: u64, dur: f32) -> f32 {
+    let id = egui::Id::unique("page_fade");
+    let seen = ctx.data(|d| d.get_temp::<u64>(id));
+    if seen != Some(epoch) {
+        ctx.data_mut(|d| d.insert_temp(id, epoch));
+        if seen.is_some() {
+            ctx.animate_value_with_time(id, 0.0, 0.0);
+        }
+    }
+    ctx.animate_value_with_time(id, 1.0, dur)
+}
+
 impl App {
     pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
         if self.pip.is_some() {
@@ -68,6 +85,14 @@ impl App {
     }
 
     fn draw_page(&mut self, ui: &mut egui::Ui) {
+        // Sólo fundido, sin desplazamiento; nunca en Watch. El mini reproductor flotante se
+        // dibuja aparte y no se ve afectado.
+        if self.page != Page::Watch {
+            let opacity = page_fade(ui.ctx(), self.page_epoch, style::motion(PAGE_FADE_SECS));
+            if opacity < 1.0 {
+                ui.multiply_opacity(opacity);
+            }
+        }
         match self.page.clone() {
             Page::Following => self.page_following(ui),
             Page::Explore => self.page_explore(ui),
@@ -213,5 +238,66 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(480.0, 298.0)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Un fotograma a `time` segundos: devuelve la opacidad y la espera de repintado pedida.
+    fn frame(ctx: &egui::Context, time: f64, epoch: u64, dur: f32) -> (f32, Duration) {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut opacity = -1.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            opacity = page_fade(ui.ctx(), epoch, dur);
+        });
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        (opacity, delay)
+    }
+
+    #[test]
+    fn page_fade_starts_opaque_and_fades_in_only_after_a_page_change() {
+        let ctx = egui::Context::default();
+        // Arranque: la primera página no se funde (un `Context` nuevo repinta sus dos primeros
+        // fotogramas por sí mismo) y luego no programa repintados.
+        assert_eq!(frame(&ctx, 0.0, 0, PAGE_FADE_SECS).0, 1.0);
+        assert_eq!(frame(&ctx, 0.05, 0, PAGE_FADE_SECS).0, 1.0);
+        assert_eq!(frame(&ctx, 0.5, 0, PAGE_FADE_SECS), (1.0, Duration::MAX));
+
+        // Cambio de página: empieza transparente y pide repintado.
+        let (opacity, delay) = frame(&ctx, 1.0, 1, PAGE_FADE_SECS);
+        assert!(opacity < 0.2, "opacidad inicial {opacity}");
+        assert_eq!(delay, Duration::ZERO);
+
+        // A mitad (75 ms) va por la mitad, aún repintando.
+        let (opacity, delay) = frame(&ctx, 1.075, 1, PAGE_FADE_SECS);
+        assert!(opacity > 0.3 && opacity < 0.9, "opacidad a mitad {opacity}");
+        assert_eq!(delay, Duration::ZERO);
+
+        // Pasados 150 ms: opaca. Tras el fotograma de cortesía de egui, nada más.
+        assert_eq!(frame(&ctx, 1.16, 1, PAGE_FADE_SECS).0, 1.0);
+        assert_eq!(frame(&ctx, 1.17, 1, PAGE_FADE_SECS), (1.0, Duration::MAX));
+        assert_eq!(frame(&ctx, 3.0, 1, PAGE_FADE_SECS), (1.0, Duration::MAX));
+    }
+
+    #[test]
+    fn page_fade_is_instant_without_motion() {
+        let ctx = egui::Context::default();
+        let dur = style::motion_duration(false, PAGE_FADE_SECS);
+        assert_eq!(frame(&ctx, 0.0, 0, dur).0, 1.0);
+        assert_eq!(frame(&ctx, 0.05, 0, dur).0, 1.0);
+        assert_eq!(frame(&ctx, 0.5, 0, dur), (1.0, Duration::MAX));
+        assert_eq!(frame(&ctx, 1.0, 1, dur), (1.0, Duration::MAX));
+        assert_eq!(frame(&ctx, 1.01, 2, dur), (1.0, Duration::MAX));
     }
 }
