@@ -1,0 +1,818 @@
+//! Panel de chat: mensajes, entrada y momentos (la tarjeta de usuario está en `user_card`).
+
+use eframe::egui::{self, Color32, RichText, Sense};
+
+use super::moderation::{ChatCommand, Moderation, PendingKind, normalize_me, parse_command};
+use super::{App, ChannelChat, ChatTab, UserCard, layout, style, widgets};
+use crate::chat::{ChatCmd, ChatLine, LineKind, Token};
+use crate::images::ImgKind;
+
+pub(super) enum LineAction {
+    None,
+    Card(Box<UserCard>),
+    OpenChannel(String),
+    Unban(String),
+    Reply(String, String),
+    Mention(String),
+    Delete(String),
+    Timeout(String, String, u32),
+    Ban(String, String),
+    Warn(String, String),
+    Ignore(String),
+}
+
+impl App {
+    /// Chat a la derecha. Si el ancho guardado no cabe, se usa un panel aparte de ancho fijo
+    /// para que el redimensionable conserve el ancho elegido cuando la ventana vuelva a crecer.
+    pub(super) fn draw_chat_panel(&mut self, ui: &mut egui::Ui, max_width: f32) {
+        let frame = egui::Frame::new()
+            .fill(style::panel())
+            .inner_margin(egui::Margin::symmetric(8, 6));
+        if self.cfg.chat_width > max_width {
+            egui::Panel::right("chat_panel_fit")
+                .exact_size(max_width)
+                .resizable(false)
+                .frame(frame)
+                .show(ui, |ui| self.draw_chat_contents(ui));
+            return;
+        }
+        let resp = egui::Panel::right("chat_panel")
+            .resizable(true)
+            .default_size(self.cfg.chat_width)
+            .size_range(layout::MIN_CHAT_W..=max_width)
+            .frame(frame)
+            .show(ui, |ui| self.draw_chat_contents(ui));
+        let w = resp.response.rect.width();
+        if super::user_resized(ui.ctx(), w, self.cfg.chat_width) {
+            self.cfg.chat_width = w;
+            self.mark_dirty();
+        }
+    }
+
+    /// Chat debajo del vídeo (ventana estrecha pero alta).
+    pub(super) fn draw_chat_bottom(&mut self, ui: &mut egui::Ui, height: f32) {
+        let resp = egui::Panel::bottom("chat_bottom")
+            .exact_size(height)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(style::panel())
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| self.draw_chat_contents(ui));
+        let r = resp.response.rect;
+        ui.painter().hline(
+            r.x_range(),
+            r.top(),
+            egui::Stroke::new(1.0, style::border()),
+        );
+    }
+
+    pub(super) fn draw_chat_contents(&mut self, ui: &mut egui::Ui) {
+        let Some(login) = self.focused_chat_login() else {
+            widgets::empty_state(
+                ui,
+                "💬",
+                "Sin chat",
+                "El chat sólo está disponible en directos.",
+            );
+            return;
+        };
+        let Some(mut chat) = self.chats.remove(&login) else {
+            ui.spinner();
+            return;
+        };
+
+        // Pestañas, herramientas y modos del chat en una sola fila (el canal ya se ve bajo el
+        // vídeo: no hace falta repetirlo aquí).
+        let modes = chat_modes(&chat);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::nav_tab(ui, "Chat", chat.tab == ChatTab::Chat, 13.0).clicked() {
+                chat.tab = ChatTab::Chat;
+            }
+            let moments_label = if chat.unread_moments > 0 {
+                format!("🔥 Momentos ({})", chat.unread_moments)
+            } else {
+                format!("Momentos ({})", chat.moments.len())
+            };
+            if widgets::nav_tab(ui, &moments_label, chat.tab == ChatTab::Moments, 13.0).clicked() {
+                chat.tab = ChatTab::Moments;
+                chat.unread_moments = 0;
+            }
+            let popped = self.chat_window;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.chat_tools_row(ui, &mut chat, popped);
+                mode_tags(ui, &modes);
+            });
+        });
+        let line = ui.cursor().top() - 1.0;
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            line,
+            egui::Stroke::new(1.0, style::border()),
+        );
+        ui.add_space(4.0);
+
+        match chat.tab {
+            ChatTab::Chat => self.draw_chat_tab(ui, &mut chat),
+            ChatTab::Moments => self.draw_moments_tab(ui, &mut chat),
+        }
+        self.chats.insert(login, chat);
+    }
+
+    /// Nombre visible del canal (el de la API si ya se conoce).
+    fn display_name(&self, login: &str) -> String {
+        self.stream_info
+            .get(login)
+            .map(|s| s.user_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| login.to_string())
+    }
+
+    fn draw_chat_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
+        // La confirmación de moderación va arriba: así se reserva su sitio antes de medir la lista.
+        self.draw_pending(ui, chat);
+
+        // Mensajes, o la tarjeta del usuario elegido en su lugar.
+        let input_h = 64.0 + if chat.reply_to.is_some() { 22.0 } else { 0.0 };
+        // Con poco sitio (chat debajo y una confirmación abierta) la lista cede antes que la
+        // entrada, que debe seguir visible.
+        let list_h = (ui.available_height() - input_h).max(30.0);
+        let actions = if chat.user_card.is_some() {
+            self.draw_user_card(ui, chat, list_h)
+        } else {
+            self.draw_chat_list(ui, chat, list_h)
+        };
+
+        for a in actions {
+            self.apply_line_action(chat, a);
+        }
+
+        // Entrada.
+        ui.add_space(4.0);
+        if let Some((_, name)) = chat.reply_to.clone() {
+            ui.horizontal(|ui| {
+                ui.label(widgets::dim(format!("↩ Respondiendo a @{name}")).size(12.0));
+                if ui.small_button("✕").clicked() {
+                    chat.reply_to = None;
+                }
+            });
+        }
+        let logged = self.logged_in();
+        let input_id = egui::Id::unique(("chat_input", chat.login.as_str()));
+        // En el chat combinado del mosaico se escribe en el canal que tiene el sonido.
+        let hint = if !logged {
+            "Inicia sesión para escribir".to_string()
+        } else if self.combined_chat_active() {
+            format!(
+                "Enviar a {} (el canal con sonido)",
+                self.display_name(&chat.login)
+            )
+        } else {
+            "Enviar un mensaje (Tab completa emotes y nombres)".to_string()
+        };
+        let panel = ui.max_rect();
+        let mut picker_button: Option<egui::Rect> = None;
+        let row = ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 30.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if logged {
+                    let b = widgets::ghost_button("☺", 17.0).selected(chat.picker.open);
+                    let r = ui.add(b).on_hover_text("Emotes");
+                    if r.clicked() {
+                        chat.picker.open = !chat.picker.open;
+                    }
+                    picker_button = Some(r.rect);
+                }
+                ui.add_enabled(
+                    logged,
+                    egui::TextEdit::singleline(&mut chat.input)
+                        .id(input_id)
+                        .hint_text(hint)
+                        .desired_width(ui.available_width())
+                        .lock_focus(true)
+                        .char_limit(500),
+                )
+            },
+        );
+        let resp = row.inner;
+        if chat.picker.open {
+            let ctx = ui.ctx().clone();
+            self.draw_emote_picker(
+                &ctx,
+                chat,
+                row.response.rect,
+                panel,
+                input_id,
+                picker_button,
+            );
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+            self.autocomplete(ui.ctx(), input_id, chat);
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let text = chat.input.trim().to_string();
+            if !text.is_empty() {
+                self.send_chat(chat, text);
+                chat.input.clear();
+            }
+            resp.request_focus();
+        }
+        if !logged && ui.link("Iniciar sesión").clicked() {
+            self.navigate(super::Page::Settings);
+        }
+    }
+
+    /// `margin`: margen vertical según la densidad; `tag`: canal del mensaje (chat combinado).
+    pub(super) fn draw_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        line: &ChatLine,
+        font: f32,
+        is_mod: bool,
+        margin: i8,
+        tag: Option<&str>,
+    ) -> LineAction {
+        let mut action = LineAction::None;
+        let bg = if line.mention {
+            Some(style::MENTION_BG)
+        } else if line.highlight {
+            Some(style::highlight_bg())
+        } else if line.kind == LineKind::System {
+            Some(Color32::from_rgb(30, 26, 44))
+        } else {
+            None
+        };
+        let frame = egui::Frame::new()
+            .fill(bg.unwrap_or(Color32::TRANSPARENT))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(4, margin));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(sys) = &line.system_text {
+                ui.label(
+                    RichText::new(sys)
+                        .italics()
+                        .size(font - 1.0)
+                        .color(style::accent()),
+                );
+            }
+            if line.text.is_empty() && line.display.is_empty() {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                if self.cfg.show_timestamps {
+                    ui.label(widgets::dim(line.time.format("%H:%M").to_string()).size(font - 3.0));
+                }
+                if let Some(channel) = tag {
+                    widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
+                }
+                if let Some((who, text)) = &line.reply_to {
+                    ui.label(
+                        widgets::dim(format!(
+                            "↩ @{who}: {}",
+                            text.chars().take(40).collect::<String>()
+                        ))
+                        .size(font - 3.0),
+                    );
+                    ui.end_row();
+                }
+                if self.cfg.show_badges {
+                    for (set, ver) in &line.badges {
+                        let key = (set.clone(), ver.clone());
+                        let found = self
+                            .channel_badges
+                            .get(&line.channel)
+                            .and_then(|m| m.get(&key))
+                            .or_else(|| self.global_badges.get(&key))
+                            .cloned();
+                        if let Some((url, title)) = found
+                            && let Some(r) = widgets::inline_image(
+                                ui,
+                                &mut self.images,
+                                &url,
+                                ImgKind::Badge,
+                                font + 2.0,
+                            )
+                        {
+                            r.on_hover_text(title);
+                        }
+                    }
+                }
+                let color = line
+                    .color
+                    .map(style::readable)
+                    .unwrap_or_else(|| style::name_color(&line.login));
+                let name = ui.add(
+                    egui::Label::new(
+                        RichText::new(&line.display)
+                            .color(color)
+                            .family(style::bold())
+                            .size(font),
+                    )
+                    .sense(Sense::click()),
+                );
+                if name.clicked() {
+                    action = LineAction::Card(Box::new(UserCard::from_line(line)));
+                }
+                // En el chat combinado sólo se responde a mensajes del canal en el que se escribe.
+                let can_reply = tag.is_none()
+                    || self.tiles.get(self.focused).and_then(|t| t.chat_login())
+                        == Some(line.channel.as_str());
+                name.context_menu(|ui| {
+                    if can_reply && ui.button("↩ Responder").clicked() {
+                        action = LineAction::Reply(line.id.clone(), line.display.clone());
+                        ui.close();
+                    }
+                    if ui.button("@ Mencionar").clicked() {
+                        action = LineAction::Mention(line.display.clone());
+                        ui.close();
+                    }
+                    if ui.button("📋 Copiar mensaje").clicked() {
+                        ui.ctx().copy_text(line.text.clone());
+                        ui.close();
+                    }
+                    if ui.button("🚫 Ignorar a este usuario").clicked() {
+                        action = LineAction::Ignore(line.login.clone());
+                        ui.close();
+                    }
+                    if is_mod {
+                        ui.separator();
+                        if ui.button("🗑 Borrar mensaje").clicked() {
+                            action = LineAction::Delete(line.id.clone());
+                            ui.close();
+                        }
+                        if ui.button("⏱ Expulsar 10 min").clicked() {
+                            action =
+                                LineAction::Timeout(line.login.clone(), line.user_id.clone(), 600);
+                            ui.close();
+                        }
+                        if ui.button("⛔ Banear…").clicked() {
+                            action = LineAction::Ban(line.login.clone(), line.user_id.clone());
+                            ui.close();
+                        }
+                    }
+                });
+                if line.kind != LineKind::Action {
+                    ui.label(RichText::new(":").size(font));
+                }
+                if line.deleted {
+                    ui.label(widgets::dim("‹mensaje eliminado›").italics().size(font));
+                    return;
+                }
+                let text_color = if line.kind == LineKind::Action {
+                    color
+                } else {
+                    style::TEXT
+                };
+                let emote_h = (font * 2.0).round();
+                for tok in &line.tokens {
+                    match tok {
+                        Token::Text(t) => {
+                            ui.label(RichText::new(t).size(font).color(text_color));
+                        }
+                        Token::Emote {
+                            code, url, source, ..
+                        } => {
+                            match widgets::inline_image(
+                                ui,
+                                &mut self.images,
+                                url,
+                                ImgKind::Emote,
+                                emote_h,
+                            ) {
+                                Some(r) => {
+                                    r.on_hover_text(format!("{code} ({source})"));
+                                }
+                                None => {
+                                    ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
+                                }
+                            }
+                        }
+                        Token::Link(url) => {
+                            if ui
+                                .link(RichText::new(url).size(font))
+                                .on_hover_text("Abrir en el navegador")
+                                .clicked()
+                            {
+                                let target = if url.starts_with("www.") {
+                                    format!("https://{url}")
+                                } else {
+                                    url.clone()
+                                };
+                                let _ = open::that(target);
+                            }
+                        }
+                        Token::Mention(m) => {
+                            ui.label(
+                                RichText::new(m)
+                                    .size(font)
+                                    .family(style::bold())
+                                    .color(style::TEXT),
+                            );
+                        }
+                    }
+                }
+                if let Some(bits) = line.bits {
+                    ui.label(
+                        RichText::new(format!("💎 {bits}"))
+                            .size(font - 1.0)
+                            .color(style::accent()),
+                    );
+                }
+            });
+        });
+        action
+    }
+
+    fn apply_line_action(&mut self, chat: &mut ChannelChat, action: LineAction) {
+        match action {
+            LineAction::None => {}
+            LineAction::Card(card) => self.open_user_card(chat, *card),
+            LineAction::OpenChannel(login) => self.navigate(super::Page::Channel(login)),
+            LineAction::Unban(login) => self.moderate(chat, Moderation::Unban(login)),
+            LineAction::Reply(id, name) => chat.reply_to = Some((id, name)),
+            LineAction::Mention(name) => {
+                if !chat.input.is_empty() && !chat.input.ends_with(' ') {
+                    chat.input.push(' ');
+                }
+                chat.input.push_str(&format!("@{name} "));
+            }
+            LineAction::Delete(id) => self.moderate(chat, Moderation::Delete(id)),
+            LineAction::Timeout(login, uid, secs) => {
+                self.moderate(chat, Moderation::Timeout(login, uid, secs, String::new()))
+            }
+            // Banear y advertir piden confirmación (un clic por error no debe banear a nadie).
+            LineAction::Ban(login, uid) => self.ask(chat, PendingKind::Ban, login, uid),
+            LineAction::Warn(login, uid) => self.ask(chat, PendingKind::Warn, login, uid),
+            LineAction::Ignore(login) => {
+                let text = if self.toggle_ignored(&login) {
+                    format!(
+                        "Ignoras a {login}: sus mensajes no se mostrarán. Se deshace en su tarjeta o en Ajustes → Chat."
+                    )
+                } else {
+                    format!("Ya no ignoras a {login}.")
+                };
+                chat.local_notice(&text);
+                chat.user_card = None;
+            }
+        }
+    }
+
+    fn autocomplete(&self, ctx: &egui::Context, id: egui::Id, chat: &mut ChannelChat) {
+        let start = chat.input.rfind(' ').map(|i| i + 1).unwrap_or(0);
+        let word = chat.input[start..].to_string();
+        if word.is_empty() {
+            return;
+        }
+        let (prefix, at) = match word.strip_prefix('@') {
+            Some(w) => (w.to_lowercase(), true),
+            None => (word.to_lowercase(), false),
+        };
+        let mut candidates: Vec<String> = chat
+            .chatters
+            .iter()
+            .rev()
+            .filter(|n| n.to_lowercase().starts_with(&prefix))
+            .map(|n| format!("@{n}"))
+            .collect();
+        if !at {
+            let mut emotes: Vec<&String> = chat
+                .emotes
+                .keys()
+                .chain(self.global_emotes.keys())
+                .filter(|c| c.to_lowercase().starts_with(&prefix))
+                .collect();
+            emotes.sort();
+            emotes.dedup();
+            candidates.splice(0..0, emotes.into_iter().cloned());
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        // Si la palabra ya es un candidato, se pasa al siguiente (Tab repetido).
+        let next = candidates
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&word))
+            .map(|i| (i + 1) % candidates.len())
+            .unwrap_or(0);
+        chat.input.replace_range(start.., &candidates[next]);
+        chat.input.push(' ');
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            let end = chat.input.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(end),
+                )));
+            state.store(ctx, id);
+        }
+    }
+
+    fn send_chat(&mut self, chat: &mut ChannelChat, text: String) {
+        let text = normalize_me(&text);
+        if let Some(cmd) = text.strip_prefix('/') {
+            match parse_command(cmd) {
+                ChatCommand::Send => {}
+                ChatCommand::Help => {
+                    chat.local_notice(super::moderation::help());
+                    return;
+                }
+                ChatCommand::Error(e) => {
+                    chat.local_notice(&e);
+                    return;
+                }
+                // Escrito a mano: se ejecuta sin pedir confirmación.
+                ChatCommand::Mod(action) => {
+                    self.moderate(chat, action);
+                    return;
+                }
+            }
+        }
+        let reply = chat.reply_to.take();
+        let _ = self.chat_tx.send(ChatCmd::Say {
+            channel: chat.login.clone(),
+            text: text.clone(),
+            reply_to: reply.as_ref().map(|(id, _)| id.clone()),
+        });
+        // Twitch no reenvía nuestros propios mensajes: se añaden localmente.
+        if let Some(s) = self.session() {
+            let (is_action, body) = match text.strip_prefix("/me ") {
+                Some(b) => (true, b.to_string()),
+                None => (false, text),
+            };
+            let own_emotes: std::collections::HashMap<String, String> = chat
+                .twitch_emotes
+                .iter()
+                .map(|e| (e.name.clone(), e.id.clone()))
+                .collect();
+            let twitch_emotes = crate::chat::own_twitch_emotes(&body, &own_emotes);
+            let mut line = ChatLine {
+                id: format!(
+                    "own-{}",
+                    chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+                ),
+                channel: chat.login.clone(),
+                user_id: s.user_id.clone(),
+                login: s.login.clone(),
+                display: s.login.clone(),
+                color: None,
+                badges: Vec::new(),
+                text: body,
+                twitch_emotes,
+                kind: if is_action {
+                    LineKind::Action
+                } else {
+                    LineKind::Normal
+                },
+                system_text: None,
+                time: chrono::Local::now(),
+                reply_to: reply.map(|(_, name)| (name, String::new())),
+                bits: None,
+                tokens: Vec::new(),
+                deleted: false,
+                mention: false,
+                highlight: false,
+                historical: false,
+            };
+            let global = &self.global_emotes;
+            let channel = &chat.emotes;
+            line.tokens = crate::chat::tokenize(&line.text, &[], |w| {
+                channel.get(w).or_else(|| global.get(w))
+            });
+            chat.lines.push_back(line);
+            while chat.lines.len() > super::MAX_CHAT_LINES {
+                chat.lines.pop_front();
+            }
+        }
+    }
+
+    fn draw_moments_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
+        chat.unread_moments = 0;
+        ui.label(
+            widgets::dim(format!(
+                "Picos de actividad del chat. Puedes volver a ellos mientras sigan en el búfer de retroceso ({} min).",
+                self.cfg.rewind_minutes
+            ))
+            .size(12.0),
+        );
+        if !self.cfg.moments_enabled {
+            ui.label(RichText::new("La detección está desactivada en Ajustes.").color(style::WARN));
+        }
+        ui.add_space(6.0);
+        let tile_idx = self
+            .tiles
+            .iter()
+            .position(|t| t.live_login() == Some(chat.login.as_str()));
+        let cache = tile_idx.and_then(|i| self.tiles[i].props().cache);
+        let mut seek: Option<(usize, f64)> = None;
+        let mut clip: Option<(usize, f64)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("moments")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if chat.moments.is_empty() {
+                    ui.label(widgets::dim(
+                        "Aún no hay momentos. Aparecerán cuando el chat explote. 🔥",
+                    ));
+                }
+                for m in chat.moments.iter().rev() {
+                    egui::Frame::new()
+                        .fill(style::panel_hi())
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let ago = (chrono::Local::now() - m.at).num_seconds().max(0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("🔥 {}", m.at.format("%H:%M:%S")))
+                                        .family(style::bold()),
+                                );
+                                ui.label(widgets::dim(format!(
+                                    "hace {}",
+                                    widgets::clock(ago as f64)
+                                )));
+                            });
+                            ui.label(widgets::dim(format!(
+                                "{} mensajes en 10 s (×{:.1} de lo normal)",
+                                m.moment.messages, m.moment.ratio
+                            )));
+                            if !m.moment.top_words.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for w in &m.moment.top_words {
+                                        egui::Frame::new()
+                                            .fill(style::accent_dim())
+                                            .corner_radius(4)
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new(w).size(12.0));
+                                            });
+                                    }
+                                });
+                            }
+                            let target = m.player_pos.map(|p| p - 8.0);
+                            let available = match (tile_idx, target, cache) {
+                                (Some(_), Some(t), Some((s, e))) => t >= s && t <= e,
+                                _ => false,
+                            };
+                            ui.horizontal(|ui| {
+                                let ver = ui.add_enabled(available, egui::Button::new("▶ Ver"));
+                                if ver.clicked()
+                                    && let (Some(i), Some(t)) = (tile_idx, target)
+                                {
+                                    seek = Some((i, t));
+                                }
+                                let c =
+                                    ui.add_enabled(available, egui::Button::new("🎬 Guardar clip"));
+                                if c.clicked()
+                                    && let (Some(i), Some(t)) = (tile_idx, target)
+                                {
+                                    clip = Some((i, t + 8.0));
+                                }
+                                if !available {
+                                    ui.label(widgets::dim("fuera del búfer").size(11.0));
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some((i, t)) = seek {
+            self.seek_absolute(i, t);
+        }
+        if let Some((i, t)) = clip {
+            self.save_clip(i, Some(t));
+        }
+    }
+}
+
+/// Modos activos del chat como etiquetas cortas con su explicación.
+/// Modos del chat junto a las pestañas; si no caben todos, uno solo con la lista al pasar el
+/// ratón.
+fn mode_tags(ui: &mut egui::Ui, modes: &[(String, String)]) {
+    if modes.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let needed: f32 = modes
+        .iter()
+        .map(|(text, _)| text.chars().count() as f32 * 7.0 + 18.0)
+        .sum();
+    if needed <= ui.available_width() - 8.0 {
+        for (text, tip) in modes {
+            widgets::tag(ui, text, style::TEXT_DIM, style::panel_hi()).on_hover_text(tip);
+        }
+        return;
+    }
+    let tip = modes
+        .iter()
+        .map(|(text, desc)| format!("{text} — {desc}"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    widgets::tag(
+        ui,
+        &format!("⚙ {}", modes.len()),
+        style::TEXT_DIM,
+        style::panel_hi(),
+    )
+    .on_hover_text(tip);
+}
+
+fn chat_modes(chat: &ChannelChat) -> Vec<(String, String)> {
+    let mut modes = Vec::new();
+    if let Some(s) = chat.slow_secs {
+        modes.push((
+            format!("🐢 {s} s"),
+            format!("Modo lento: un mensaje cada {s} s"),
+        ));
+    }
+    if chat.subs_only {
+        modes.push(("⭐ Subs".into(), "Sólo suscriptores pueden escribir".into()));
+    }
+    if chat.emote_only {
+        modes.push(("😀 Emotes".into(), "Sólo se permiten emotes".into()));
+    }
+    if chat.unique_chat {
+        modes.push((
+            "1× Únicos".into(),
+            "Mensajes únicos: no se puede repetir un mensaje reciente".into(),
+        ));
+    }
+    if let Some(m) = chat.followers_mins {
+        let (tag, tip) = if m <= 0 {
+            (
+                "👥 Seguidores".to_string(),
+                "Sólo seguidores pueden escribir".to_string(),
+            )
+        } else {
+            let span = minutes_text(m);
+            (
+                format!("👥 {span}"),
+                format!("Sólo seguidores con al menos {span} siguiendo el canal"),
+            )
+        };
+        modes.push((tag, tip));
+    }
+    if chat.is_mod {
+        modes.push(("🛡 Mod".into(), "Eres moderador en este canal".into()))
+    }
+    modes
+}
+
+/// Minutos en la unidad mayor exacta: 10080 → «1 sem.», 1440 → «1 día», 90 → «90 min».
+fn minutes_text(m: i64) -> String {
+    const UNITS: [(i64, &str, &str); 4] = [
+        (10_080, "sem.", "sem."),
+        (1440, "día", "días"),
+        (60, "h", "h"),
+        (1, "min", "min"),
+    ];
+    for (size, one, many) in UNITS {
+        if m >= size && m % size == 0 {
+            let n = m / size;
+            return format!("{n} {}", if n == 1 { one } else { many });
+        }
+    }
+    format!("{m} min")
+}
+
+/// Separa los mensajes anteriores (historial) de los que llegan en directo.
+pub(super) fn history_divider(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        let label = widgets::faint("mensajes anteriores ↑ · en directo ↓").size(11.0);
+        let galley_w = 190.0;
+        let side = ((w - galley_w) / 2.0 - 8.0).max(0.0);
+        let y = ui.cursor().center().y + 6.0;
+        let x = ui.cursor().left();
+        let stroke = egui::Stroke::new(1.0, style::border());
+        ui.painter().hline(x..=x + side, y, stroke);
+        ui.painter().hline(x + w - side..=x + w, y, stroke);
+        ui.add_space(side + 8.0);
+        ui.label(label);
+    });
+    ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follower_ages_use_the_largest_exact_unit() {
+        assert_eq!(minutes_text(10_080), "1 sem.");
+        assert_eq!(minutes_text(2880), "2 días");
+        assert_eq!(minutes_text(60), "1 h");
+        assert_eq!(minutes_text(90), "90 min");
+        assert_eq!(minutes_text(10), "10 min");
+    }
+}

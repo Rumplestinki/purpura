@@ -1,0 +1,414 @@
+//! Tema visual, tipografía y fuentes.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
+};
+
+use crate::config::Config;
+
+/// Colores que cambian con el tema: superficies (normal u OLED) y acento elegido.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    // Superficies, de la más profunda a la más elevada.
+    pub bg: Color32,
+    pub panel: Color32,
+    pub surface: Color32,
+    pub panel_hi: Color32,
+    pub hover: Color32,
+    pub input_bg: Color32,
+    pub border: Color32,
+    pub border_hi: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub accent_dim: Color32,
+    pub highlight_bg: Color32,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Superficies del tema normal y del OLED (negro puro: las pantallas OLED apagan esos píxeles).
+const SURFACES: [[Color32; 8]; 2] = [
+    [
+        rgb(11, 11, 16),
+        rgb(18, 18, 25),
+        rgb(25, 25, 34),
+        rgb(33, 32, 45),
+        rgb(45, 43, 61),
+        rgb(15, 15, 21),
+        rgb(42, 40, 56),
+        rgb(66, 62, 88),
+    ],
+    [
+        rgb(0, 0, 0),
+        rgb(8, 8, 11),
+        rgb(15, 15, 20),
+        rgb(25, 24, 33),
+        rgb(38, 36, 50),
+        rgb(5, 5, 8),
+        rgb(32, 30, 42),
+        rgb(56, 52, 74),
+    ],
+];
+
+/// Colores de acento disponibles: (clave en la configuración, nombre, color).
+pub const ACCENTS: [(&str, &str, Color32); 6] = [
+    ("violeta", "Violeta", rgb(139, 92, 246)),
+    ("azul", "Azul", rgb(59, 130, 246)),
+    ("turquesa", "Turquesa", rgb(20, 184, 166)),
+    ("verde", "Verde", rgb(34, 197, 94)),
+    ("naranja", "Naranja", rgb(249, 115, 22)),
+    ("rosa", "Rosa", rgb(236, 72, 153)),
+];
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let ch = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+impl Palette {
+    pub fn new(accent_key: &str, oled: bool) -> Self {
+        let s = SURFACES[usize::from(oled)];
+        let accent = ACCENTS
+            .iter()
+            .find(|(k, _, _)| *k == accent_key)
+            .map_or(ACCENTS[0].2, |(_, _, c)| *c);
+        Self {
+            bg: s[0],
+            panel: s[1],
+            surface: s[2],
+            panel_hi: s[3],
+            hover: s[4],
+            input_bg: s[5],
+            border: s[6],
+            border_hi: s[7],
+            accent,
+            // Versión clara para texto sobre fondo oscuro y oscura para rellenos.
+            accent_soft: mix(accent, Color32::WHITE, 0.35),
+            accent_dim: mix(accent, Color32::BLACK, 0.54),
+            highlight_bg: mix(accent, s[0], 0.72),
+        }
+    }
+}
+
+static PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
+
+pub fn palette() -> Palette {
+    PALETTE
+        .read()
+        .ok()
+        .and_then(|p| *p)
+        .unwrap_or_else(|| Palette::new("violeta", false))
+}
+
+pub fn bg() -> Color32 {
+    palette().bg
+}
+pub fn panel() -> Color32 {
+    palette().panel
+}
+pub fn surface() -> Color32 {
+    palette().surface
+}
+pub fn panel_hi() -> Color32 {
+    palette().panel_hi
+}
+pub fn hover() -> Color32 {
+    palette().hover
+}
+pub fn input_bg() -> Color32 {
+    palette().input_bg
+}
+pub fn border() -> Color32 {
+    palette().border
+}
+pub fn border_hi() -> Color32 {
+    palette().border_hi
+}
+pub fn accent() -> Color32 {
+    palette().accent
+}
+pub fn accent_soft() -> Color32 {
+    palette().accent_soft
+}
+pub fn accent_dim() -> Color32 {
+    palette().accent_dim
+}
+pub fn highlight_bg() -> Color32 {
+    palette().highlight_bg
+}
+
+/// Aplica el tema de la configuración (acento y OLED) a toda la interfaz.
+pub fn apply_theme(ctx: &egui::Context, cfg: &Config) {
+    if let Ok(mut p) = PALETTE.write() {
+        *p = Some(Palette::new(&cfg.accent, cfg.oled));
+    }
+    ctx.set_visuals(visuals());
+}
+
+pub const TEXT: Color32 = Color32::from_rgb(237, 236, 245);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(158, 157, 178);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(112, 111, 132);
+
+pub const LIVE: Color32 = Color32::from_rgb(235, 64, 72);
+pub const OK: Color32 = Color32::from_rgb(52, 199, 112);
+pub const WARN: Color32 = Color32::from_rgb(240, 180, 60);
+pub const MENTION_BG: Color32 = Color32::from_rgb(70, 30, 40);
+
+/// Radios de esquina: tarjetas y grupos, controles, etiquetas pequeñas.
+pub const R_CARD: u8 = 10;
+pub const R_CONTROL: u8 = 8;
+pub const R_TAG: u8 = 5;
+
+const SEMIBOLD: &str = "semibold";
+
+/// Fuente seminegrita (Segoe UI Semibold) para títulos y nombres.
+pub fn bold() -> FontFamily {
+    FontFamily::Name(SEMIBOLD.into())
+}
+
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, bold())
+}
+
+pub fn apply(ctx: &egui::Context, cfg: &Config) {
+    ctx.set_fonts(fonts());
+    apply_theme(ctx, cfg);
+    ctx.global_style_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Heading, bold_font(20.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.interact_size.y = 28.0;
+        s.spacing.menu_margin = egui::Margin::same(6);
+        s.spacing.slider_rail_height = 4.0;
+        // Transiciones cortas: sólo repintan mientras duran.
+        s.animation_time = 0.1;
+    });
+    ctx.set_zoom_factor(cfg.ui_scale);
+}
+
+fn visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = panel();
+    v.window_fill = surface();
+    v.window_stroke = Stroke::new(1.0, border());
+    v.window_corner_radius = CornerRadius::same(R_CARD);
+    v.menu_corner_radius = CornerRadius::same(R_CONTROL);
+    v.window_shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(110),
+    };
+    v.popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_black_alpha(100),
+    };
+    v.extreme_bg_color = input_bg();
+    v.text_edit_bg_color = Some(input_bg());
+    v.faint_bg_color = panel_hi();
+    v.override_text_color = Some(TEXT);
+    v.hyperlink_color = accent_soft();
+    v.selection.bg_fill = accent_dim();
+    v.selection.stroke = Stroke::new(1.0, accent_soft());
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
+
+    let w = &mut v.widgets;
+    let radius = CornerRadius::same(R_CONTROL);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, border());
+    w.noninteractive.corner_radius = radius;
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+
+    w.inactive.bg_fill = panel_hi();
+    w.inactive.weak_bg_fill = panel_hi();
+    w.inactive.bg_stroke = Stroke::new(1.0, border());
+    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.corner_radius = radius;
+
+    w.hovered.bg_fill = hover();
+    w.hovered.weak_bg_fill = hover();
+    w.hovered.bg_stroke = Stroke::new(1.0, border_hi());
+    w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.hovered.corner_radius = radius;
+    w.hovered.expansion = 0.0;
+
+    w.active.bg_fill = accent_dim();
+    w.active.weak_bg_fill = accent_dim();
+    w.active.bg_stroke = Stroke::new(1.0, accent());
+    w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.active.corner_radius = radius;
+    w.active.expansion = 0.0;
+
+    w.open.bg_fill = hover();
+    w.open.weak_bg_fill = hover();
+    w.open.bg_stroke = Stroke::new(1.0, border_hi());
+    w.open.corner_radius = radius;
+    v
+}
+
+fn fonts_dir() -> std::path::PathBuf {
+    std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts")
+}
+
+/// Proyecta en memoria un archivo de fuentes de Windows en vez de copiarlo: el sistema
+/// comparte esas páginas con su caché de archivos y sólo carga las partes que se usan (la
+/// fuente de emoji pesa 13 MB y las CJK casi 20). Cada archivo se proyecta una sola vez.
+type FontMaps = HashMap<&'static str, Option<&'static [u8]>>;
+
+fn mapped_font(name: &'static str) -> Option<&'static [u8]> {
+    static MAPPED: Mutex<Option<FontMaps>> = Mutex::new(None);
+    let mut guard = MAPPED.lock().ok()?;
+    let cache = guard.get_or_insert_with(HashMap::new);
+    *cache
+        .entry(name)
+        .or_insert_with(|| map_file(&fonts_dir().join(name)))
+}
+
+fn map_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `file` es un identificador válido durante la llamada; la proyección y la
+    // vista mantienen el archivo abierto aunque se cierren los identificadores. La vista
+    // (sólo lectura, `len` bytes) no se libera nunca, así que el slice vive lo que el proceso.
+    unsafe {
+        let mapping = CreateFileMappingW(
+            HANDLE(file.as_raw_handle()),
+            None,
+            PAGE_READONLY,
+            0,
+            0,
+            windows::core::PCWSTR::null(),
+        )
+        .ok()?;
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value.cast::<u8>(), len))
+    }
+}
+
+/// Segoe UI (normal y seminegrita) como fuentes principales; de respaldo, símbolos, emoji
+/// y CJK (coreano, chino, japonés) para nombres y títulos de todo el mundo.
+fn fonts() -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    let mut add = |key: &str, file: &'static str| -> Option<String> {
+        let bytes = mapped_font(file)?;
+        defs.font_data
+            .insert(key.into(), Arc::new(FontData::from_static(bytes)));
+        Some(key.to_string())
+    };
+    let regular = add("segoe", "segoeui.ttf");
+    let semibold = add("segoe-sb", "seguisb.ttf");
+    let fallback: Vec<String> = [
+        ("segoe-sym", "seguisym.ttf"),
+        ("segoe-emoji", "seguiemj.ttf"),
+        ("malgun", "malgun.ttf"),
+        ("yahei", "msyh.ttc"),
+        ("gothic", "msgothic.ttc"),
+    ]
+    .into_iter()
+    .filter_map(|(key, file)| add(key, file))
+    .collect();
+
+    let defaults = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let proportional: Vec<String> = regular
+        .iter()
+        .cloned()
+        .chain(defaults.iter().cloned())
+        .chain(fallback.iter().cloned())
+        .collect();
+    let semibold_list: Vec<String> = semibold
+        .into_iter()
+        .chain(proportional.iter().cloned())
+        .collect();
+    defs.families.insert(FontFamily::Proportional, proportional);
+    defs.families.insert(bold(), semibold_list);
+    if let Some(mono) = defs.families.get_mut(&FontFamily::Monospace) {
+        mono.extend(fallback);
+    }
+    defs
+}
+
+/// Los colores de nombre muy oscuros se aclaran para que se lean sobre fondo oscuro.
+pub fn readable(rgb: [u8; 3]) -> Color32 {
+    let [r, g, b] = rgb;
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if lum >= 90.0 {
+        return Color32::from_rgb(r, g, b);
+    }
+    let k = 90.0 / lum.max(1.0);
+    let lift = |c: u8| ((c as f32 * k).max(c as f32 + 60.0)).min(255.0) as u8;
+    Color32::from_rgb(lift(r), lift(g), lift(b))
+}
+
+/// Color estable para usuarios sin color elegido.
+pub fn name_color(login: &str) -> Color32 {
+    const PALETTE: [[u8; 3]; 10] = [
+        [255, 99, 99],
+        [99, 179, 255],
+        [99, 230, 140],
+        [255, 170, 80],
+        [200, 130, 255],
+        [255, 120, 200],
+        [80, 220, 220],
+        [230, 210, 90],
+        [160, 200, 120],
+        [255, 140, 120],
+    ];
+    let h = login
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let c = PALETTE[(h % PALETTE.len() as u32) as usize];
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_system_font_once() {
+        let a = mapped_font("segoeui.ttf").expect("Segoe UI existe en Windows");
+        let b = mapped_font("segoeui.ttf").expect("segunda vez");
+        assert!(std::ptr::eq(a, b), "debe reutilizar la misma proyección");
+        // Cabecera TrueType (0x00010000) u OpenType ('OTTO').
+        assert!(a.starts_with(&[0, 1, 0, 0]) || a.starts_with(b"OTTO"));
+    }
+
+    #[test]
+    fn missing_font_is_none() {
+        assert!(mapped_font("no-existe-purpura.ttf").is_none());
+    }
+}

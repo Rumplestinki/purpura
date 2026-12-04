@@ -1,0 +1,1790 @@
+//! Interfaz principal (egui). El estado vive aquí; las vistas están en los submódulos.
+
+mod about;
+mod background;
+mod browse;
+mod chat_list;
+mod chat_view;
+mod controls;
+mod emote_picker;
+mod layout;
+mod media_keys;
+mod mini;
+mod moderation;
+mod modes;
+mod mosaic;
+mod park;
+mod player;
+mod power;
+mod rail;
+mod settings;
+mod style;
+mod tray;
+mod user_card;
+mod widgets;
+
+pub use background::Cmd as DesktopCmd;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::alerts::{self, LiveSnapshot};
+use crate::auth::{self, DeviceCode, Session, SessionStore};
+use crate::chat::{self, ChatCmd, ChatEvent};
+use crate::config::Config;
+use crate::emotes::{self, EmoteMap};
+use crate::helix::{self, Helix};
+use crate::images::ImageCache;
+use crate::win::RawHwnd;
+
+pub use player::{PlayerEv, Tile};
+
+/// Clave (conjunto, versión) -> (url de la imagen, título).
+pub type BadgeMap = HashMap<(String, String), (String, String)>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Page {
+    Following,
+    Explore,
+    Category { id: String, name: String },
+    Search(String),
+    Channel(String),
+    Watch,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExploreTab {
+    Categories,
+    Streams,
+}
+
+/// Dato que se carga en segundo plano.
+#[derive(Debug, Clone, Default)]
+pub enum Loadable<T> {
+    #[default]
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Loadable<T> {
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Loadable::Idle)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelPageData {
+    pub user: helix::User,
+    pub stream: Option<helix::Stream>,
+    pub videos: Vec<helix::Video>,
+    pub clips: Vec<helix::Clip>,
+}
+
+pub enum AuthEvent {
+    Code(DeviceCode),
+    Done(Result<Session, String>),
+    Restored(Option<Session>),
+}
+
+/// Mensajes de las tareas en segundo plano hacia la interfaz.
+pub enum Event {
+    Auth(AuthEvent),
+    Followed {
+        live: Result<Vec<helix::Stream>, String>,
+        channels: Option<Vec<helix::FollowedChannel>>,
+    },
+    Users(Vec<helix::User>),
+    /// Mensajes recientes de un chat recién abierto.
+    ChatHistory(String, Vec<chat::ChatLine>),
+    /// Emotes de Twitch que la cuenta puede usar en un canal.
+    TwitchEmotes(String, Vec<helix::TwitchEmote>),
+    /// Datos de la sección «Acerca de» de un canal.
+    About(String, Result<crate::channel_about::ChannelAbout, String>),
+    TopGames(Result<Vec<helix::Game>, String>),
+    Streams {
+        key: String,
+        result: Result<Vec<helix::Stream>, String>,
+    },
+    Search {
+        query: String,
+        result: Result<Vec<helix::ChannelResult>, String>,
+    },
+    ChannelPage {
+        login: String,
+        result: Result<ChannelPageData, String>,
+    },
+    StreamInfo {
+        login: String,
+        stream: Option<helix::Stream>,
+    },
+    Badges {
+        channel: Option<String>,
+        map: BadgeMap,
+    },
+    Emotes {
+        channel: Option<String>,
+        map: EmoteMap,
+    },
+    Chat(ChatEvent),
+    /// Ratón sobre la ventana de un vídeo.
+    VideoMouse(crate::win::RawHwnd, crate::win::VideoMouse),
+    /// Datos de la tarjeta de usuario abierta en un chat.
+    UserCard {
+        channel: String,
+        login: String,
+        info: user_card::CardInfo,
+    },
+    Player {
+        tile: u64,
+        ev: PlayerEv,
+    },
+    /// Bandeja, notificaciones pulsadas, otra instancia o teclas multimedia.
+    Desktop(DesktopCmd),
+}
+
+/// Puente entre las tareas de tokio y la interfaz.
+#[derive(Clone)]
+pub struct Bridge {
+    pub rt: tokio::runtime::Handle,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Bridge {
+    pub fn send(&self, ev: Event) {
+        let _ = self.tx.send(ev);
+        self.ctx.request_repaint();
+    }
+
+    /// Para eventos frecuentes (mensajes de chat): agrupa repintados a ~8 por segundo.
+    pub fn send_lazy(&self, ev: Event) {
+        let _ = self.tx.send(ev);
+        self.ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    pub fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.rt.spawn(fut);
+    }
+}
+
+pub struct Tools {
+    pub streamlink: Option<PathBuf>,
+    pub mpv: Option<PathBuf>,
+    pub input_conf: Option<PathBuf>,
+}
+
+pub enum LoginState {
+    Idle,
+    Requesting,
+    Waiting(DeviceCode),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTab {
+    Chat,
+    Moments,
+}
+
+pub struct MomentEntry {
+    pub moment: crate::moments::Moment,
+    pub at: chrono::DateTime<chrono::Local>,
+    /// Posición del reproductor correspondiente (si el canal se estaba viendo).
+    pub player_pos: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserCard {
+    pub login: String,
+    pub user_id: String,
+    pub display: String,
+    /// Canal donde escribió (en el chat combinado del mosaico puede no ser el de este chat).
+    pub channel: String,
+    pub color: Option<[u8; 3]>,
+    pub badges: Vec<(String, String)>,
+    /// Datos de la API; `None` mientras cargan.
+    pub info: Option<user_card::CardInfo>,
+}
+
+pub struct ChannelChat {
+    pub login: String,
+    pub room_id: Option<String>,
+    pub lines: VecDeque<chat::ChatLine>,
+    pub emotes: EmoteMap,
+    pub is_mod: bool,
+    pub slow_secs: Option<u64>,
+    pub subs_only: bool,
+    pub emote_only: bool,
+    pub followers_mins: Option<i64>,
+    pub unique_chat: bool,
+    /// Acción de moderación esperando confirmación (banear, advertir, limpiar).
+    pending: Option<moderation::Pending>,
+    pub moments: Vec<MomentEntry>,
+    pub detector: crate::moments::MomentDetector,
+    pub joined_at: Instant,
+    pub input: String,
+    pub reply_to: Option<(String, String)>,
+    pub user_card: Option<UserCard>,
+    pub tab: ChatTab,
+    pub chatters: VecDeque<String>,
+    pub unread_moments: usize,
+    pub jump_bottom: bool,
+    /// Emotes de Twitch que la cuenta puede usar aquí y los sets de los que salen.
+    pub twitch_emotes: Vec<helix::TwitchEmote>,
+    pub emote_sets: Vec<String>,
+    pub picker: emote_picker::Picker,
+    /// Mostrar sólo los mensajes que me mencionan.
+    pub only_mentions: bool,
+    /// Texto del buscador de usuarios del menú de moderación.
+    pub user_search: String,
+}
+
+impl ChannelChat {
+    fn new(login: &str, sensitivity: f32) -> Self {
+        Self {
+            login: login.to_string(),
+            room_id: None,
+            lines: VecDeque::new(),
+            emotes: EmoteMap::new(),
+            is_mod: false,
+            slow_secs: None,
+            subs_only: false,
+            emote_only: false,
+            followers_mins: None,
+            unique_chat: false,
+            pending: None,
+            moments: Vec::new(),
+            detector: crate::moments::MomentDetector::new(sensitivity),
+            joined_at: Instant::now(),
+            input: String::new(),
+            reply_to: None,
+            user_card: None,
+            tab: ChatTab::Chat,
+            chatters: VecDeque::new(),
+            unread_moments: 0,
+            jump_bottom: false,
+            twitch_emotes: Vec::new(),
+            emote_sets: Vec::new(),
+            picker: emote_picker::Picker::default(),
+            only_mentions: false,
+            user_search: String::new(),
+        }
+    }
+}
+
+pub const MAX_CHAT_LINES: usize = 1500;
+
+/// Línea informativa local (avisos del sistema o de moderación).
+/// Un panel cambió de ancho porque el usuario arrastró su borde (botón del ratón pulsado),
+/// no porque la ventana se encogió (ventana flotante, pantalla pequeña): sólo entonces se
+/// guarda el nuevo ancho.
+pub(super) fn user_resized(ctx: &egui::Context, width: f32, saved: f32) -> bool {
+    (width - saved).abs() > 2.0 && ctx.input(|i| i.pointer.primary_down())
+}
+
+pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
+    chat::ChatLine {
+        id: format!(
+            "local-{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ),
+        channel: channel.to_string(),
+        user_id: String::new(),
+        login: String::new(),
+        display: String::new(),
+        color: None,
+        badges: Vec::new(),
+        text: String::new(),
+        twitch_emotes: Vec::new(),
+        kind: chat::LineKind::System,
+        system_text: Some(text.to_string()),
+        time: chrono::Local::now(),
+        reply_to: None,
+        bits: None,
+        tokens: Vec::new(),
+        deleted: false,
+        mention: false,
+        highlight: false,
+        historical: false,
+    }
+}
+
+impl ChannelChat {
+    /// Añade un aviso local a este chat (útil mientras el chat está "prestado" a la vista).
+    pub fn local_notice(&mut self, text: &str) {
+        self.lines.push_back(make_system_line(&self.login, text));
+        while self.lines.len() > MAX_CHAT_LINES {
+            self.lines.pop_front();
+        }
+    }
+}
+
+struct SavedWindow {
+    pos: egui::Pos2,
+    size: egui::Vec2,
+}
+
+pub struct App {
+    pub cfg: Config,
+    cfg_dirty: bool,
+    last_save: Instant,
+    runtime: Option<tokio::runtime::Runtime>,
+    pub bridge: Bridge,
+    rx: Receiver<Event>,
+    pub http: reqwest::Client,
+    pub store: SessionStore,
+    pub helix: Helix,
+    session_seen: u64,
+    session_checked: bool,
+    pub chat_tx: tokio::sync::mpsc::UnboundedSender<ChatCmd>,
+    pub images: ImageCache,
+    pub main_hwnd: Option<RawHwnd>,
+    pub tools: Tools,
+
+    pub page: Page,
+    back_stack: Vec<Page>,
+    pub explore_tab: ExploreTab,
+
+    pub followed_live: Vec<helix::Stream>,
+    pub followed: Vec<helix::FollowedChannel>,
+    pub avatars: HashMap<String, String>,
+    /// Distribución calculada en cada fotograma según el tamaño de la ventana.
+    layout: layout::Layout,
+    followed_polled: Option<Instant>,
+    followed_channels_polled: Option<Instant>,
+    live_prev: Option<HashMap<String, LiveSnapshot>>,
+    pub followed_error: Option<String>,
+    pub top_games: Loadable<Vec<helix::Game>>,
+    pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
+    pub search: (String, Loadable<Vec<helix::ChannelResult>>),
+    pub channel_pages: HashMap<String, Loadable<ChannelPageData>>,
+    /// Sección «Acerca de» de cada canal (biografía, seguidores, horario…).
+    pub about: HashMap<String, Loadable<crate::channel_about::ChannelAbout>>,
+    pub stream_info: HashMap<String, helix::Stream>,
+    stream_info_polled: Option<Instant>,
+
+    pub login_state: LoginState,
+    pub client_id_input: String,
+
+    pub chats: HashMap<String, ChannelChat>,
+    pub global_emotes: EmoteMap,
+    pub global_badges: BadgeMap,
+    pub channel_badges: HashMap<String, BadgeMap>,
+
+    pub tiles: Vec<Tile>,
+    pub focused: usize,
+    next_tile_id: u64,
+    pub fullscreen: bool,
+    pip: Option<SavedWindow>,
+    power: power::PowerState,
+    last_reminder_check: Option<Instant>,
+
+    // Escritorio: bandeja, avisos, teclas multimedia.
+    desktop_ready: bool,
+    tray: Option<tray::Tray>,
+    media: Option<media_keys::MediaKeys>,
+    /// Ventana oculta en la bandeja.
+    hidden: bool,
+    /// Cierre real (desde «Salir»), no a la bandeja.
+    quitting: bool,
+    pending_show: bool,
+    pending_quit: bool,
+    pending_media: Vec<media_keys::MediaCmd>,
+    /// Clic en el vídeo esperando a ver si es doble (pantalla completa) antes de pausar.
+    pending_click: Option<(u64, Instant)>,
+    /// Directo del mosaico que se ve solo, en grande (`None`: el mosaico entero).
+    solo: Option<u64>,
+    /// Lo que se detuvo o pasó a sólo audio al cerrar la ventana a la bandeja.
+    parked: park::Parked,
+    last_dblclick: Option<Instant>,
+    /// Último clic en un vídeo (directo y momento), para reconocer el doble clic aunque
+    /// Windows no lo dé como tal.
+    last_click: Option<(u64, Instant)>,
+    /// Directo con el foco la última vez que se repartió la calidad.
+    role_focus: Option<u64>,
+    /// Chat en una ventana aparte.
+    chat_window: bool,
+    chat_window_framed: bool,
+
+    pub open_input: String,
+    pub search_input: String,
+    pub notices: VecDeque<(Instant, String)>,
+    pending_channel: Option<String>,
+    mini_rect: Option<egui::Rect>,
+    /// Cambia al reducir la barra lateral arrastrándola, para que el panel nuevo recupere
+    /// el ancho guardado.
+    sidebar_gen: u32,
+    /// Ancho de la barra lateral al empezar a arrastrar su borde.
+    sidebar_drag_from: Option<f32>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, open_channel: Option<String>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let cfg = Config::load();
+        style::apply(&ctx, &cfg);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("purpura-io")
+            .build()
+            .expect("no se pudo crear el runtime de tokio");
+        let rt = runtime.handle().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bridge = Bridge {
+            rt: rt.clone(),
+            tx,
+            ctx: ctx.clone(),
+        };
+        let http = crate::http_client();
+        let store = SessionStore::default();
+        let helix = Helix::new(http.clone(), store.clone());
+
+        let chat_bridge = bridge.clone();
+        let chat_tx = chat::spawn(&rt, move |ev| chat_bridge.send_lazy(Event::Chat(ev)));
+
+        let mut images = ImageCache::new(http.clone(), rt.clone(), ctx.clone());
+        images.animate = cfg.animated_emotes;
+
+        let tools = Tools {
+            streamlink: crate::streamlink::find_streamlink(&cfg.streamlink_path),
+            mpv: crate::streamlink::find_mpv(&cfg.mpv_path),
+            input_conf: crate::mpv::write_input_conf()
+                .map_err(|e| log::warn!("input.conf: {e:#}"))
+                .ok(),
+        };
+        log::info!("streamlink: {:?} | mpv: {:?}", tools.streamlink, tools.mpv);
+
+        let mut app = Self {
+            client_id_input: cfg.client_id.clone(),
+            cfg,
+            cfg_dirty: false,
+            last_save: Instant::now(),
+            runtime: Some(runtime),
+            bridge,
+            rx,
+            http,
+            store,
+            helix,
+            session_seen: 0,
+            session_checked: false,
+            chat_tx,
+            images,
+            main_hwnd: None,
+            tools,
+            page: Page::Following,
+            back_stack: Vec::new(),
+            explore_tab: ExploreTab::Categories,
+            followed_live: Vec::new(),
+            followed: Vec::new(),
+            avatars: HashMap::new(),
+            layout: layout::Layout::compute(
+                1280.0,
+                760.0,
+                layout::Prefs {
+                    sidebar_width: 240.0,
+                    sidebar_collapsed: false,
+                    chat_wanted: true,
+                    chat_width: 340.0,
+                    theater: false,
+                },
+            ),
+            followed_polled: None,
+            followed_channels_polled: None,
+            live_prev: None,
+            followed_error: None,
+            top_games: Loadable::Idle,
+            streams: HashMap::new(),
+            search: (String::new(), Loadable::Idle),
+            channel_pages: HashMap::new(),
+            about: HashMap::new(),
+            stream_info: HashMap::new(),
+            stream_info_polled: None,
+            login_state: LoginState::Idle,
+            chats: HashMap::new(),
+            global_emotes: EmoteMap::new(),
+            global_badges: BadgeMap::new(),
+            channel_badges: HashMap::new(),
+            tiles: Vec::new(),
+            focused: 0,
+            next_tile_id: 1,
+            fullscreen: false,
+            pip: None,
+            power: power::PowerState::default(),
+            last_reminder_check: None,
+            desktop_ready: false,
+            tray: None,
+            media: None,
+            hidden: false,
+            quitting: false,
+            pending_show: false,
+            pending_quit: false,
+            pending_media: Vec::new(),
+            pending_click: None,
+            solo: None,
+            parked: park::Parked::default(),
+            last_dblclick: None,
+            last_click: None,
+            role_focus: None,
+            chat_window: false,
+            chat_window_framed: false,
+            open_input: String::new(),
+            search_input: String::new(),
+            notices: VecDeque::new(),
+            pending_channel: open_channel,
+            mini_rect: None,
+            sidebar_gen: 0,
+            sidebar_drag_from: None,
+        };
+        app.startup_tasks();
+        app
+    }
+
+    fn startup_tasks(&mut self) {
+        // Emotes globales.
+        let (b, http) = (self.bridge.clone(), self.http.clone());
+        self.bridge.spawn(async move {
+            let map = emotes::fetch_global(&http).await;
+            b.send(Event::Emotes { channel: None, map });
+        });
+        // Sesión guardada.
+        if let Some(saved) = auth::load_session() {
+            let (b, http) = (self.bridge.clone(), self.http.clone());
+            self.bridge.spawn(async move {
+                let restored = match auth::restore(&http, saved).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        log::warn!("no se pudo restaurar la sesión: {err:#}");
+                        None
+                    }
+                };
+                b.send(Event::Auth(AuthEvent::Restored(restored)));
+            });
+        } else {
+            self.session_checked = true;
+        }
+        // Limpieza de cachés en segundo plano.
+        std::thread::spawn(|| {
+            crate::mpv::clean_video_cache();
+            crate::images::prune_disk_cache();
+        });
+    }
+
+    pub fn session(&self) -> Option<Session> {
+        self.store.get()
+    }
+
+    pub fn logged_in(&self) -> bool {
+        self.store.get().is_some()
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.cfg_dirty = true;
+    }
+
+    pub fn notice(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        log::info!("aviso: {text}");
+        self.notices.push_back((Instant::now(), text));
+        while self.notices.len() > 4 {
+            self.notices.pop_front();
+        }
+    }
+
+    pub fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            let prev = std::mem::replace(&mut self.page, page);
+            self.back_stack.push(prev);
+            if self.back_stack.len() > 30 {
+                self.back_stack.remove(0);
+            }
+        }
+        self.on_page_enter();
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(prev) = self.back_stack.pop() {
+            self.page = prev;
+            self.on_page_enter();
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    /// Carga los datos que necesita la página al entrar en ella.
+    fn on_page_enter(&mut self) {
+        match self.page.clone() {
+            Page::Following => {
+                if self.logged_in()
+                    && self
+                        .followed_polled
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(20))
+                {
+                    self.poll_followed(true);
+                }
+            }
+            Page::Explore => {
+                if self.logged_in() {
+                    if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
+                        self.load_top_games();
+                    }
+                    if !self.streams.contains_key("top") {
+                        self.load_streams("top".into(), None);
+                    }
+                }
+            }
+            Page::Category { id, .. } => {
+                if self.logged_in() && !self.streams.contains_key(&id) {
+                    self.load_streams(id.clone(), Some(id));
+                }
+            }
+            Page::Channel(login) => {
+                if self.logged_in()
+                    && !matches!(
+                        self.channel_pages.get(&login),
+                        Some(Loadable::Ready(_)) | Some(Loadable::Loading)
+                    )
+                {
+                    self.load_channel_page(login);
+                }
+            }
+            Page::Search(_) | Page::Watch | Page::Settings => {}
+        }
+    }
+
+    // ------------------------------------------------------------ cargas en segundo plano
+
+    pub fn poll_followed(&mut self, with_channels: bool) {
+        if !self.logged_in() {
+            return;
+        }
+        self.followed_polled = Some(Instant::now());
+        let need_channels = with_channels
+            || self
+                .followed_channels_polled
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(15 * 60));
+        if need_channels {
+            self.followed_channels_polled = Some(Instant::now());
+        }
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        let known: Vec<String> = self.avatars.keys().cloned().collect();
+        self.bridge.spawn(async move {
+            let live = h.followed_streams().await.map_err(|e| format!("{e:#}"));
+            let channels = if need_channels {
+                match h.followed_channels().await {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        log::warn!("canales seguidos: {e:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // Avatares que aún no conocemos.
+            let mut ids: Vec<String> = Vec::new();
+            if let Ok(l) = &live {
+                ids.extend(l.iter().map(|s| s.user_id.clone()));
+            }
+            if let Some(c) = &channels {
+                ids.extend(c.iter().map(|c| c.broadcaster_id.clone()));
+            }
+            ids.retain(|id| !known.contains(id));
+            ids.sort();
+            ids.dedup();
+            b.send(Event::Followed { live, channels });
+            if !ids.is_empty()
+                && let Ok(users) = h.users_by_id(&ids).await
+            {
+                b.send(Event::Users(users));
+            }
+        });
+    }
+
+    /// Pide los avatares de los canales que aún no tienen (una llamada por cada 100).
+    fn request_avatars(&mut self, ids: Vec<String>) {
+        let mut ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.avatars.contains_key(id))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        // Marcador vacío para no repetir la petición mientras llega la respuesta.
+        for id in &ids {
+            self.avatars.insert(id.clone(), String::new());
+        }
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            match h.users_by_id(&ids).await {
+                Ok(users) => b.send(Event::Users(users)),
+                Err(e) => log::warn!("avatares: {e:#}"),
+            }
+        });
+    }
+
+    pub fn load_top_games(&mut self) {
+        self.top_games = Loadable::Loading;
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let r = h.top_games().await.map_err(|e| format!("{e:#}"));
+            b.send(Event::TopGames(r));
+        });
+    }
+
+    pub fn load_streams(&mut self, key: String, game_id: Option<String>) {
+        self.streams.insert(key.clone(), Loadable::Loading);
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let result = h
+                .top_streams(game_id.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::Streams { key, result });
+        });
+    }
+
+    pub fn run_search(&mut self, query: String) {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.navigate(Page::Search(query.clone()));
+        if !self.logged_in() {
+            return;
+        }
+        self.search = (query.clone(), Loadable::Loading);
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let result = h
+                .search_channels(&query)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::Search { query, result });
+        });
+    }
+
+    pub fn load_channel_page(&mut self, login: String) {
+        self.channel_pages.insert(login.clone(), Loadable::Loading);
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let result = async {
+                let user = h
+                    .users_by_login(std::slice::from_ref(&login))
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("el canal «{login}» no existe"))?;
+                let (stream, videos, clips) = tokio::join!(
+                    h.streams_by_login(std::slice::from_ref(&login)),
+                    h.videos(&user.id),
+                    h.clips(&user.id)
+                );
+                Ok::<_, anyhow::Error>(ChannelPageData {
+                    stream: stream.ok().and_then(|s| s.into_iter().next()),
+                    videos: videos.unwrap_or_default(),
+                    clips: clips.unwrap_or_default(),
+                    user,
+                })
+            }
+            .await
+            .map_err(|e| format!("{e:#}"));
+            b.send(Event::ChannelPage { login, result });
+        });
+    }
+
+    /// Título, juego y espectadores de los canales que se están viendo (cada minuto).
+    fn poll_stream_info(&mut self) {
+        if !self.logged_in() {
+            return;
+        }
+        let logins: Vec<String> = self
+            .tiles
+            .iter()
+            .filter_map(|t| t.live_login().map(str::to_string))
+            .collect();
+        if logins.is_empty() {
+            return;
+        }
+        self.stream_info_polled = Some(Instant::now());
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            if let Ok(streams) = h.streams_by_login(&logins).await {
+                for login in logins {
+                    let stream = streams
+                        .iter()
+                        .find(|s| s.user_login.eq_ignore_ascii_case(&login))
+                        .cloned();
+                    b.send(Event::StreamInfo { login, stream });
+                }
+            }
+        });
+    }
+
+    fn load_badges(&mut self, channel: Option<(String, String)>) {
+        if !self.logged_in() {
+            return;
+        }
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let (sets, name) = match &channel {
+                Some((login, id)) => (h.channel_badges(id).await, Some(login.clone())),
+                None => (h.global_badges().await, None),
+            };
+            match sets {
+                Ok(sets) => {
+                    let mut map = BadgeMap::new();
+                    for set in sets {
+                        for v in set.versions {
+                            map.insert((set.set_id.clone(), v.id), (v.image_url_1x, v.title));
+                        }
+                    }
+                    b.send(Event::Badges { channel: name, map });
+                }
+                Err(e) => log::warn!("insignias: {e:#}"),
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ chat
+
+    pub fn ensure_chat(&mut self, login: &str) {
+        let login = login.to_lowercase();
+        if !self.chats.contains_key(&login) {
+            self.chats.insert(
+                login.clone(),
+                ChannelChat::new(&login, self.cfg.moments_sensitivity),
+            );
+            let _ = self.chat_tx.send(ChatCmd::Join(login.clone()));
+            if self.cfg.chat_history {
+                self.request_chat_history(login);
+            }
+        }
+    }
+
+    fn request_twitch_emotes(&self, login: String, sets: Vec<String>) {
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            match h.emote_sets(&sets).await {
+                Ok(list) => b.send(Event::TwitchEmotes(login, list)),
+                Err(e) => log::warn!("emotes de Twitch de {login}: {e:#}"),
+            }
+        });
+    }
+
+    fn request_chat_history(&self, login: String) {
+        let (b, http) = (self.bridge.clone(), self.http.clone());
+        self.bridge.spawn(async move {
+            match crate::chat_history::fetch(&http, &login).await {
+                Ok(lines) => b.send(Event::ChatHistory(login, lines)),
+                Err(e) => log::warn!("historial del chat de {login}: {e:#}"),
+            }
+        });
+    }
+
+    /// Pone el historial delante de lo que ya haya llegado en directo, sin duplicados.
+    fn insert_history(&mut self, login: &str, lines: Vec<chat::ChatLine>) {
+        let me = self.session().map(|s| s.login).unwrap_or_default();
+        let mut prepared = Vec::with_capacity(lines.len());
+        for mut line in lines {
+            self.tokenize_line(&mut line);
+            line.mention =
+                !line.login.is_empty() && line.login != me && chat::mentions(&line.text, &me);
+            line.highlight = chat::contains_any_ci(&line.text, &self.cfg.highlight_words);
+            prepared.push(line);
+        }
+        let Some(chat) = self.chats.get_mut(login) else {
+            return;
+        };
+        let known: std::collections::HashSet<String> =
+            chat.lines.iter().map(|l| l.id.clone()).collect();
+        let fresh: Vec<chat::ChatLine> = prepared
+            .into_iter()
+            .filter(|l| l.id.is_empty() || !known.contains(&l.id))
+            .collect();
+        for line in &fresh {
+            if !line.display.is_empty() && !chat.chatters.contains(&line.display) {
+                chat.chatters.push_front(line.display.clone());
+            }
+        }
+        let live = std::mem::take(&mut chat.lines);
+        chat.lines = fresh.into_iter().chain(live).collect();
+        while chat.lines.len() > MAX_CHAT_LINES {
+            chat.lines.pop_front();
+        }
+    }
+
+    /// Sale de los chats de canales que ya no se ven.
+    pub fn prune_chats(&mut self) {
+        let watching: Vec<String> = self
+            .tiles
+            .iter()
+            .filter_map(|t| t.chat_login().map(str::to_string))
+            .collect();
+        let stale: Vec<String> = self
+            .chats
+            .keys()
+            .filter(|k| !watching.contains(k))
+            .cloned()
+            .collect();
+        for login in stale {
+            self.chats.remove(&login);
+            let _ = self.chat_tx.send(ChatCmd::Part(login));
+        }
+    }
+
+    // ------------------------------------------------------------ inicio de sesión
+
+    pub fn start_login(&mut self) {
+        let client_id = match auth::clean_client_id(&self.client_id_input) {
+            Ok(id) => id,
+            Err(msg) => {
+                self.login_state = LoginState::Failed(msg.into());
+                return;
+            }
+        };
+        self.client_id_input = client_id.clone();
+        if self.cfg.client_id != client_id {
+            self.cfg.client_id = client_id.clone();
+            self.mark_dirty();
+        }
+        self.login_state = LoginState::Requesting;
+        let (b, http) = (self.bridge.clone(), self.http.clone());
+        self.bridge.spawn(async move {
+            let code = match auth::start_device_flow(&http, &client_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    b.send(Event::Auth(AuthEvent::Done(Err(format!("{e:#}")))));
+                    return;
+                }
+            };
+            b.send(Event::Auth(AuthEvent::Code(code.clone())));
+            let result = async {
+                let tokens = auth::poll_device(&http, &client_id, &code).await?;
+                auth::session_from_tokens(&http, &client_id, tokens).await
+            }
+            .await
+            .map_err(|e| format!("{e:#}"));
+            b.send(Event::Auth(AuthEvent::Done(result)));
+        });
+    }
+
+    pub fn logout(&mut self) {
+        if let Some(s) = self.session() {
+            let http = self.http.clone();
+            self.bridge.spawn(async move {
+                auth::revoke(&http, &s.client_id, &s.access_token).await;
+            });
+        }
+        self.store.set(None);
+        self.followed_live.clear();
+        self.followed.clear();
+        self.live_prev = None;
+        self.login_state = LoginState::Idle;
+        self.notice("Sesión cerrada.");
+    }
+
+    fn on_session_changed(&mut self) {
+        let creds = self
+            .session()
+            .map(|s| (s.login.clone(), s.access_token.clone()));
+        let logged = creds.is_some();
+        let _ = self.chat_tx.send(ChatCmd::Login(creds));
+        if logged {
+            self.poll_followed(true);
+            self.load_badges(None);
+            let rooms: Vec<(String, String)> = self
+                .chats
+                .values()
+                .filter_map(|c| c.room_id.clone().map(|id| (c.login.clone(), id)))
+                .collect();
+            for room in rooms {
+                self.load_badges(Some(room));
+            }
+            self.poll_stream_info();
+        }
+    }
+
+    // ------------------------------------------------------------ eventos
+
+    fn handle_event(&mut self, ev: Event) {
+        match ev {
+            Event::Auth(a) => self.handle_auth(a),
+            Event::Desktop(cmd) => self.handle_desktop(cmd),
+            Event::Followed { live, channels } => {
+                match live {
+                    Ok(live) => {
+                        self.followed_error = None;
+                        self.check_alerts(&live);
+                        self.followed_live = live;
+                        self.followed_live
+                            .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
+                    }
+                    Err(e) => self.followed_error = Some(e),
+                }
+                if let Some(mut c) = channels {
+                    c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
+                    self.followed = c;
+                }
+            }
+            Event::ChatHistory(login, lines) => self.insert_history(&login, lines),
+            Event::About(login, result) => self.about_loaded(login, result),
+            Event::TwitchEmotes(login, list) => {
+                if let Some(chat) = self.chats.get_mut(&login) {
+                    chat.twitch_emotes = list;
+                }
+            }
+            Event::VideoMouse(host, gesture) => {
+                if let Some(idx) = self.tiles.iter().position(|t| t.host() == host) {
+                    let ctx = self.bridge.ctx.clone();
+                    self.video_gesture(idx, gesture, &ctx);
+                }
+            }
+            Event::UserCard {
+                channel,
+                login,
+                info,
+            } => {
+                if let Some(u) = &info.user {
+                    self.avatars
+                        .insert(u.login.to_lowercase(), u.profile_image_url.clone());
+                }
+                let card = self
+                    .chats
+                    .get_mut(&channel)
+                    .and_then(|c| c.user_card.as_mut())
+                    .filter(|c| c.login == login);
+                if let Some(card) = card {
+                    card.apply(info);
+                }
+            }
+            Event::Users(users) => {
+                for u in users {
+                    self.avatars
+                        .insert(u.id.clone(), u.profile_image_url.clone());
+                    self.avatars
+                        .insert(u.login.to_lowercase(), u.profile_image_url);
+                }
+            }
+            Event::TopGames(r) => {
+                self.top_games = match r {
+                    Ok(g) => Loadable::Ready(g),
+                    Err(e) => Loadable::Failed(e),
+                }
+            }
+            Event::Streams { key, result } => {
+                if let Ok(list) = &result {
+                    self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
+                }
+                self.streams.insert(
+                    key,
+                    match result {
+                        Ok(s) => Loadable::Ready(s),
+                        Err(e) => Loadable::Failed(e),
+                    },
+                );
+            }
+            Event::Search { query, result } => {
+                if self.search.0 == query {
+                    self.search.1 = match result {
+                        Ok(r) => Loadable::Ready(helix::rank_search(r, &query)),
+                        Err(e) => Loadable::Failed(e),
+                    };
+                }
+            }
+            Event::ChannelPage { login, result } => {
+                if let Ok(data) = &result {
+                    self.avatars
+                        .insert(login.clone(), data.user.profile_image_url.clone());
+                }
+                self.channel_pages.insert(
+                    login,
+                    match result {
+                        Ok(d) => Loadable::Ready(d),
+                        Err(e) => Loadable::Failed(e),
+                    },
+                );
+            }
+            Event::StreamInfo { login, stream } => match stream {
+                Some(s) => {
+                    self.stream_info.insert(login, s);
+                }
+                None => {
+                    self.stream_info.remove(&login);
+                }
+            },
+            Event::Badges { channel, map } => match channel {
+                Some(c) => {
+                    self.channel_badges.insert(c, map);
+                }
+                None => self.global_badges = map,
+            },
+            Event::Emotes { channel, map } => match channel {
+                Some(c) => {
+                    if let Some(chat) = self.chats.get_mut(&c) {
+                        chat.emotes = map;
+                    }
+                    self.retokenize(Some(&c));
+                }
+                None => {
+                    self.global_emotes = map;
+                    self.retokenize(None);
+                }
+            },
+            Event::Chat(ev) => self.handle_chat(ev),
+            Event::Player { tile, ev } => self.handle_player(tile, ev),
+        }
+    }
+
+    fn handle_auth(&mut self, ev: AuthEvent) {
+        match ev {
+            AuthEvent::Code(code) => {
+                // La URL de Twitch ya incluye el código del dispositivo.
+                let _ = open::that(&code.verification_uri);
+                self.login_state = LoginState::Waiting(code);
+            }
+            AuthEvent::Done(Ok(session)) => {
+                self.notice(format!("Sesión iniciada como {}", session.login));
+                self.store.set(Some(session));
+                self.login_state = LoginState::Idle;
+                if self.page == Page::Settings {
+                    self.navigate(Page::Following);
+                }
+            }
+            AuthEvent::Done(Err(e)) => self.login_state = LoginState::Failed(e),
+            AuthEvent::Restored(session) => {
+                self.session_checked = true;
+                match session {
+                    Some(s) => {
+                        log::info!("sesión restaurada: {}", s.login);
+                        self.store.set(Some(s));
+                    }
+                    None => {
+                        auth::delete_session();
+                        self.notice("La sesión guardada caducó; vuelve a iniciar sesión.");
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_alerts(&mut self, live: &[helix::Stream]) {
+        let snapshots: Vec<LiveSnapshot> = live
+            .iter()
+            .map(|s| LiveSnapshot {
+                login: s.user_login.clone(),
+                display_name: s.user_name.clone(),
+                game: s.game_name.clone(),
+                title: s.title.clone(),
+            })
+            .collect();
+        if self.cfg.notifications {
+            let prefs = alerts::AlertPrefs {
+                notify_all_live: self.cfg.notify_all_live,
+                muted_channels: &self.cfg.muted_channels,
+                rules: &self.cfg.alert_rules,
+            };
+            for alert in alerts::evaluate(self.live_prev.as_ref(), &snapshots, &prefs) {
+                // Avatar del canal si ya está en la caché; pulsar el aviso abre el directo.
+                let image = self
+                    .avatars
+                    .get(&alert.login)
+                    .map(|url| crate::images::disk_path(url));
+                crate::notify::show(crate::notify::Note {
+                    action: Some(crate::notify::Action::OpenLive(alert.login).encode()),
+                    title: alert.title,
+                    body: alert.body,
+                    image,
+                });
+            }
+        }
+        self.live_prev = Some(alerts::index(&snapshots));
+    }
+
+    fn handle_chat(&mut self, ev: ChatEvent) {
+        match ev {
+            ChatEvent::Line(line) => self.push_line(*line),
+            ChatEvent::Notice { channel, text } => {
+                let target = channel
+                    .map(|c| c.to_lowercase())
+                    .or_else(|| self.focused_chat_login());
+                match target {
+                    Some(c) if self.chats.contains_key(&c) => self.system_line(&c, &text),
+                    _ => self.notice(text),
+                }
+            }
+            ChatEvent::ClearUser {
+                channel,
+                login,
+                seconds,
+            } => {
+                if let Some(chat) = self.chats.get_mut(&channel) {
+                    for l in chat.lines.iter_mut().filter(|l| l.login == login) {
+                        l.deleted = true;
+                    }
+                }
+                let what = match seconds {
+                    Some(s) => format!("{login} fue expulsado {s} s."),
+                    None => format!("{login} fue baneado."),
+                };
+                self.system_line(&channel, &what);
+            }
+            ChatEvent::ClearAll { channel } => {
+                if let Some(chat) = self.chats.get_mut(&channel) {
+                    chat.lines.clear();
+                }
+                self.system_line(&channel, "Un moderador limpió el chat.");
+            }
+            ChatEvent::Delete {
+                channel,
+                message_id,
+            } => {
+                if let Some(chat) = self.chats.get_mut(&channel)
+                    && let Some(l) = chat.lines.iter_mut().find(|l| l.id == message_id)
+                {
+                    l.deleted = true;
+                }
+            }
+            ChatEvent::RoomState {
+                channel,
+                room_id,
+                slow_secs,
+                subs_only,
+                emote_only,
+                followers_mins,
+                unique_chat,
+            } => {
+                let mut need_emotes = false;
+                if let Some(chat) = self.chats.get_mut(&channel) {
+                    if chat.room_id.as_deref() != Some(room_id.as_str()) {
+                        chat.room_id = Some(room_id.clone());
+                        need_emotes = true;
+                    }
+                    if let Some(s) = slow_secs {
+                        chat.slow_secs = (s > 0).then_some(s);
+                    }
+                    if let Some(s) = subs_only {
+                        chat.subs_only = s;
+                    }
+                    if let Some(e) = emote_only {
+                        chat.emote_only = e;
+                    }
+                    if let Some(f) = followers_mins {
+                        chat.followers_mins = (f >= 0).then_some(f);
+                    }
+                    if let Some(u) = unique_chat {
+                        chat.unique_chat = u;
+                    }
+                }
+                if need_emotes {
+                    let (b, http) = (self.bridge.clone(), self.http.clone());
+                    let (c, id) = (channel.clone(), room_id.clone());
+                    self.bridge.spawn(async move {
+                        let map = emotes::fetch_channel(&http, &id).await;
+                        b.send(Event::Emotes {
+                            channel: Some(c),
+                            map,
+                        });
+                    });
+                    if !self.channel_badges.contains_key(&channel) {
+                        self.load_badges(Some((channel, room_id)));
+                    }
+                }
+            }
+            ChatEvent::UserState {
+                channel,
+                badges,
+                emote_sets,
+            } => {
+                let Some(chat) = self.chats.get_mut(&channel) else {
+                    return;
+                };
+                chat.is_mod = chat::ChatLine::is_mod_or_broadcaster(&badges);
+                // Twitch repite USERSTATE tras cada mensaje: sólo se piden si cambian.
+                if emote_sets != chat.emote_sets && !emote_sets.is_empty() {
+                    chat.emote_sets = emote_sets.clone();
+                    self.request_twitch_emotes(channel, emote_sets);
+                }
+            }
+        }
+    }
+
+    pub fn focused_chat_login(&self) -> Option<String> {
+        self.tiles
+            .get(self.focused)
+            .and_then(|t| t.chat_login().map(str::to_string))
+    }
+
+    pub fn system_line(&mut self, channel: &str, text: &str) {
+        self.push_line(make_system_line(channel, text));
+    }
+
+    fn tokenize_line(&self, line: &mut chat::ChatLine) {
+        let channel_emotes = self.chats.get(&line.channel).map(|c| &c.emotes);
+        let global = &self.global_emotes;
+        line.tokens = chat::tokenize(&line.text, &line.twitch_emotes, |w| {
+            channel_emotes
+                .and_then(|m| m.get(w))
+                .or_else(|| global.get(w))
+        });
+    }
+
+    fn retokenize(&mut self, channel: Option<&str>) {
+        let logins: Vec<String> = match channel {
+            Some(c) => vec![c.to_string()],
+            None => self.chats.keys().cloned().collect(),
+        };
+        for login in logins {
+            let Some(mut lines) = self
+                .chats
+                .get_mut(&login)
+                .map(|c| std::mem::take(&mut c.lines))
+            else {
+                continue;
+            };
+            let n = lines.len();
+            for line in lines.iter_mut().skip(n.saturating_sub(300)) {
+                self.tokenize_line(line);
+            }
+            if let Some(c) = self.chats.get_mut(&login) {
+                c.lines = lines;
+            }
+        }
+    }
+
+    fn push_line(&mut self, mut line: chat::ChatLine) {
+        let channel = line.channel.to_lowercase();
+        if !self.chats.contains_key(&channel) {
+            return;
+        }
+        let me = self.session().map(|s| s.login).unwrap_or_default();
+        self.tokenize_line(&mut line);
+        line.mention =
+            !line.login.is_empty() && line.login != me && chat::mentions(&line.text, &me);
+        line.highlight = chat::contains_any_ci(&line.text, &self.cfg.highlight_words);
+
+        let moments_on = self.cfg.moments_enabled;
+        let live_pos = self
+            .tiles
+            .iter()
+            .find(|t| t.live_login() == Some(channel.as_str()))
+            .and_then(|t| t.props().cache.map(|c| c.1));
+        let Some(chat) = self.chats.get_mut(&channel) else {
+            return;
+        };
+        if moments_on && line.kind != chat::LineKind::System && !line.historical {
+            let t = chat.joined_at.elapsed().as_secs_f64();
+            if let Some(m) = chat.detector.push(t, chat::keywords(&line.text)) {
+                let ago = t - m.start;
+                chat.moments.push(MomentEntry {
+                    at: chrono::Local::now()
+                        - chrono::Duration::milliseconds((ago * 1000.0) as i64),
+                    player_pos: live_pos.map(|p| p - ago),
+                    moment: m,
+                });
+                if chat.tab != ChatTab::Moments {
+                    chat.unread_moments += 1;
+                }
+                if chat.moments.len() > 60 {
+                    chat.moments.remove(0);
+                }
+            }
+        }
+        if !line.display.is_empty() {
+            chat.chatters.retain(|c| c != &line.display);
+            chat.chatters.push_back(line.display.clone());
+            if chat.chatters.len() > 300 {
+                chat.chatters.pop_front();
+            }
+        }
+        chat.lines.push_back(line);
+        while chat.lines.len() > MAX_CHAT_LINES {
+            chat.lines.pop_front();
+        }
+    }
+
+    // ------------------------------------------------------------ bucle
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle_event(ev);
+        }
+
+        let version = self.store.version();
+        if version != self.session_seen {
+            self.session_seen = version;
+            self.on_session_changed();
+        }
+
+        // Consultas periódicas.
+        if self.logged_in() {
+            if self
+                .followed_polled
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            {
+                self.poll_followed(false);
+            }
+            if !self.tiles.is_empty()
+                && self
+                    .stream_info_polled
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            {
+                self.poll_stream_info();
+            }
+        }
+        // Momentos: avanza el reloj aunque el chat esté en silencio.
+        for chat in self.chats.values_mut() {
+            let t = chat.joined_at.elapsed().as_secs_f64();
+            chat.detector.tick(t);
+        }
+
+        // Ventana minimizada o tapada: sin vídeo (el audio sigue). Con batería, hasta 720p.
+        self.power_tick(ctx);
+        self.reminders_tick();
+
+        self.player_tick();
+
+        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
+            self.save_config();
+        }
+        self.notices
+            .retain(|(t, _)| t.elapsed() < Duration::from_secs(6));
+        // Repintado lento mientras se reproduce (posición, búfer) y para los avisos.
+        if !self.tiles.is_empty() || !self.notices.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // Revisión periódica aunque no pase nada (sondeos, avisos).
+        ctx.request_repaint_after(Duration::from_secs(5));
+    }
+
+    pub fn save_config(&mut self) {
+        self.cfg_dirty = false;
+        self.last_save = Instant::now();
+        if let Err(e) = self.cfg.save() {
+            log::warn!("no se pudo guardar la configuración: {e:#}");
+        }
+    }
+
+    fn capture_hwnd(&mut self, frame: &eframe::Frame) {
+        if self.main_hwnd.is_some() {
+            return;
+        }
+        if let Ok(handle) = frame.window_handle()
+            && let RawWindowHandle::Win32(h) = handle.as_raw()
+        {
+            let raw = h.hwnd.get();
+            crate::win::prepare_parent(raw);
+            self.main_hwnd = Some(raw);
+            log::info!("ventana principal lista");
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+        self.click_tick(ctx);
+        self.window_tick(ctx);
+        self.media_tick();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.capture_hwnd(frame);
+        if self.main_hwnd.is_some() {
+            self.setup_desktop();
+        }
+        self.images.poll();
+        if self.main_hwnd.is_some()
+            && let Some(list) = self.pending_channel.take()
+        {
+            // "--channel a,b,c": el primero en grande y el resto en el mosaico.
+            for (i, login) in list
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .enumerate()
+            {
+                if i == 0 {
+                    self.open_live(None, login);
+                } else {
+                    self.add_to_mosaic(login);
+                }
+            }
+        }
+        self.handle_shortcuts(ui.ctx());
+        self.draw(ui);
+        let ctx = ui.ctx().clone();
+        // Menús y avisos que caen sobre el vídeo: se recorta su ventana para que se vean.
+        self.cut_video_under_popups(&ctx);
+        self.draw_chat_window(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_positions_on_exit();
+        self.save_config();
+        self.tiles.clear();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        style::bg().to_normalized_gamma_f32()
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        if self.pip.is_some() {
+            self.draw_pip(ui);
+            return;
+        }
+        if self.fullscreen {
+            self.draw_fullscreen(ui);
+            return;
+        }
+        let size = ui.available_size();
+        self.layout = layout::Layout::compute(
+            size.x,
+            size.y,
+            layout::Prefs {
+                sidebar_width: self.cfg.sidebar_width,
+                sidebar_collapsed: self.sidebar_collapsed(),
+                // Los vídeos grabados y clips no tienen chat: el vídeo se queda ese espacio.
+                chat_wanted: !self.cfg.chat_hidden
+                    && !self.chat_window
+                    && (self.tiles.is_empty() || self.focused_chat_login().is_some()),
+                chat_width: self.cfg.chat_width,
+                theater: self.theater_active(),
+            },
+        );
+        if self.layout.chrome {
+            self.draw_top_bar(ui);
+            self.draw_sidebar(ui);
+        }
+        let watching = self.page == Page::Watch && !self.tiles.is_empty();
+        // En modo escucha el chat va en el centro, no en un panel aparte.
+        let listening = watching && self.listening();
+        if watching && !listening {
+            match self.layout.chat {
+                layout::ChatPlace::Side { max_width } => self.draw_chat_panel(ui, max_width),
+                layout::ChatPlace::Bottom { height } => self.draw_chat_bottom(ui, height),
+                layout::ChatPlace::Hidden => {}
+            }
+        }
+        egui::CentralPanel::no_frame()
+            .frame(
+                egui::Frame::new()
+                    .fill(style::bg())
+                    .inner_margin(egui::Margin::same(0)),
+            )
+            .show(ui, |ui| {
+                if listening {
+                    self.draw_listen(ui);
+                } else if watching {
+                    self.draw_watch(ui);
+                } else {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(18, 12))
+                        .show(ui, |ui| self.draw_page(ui));
+                }
+            });
+        self.draw_floating_mini(&ui.ctx().clone());
+        self.draw_notices(ui.ctx());
+        if !watching {
+            self.place_tiles_for_mini();
+        }
+    }
+
+    fn draw_page(&mut self, ui: &mut egui::Ui) {
+        match self.page.clone() {
+            Page::Following => self.page_following(ui),
+            Page::Explore => self.page_explore(ui),
+            Page::Category { id, name } => self.page_category(ui, &id, &name),
+            Page::Search(q) => self.page_search(ui, &q),
+            Page::Channel(login) => self.page_channel(ui, &login),
+            Page::Settings => self.page_settings(ui),
+            Page::Watch => self.page_empty_watch(ui),
+        }
+    }
+
+    fn draw_notices(&self, ctx: &egui::Context) {
+        if self.notices.is_empty() {
+            return;
+        }
+        // Dentro del ancho de la barra lateral para no tapar los controles del reproductor.
+        let max_w = (self.cfg.sidebar_width - 40.0).max(180.0);
+        // Se dibujan en la esquina inferior derecha, sobre la zona del chat/página, nunca sobre
+        // el vídeo (que es una ventana nativa y las taparía).
+        egui::Area::new(egui::Id::unique("notices"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                for (_, text) in &self.notices {
+                    egui::Frame::new()
+                        .fill(style::surface())
+                        .stroke(egui::Stroke::new(1.0, style::border_hi()))
+                        .corner_radius(style::R_CARD)
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 14,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(120),
+                        })
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(max_w);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("●").size(10.0).color(style::accent()),
+                                );
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).color(style::TEXT))
+                                        .wrap(),
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let keys: Vec<egui::Key> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none() => Some(*key),
+                    _ => None,
+                })
+                .collect()
+        });
+        for key in keys {
+            let name = match key {
+                egui::Key::Space => "space",
+                egui::Key::M => "m",
+                egui::Key::F => "f",
+                egui::Key::Escape => "esc",
+                egui::Key::ArrowLeft => "left",
+                egui::Key::ArrowRight => "right",
+                egui::Key::ArrowUp => "up",
+                egui::Key::ArrowDown => "down",
+                egui::Key::C => "c",
+                egui::Key::L => "l",
+                egui::Key::P => "p",
+                egui::Key::T => "t",
+                egui::Key::H => "h",
+                egui::Key::A => "a",
+                egui::Key::I => "i",
+                egui::Key::Backspace if self.page != Page::Watch => {
+                    self.go_back();
+                    continue;
+                }
+                _ => continue,
+            };
+            self.player_key(None, name, ctx);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.pip.is_some() {
+            self.toggle_pip(ctx);
+        }
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        if self.fullscreen && self.page != Page::Watch {
+            self.navigate(Page::Watch);
+        }
+    }
+
+    fn toggle_pip(&mut self, ctx: &egui::Context) {
+        if self.tiles.is_empty() && self.pip.is_none() {
+            return;
+        }
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        match self.pip.take() {
+            Some(saved) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(saved.size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(saved.pos));
+            }
+            None => {
+                let (pos, size) = ctx.input(|i| {
+                    let v = i.viewport();
+                    (
+                        v.outer_rect
+                            .map(|r| r.min)
+                            .unwrap_or(egui::pos2(80.0, 80.0)),
+                        v.inner_rect
+                            .map(|r| r.size())
+                            .unwrap_or(egui::vec2(1280.0, 760.0)),
+                    )
+                });
+                self.pip = Some(SavedWindow { pos, size });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(480.0, 298.0)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::user_resized;
+    use eframe::egui;
+
+    fn check(pressed: bool, width: f32, saved: f32) -> bool {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        if pressed {
+            let pos = egui::pos2(10.0, 10.0);
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut result = false;
+        let _ = ctx.run_ui(input, |ui| result = user_resized(ui.ctx(), width, saved));
+        result
+    }
+
+    #[test]
+    fn saves_width_only_when_user_drags() {
+        assert!(check(true, 300.0, 240.0), "arrastre del borde");
+        assert!(!check(false, 284.0, 340.0), "la ventana se encogió (PiP)");
+        assert!(!check(true, 241.0, 240.0), "cambio despreciable");
+    }
+}

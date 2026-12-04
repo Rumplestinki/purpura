@@ -1,0 +1,895 @@
+//! Cliente de la API oficial Helix de Twitch (https://dev.twitch.tv/docs/api/).
+
+use anyhow::{Context, anyhow, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::auth::{self, SessionStore};
+
+const BASE: &str = "https://api.twitch.tv/helix";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stream {
+    pub user_id: String,
+    pub user_login: String,
+    pub user_name: String,
+    #[serde(default)]
+    pub game_id: String,
+    #[serde(default)]
+    pub game_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub viewer_count: u64,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub thumbnail_url: String,
+}
+
+impl Stream {
+    pub fn thumbnail(&self, w: u32, h: u32) -> String {
+        self.thumbnail_url
+            .replace("{width}", &w.to_string())
+            .replace("{height}", &h.to_string())
+    }
+}
+
+/// Emote de Twitch de un set que la cuenta puede usar (suscripciones, Prime, globales…).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TwitchEmote {
+    pub id: String,
+    pub name: String,
+    /// «subscriptions», «follower», «bitstier», «globals»…
+    #[serde(default)]
+    pub emote_type: String,
+    /// Canal al que pertenece («0» o vacío para los globales).
+    #[serde(default)]
+    pub owner_id: String,
+}
+
+/// Cuántos sets admite cada petición a /chat/emotes/set.
+const EMOTE_SETS_PER_REQUEST: usize = 25;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub id: String,
+    pub login: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub profile_image_url: String,
+    /// «partner», «affiliate» o vacío.
+    #[serde(default)]
+    pub broadcaster_type: String,
+    /// Fecha de creación de la cuenta (RFC 3339).
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Baneo o expulsión vigente de un usuario en un canal.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BanInfo {
+    /// Fin de la expulsión (RFC 3339); vacío si el baneo es permanente.
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub moderator_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Follower {
+    followed_at: String,
+}
+
+/// Error HTTP de Helix: conserva el código para distinguir, por ejemplo, «no existe» (404).
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HttpError>()
+        .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// Datos editables del canal (sección «Acerca de»).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChannelInfo {
+    #[serde(default)]
+    pub broadcaster_language: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Avisos de contenido: «ProfanityVulgarity», «Gambling»…
+    #[serde(default)]
+    pub content_classification_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleCategory {
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Un directo previsto en el horario del canal.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleSegment {
+    pub start_time: String,
+    #[serde(default)]
+    pub title: String,
+    pub category: Option<ScheduleCategory>,
+    /// Si está cancelado, hasta cuándo.
+    pub canceled_until: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Vacation {
+    pub start_time: String,
+    pub end_time: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Schedule {
+    #[serde(default)]
+    pub segments: Option<Vec<ScheduleSegment>>,
+    pub vacation: Option<Vacation>,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct FollowersTotal {
+    total: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Team {
+    #[serde(default)]
+    pub team_display_name: String,
+}
+
+/// Directos que se piden del horario.
+const SCHEDULE_ITEMS: usize = 5;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Game {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub box_art_url: String,
+}
+
+impl Game {
+    pub fn box_art(&self, w: u32, h: u32) -> String {
+        self.box_art_url
+            .replace("{width}", &w.to_string())
+            .replace("{height}", &h.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChannelResult {
+    pub id: String,
+    pub broadcaster_login: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub game_name: String,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default)]
+    pub thumbnail_url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Video {
+    pub id: String,
+    pub user_login: String,
+    pub title: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub thumbnail_url: String,
+    #[serde(default)]
+    pub view_count: u64,
+    #[serde(default)]
+    pub duration: String,
+}
+
+impl Video {
+    pub fn thumbnail(&self, w: u32, h: u32) -> String {
+        self.thumbnail_url
+            .replace("%{width}", &w.to_string())
+            .replace("%{height}", &h.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Clip {
+    pub url: String,
+    #[serde(default)]
+    pub creator_name: String,
+    pub title: String,
+    #[serde(default)]
+    pub view_count: u64,
+    #[serde(default)]
+    pub thumbnail_url: String,
+    #[serde(default)]
+    pub duration: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FollowedChannel {
+    pub broadcaster_id: String,
+    pub broadcaster_login: String,
+    pub broadcaster_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BadgeVersion {
+    pub id: String,
+    pub image_url_1x: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BadgeSet {
+    pub set_id: String,
+    pub versions: Vec<BadgeVersion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Page<T> {
+    data: Vec<T>,
+    #[serde(default)]
+    pagination: Pagination,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Pagination {
+    cursor: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Helix {
+    http: reqwest::Client,
+    store: SessionStore,
+}
+
+impl Helix {
+    pub fn new(http: reqwest::Client, store: SessionStore) -> Self {
+        Self { http, store }
+    }
+
+    fn session(&self) -> anyhow::Result<auth::Session> {
+        self.store
+            .get()
+            .ok_or_else(|| anyhow!("inicia sesión para usar esta función"))
+    }
+
+    /// Envía una petición con el token actual; si Twitch responde 401, renueva el token una
+    /// vez y reintenta.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut retried = false;
+        loop {
+            let session = self.session()?;
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{BASE}{path}"))
+                .header("Client-Id", &session.client_id)
+                .bearer_auth(&session.access_token)
+                .query(query);
+            if let Some(body) = &body {
+                req = req.json(body);
+            }
+            let resp = req.send().await.with_context(|| format!("Helix {path}"))?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
+                retried = true;
+                self.refresh_session(&session).await?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let msg = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("message")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(text);
+                return Err(HttpError {
+                    status,
+                    message: format!("Twitch respondió {status} en {path}: {msg}"),
+                }
+                .into());
+            }
+            return Ok(resp);
+        }
+    }
+
+    async fn refresh_session(&self, session: &auth::Session) -> anyhow::Result<()> {
+        let Some(refresh_token) = session.refresh_token.as_deref() else {
+            self.store.set(None);
+            bail!("la sesión caducó; vuelve a iniciar sesión");
+        };
+        match auth::refresh(&self.http, &session.client_id, refresh_token).await {
+            Ok(tokens) => {
+                let new = auth::session_from_tokens(&self.http, &session.client_id, tokens).await?;
+                log::info!("token renovado para {}", new.login);
+                self.store.set(Some(new));
+                Ok(())
+            }
+            Err(err) => {
+                self.store.set(None);
+                Err(err.context("la sesión caducó; vuelve a iniciar sesión"))
+            }
+        }
+    }
+
+    async fn get_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> anyhow::Result<Page<T>> {
+        let resp = self.send(reqwest::Method::GET, path, query, None).await?;
+        resp.json()
+            .await
+            .with_context(|| format!("respuesta inválida de {path}"))
+    }
+
+    async fn get_list<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> anyhow::Result<Vec<T>> {
+        Ok(self.get_page(path, query).await?.data)
+    }
+
+    /// Recorre varias páginas hasta `max_items`.
+    async fn get_all<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        base: &[(&str, String)],
+        max_items: usize,
+    ) -> anyhow::Result<Vec<T>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = base.to_vec();
+            if let Some(c) = &cursor {
+                query.push(("after", c.clone()));
+            }
+            let page: Page<T> = self.get_page(path, &query).await?;
+            let got = page.data.len();
+            out.extend(page.data);
+            cursor = page.pagination.cursor.filter(|c| !c.is_empty());
+            if got == 0 || cursor.is_none() || out.len() >= max_items {
+                break;
+            }
+        }
+        out.truncate(max_items);
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------- consultas
+
+    pub async fn followed_streams(&self) -> anyhow::Result<Vec<Stream>> {
+        let s = self.session()?;
+        self.get_all(
+            "/streams/followed",
+            &[("user_id", s.user_id), ("first", "100".into())],
+            500,
+        )
+        .await
+    }
+
+    pub async fn followed_channels(&self) -> anyhow::Result<Vec<FollowedChannel>> {
+        let s = self.session()?;
+        self.get_all(
+            "/channels/followed",
+            &[("user_id", s.user_id), ("first", "100".into())],
+            1000,
+        )
+        .await
+    }
+
+    /// Desde cuándo sigue `user_id` al canal (`None` si no lo sigue). Sólo para el propio canal
+    /// o sus moderadores, con el permiso `moderator:read:followers`.
+    pub async fn follow_since(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let query = [
+            ("broadcaster_id", broadcaster_id.to_string()),
+            ("user_id", user_id.to_string()),
+        ];
+        let list = self
+            .get_list::<Follower>("/channels/followers", &query)
+            .await?;
+        Ok(list.into_iter().next().map(|f| f.followed_at))
+    }
+
+    /// Baneo o expulsión vigente de `user_id` (`None` si no tiene). Twitch sólo lo da con el
+    /// token del propio canal.
+    pub async fn ban_status(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+    ) -> anyhow::Result<Option<BanInfo>> {
+        let query = [
+            ("broadcaster_id", broadcaster_id.to_string()),
+            ("user_id", user_id.to_string()),
+        ];
+        let list = self
+            .get_list::<BanInfo>("/moderation/banned", &query)
+            .await?;
+        Ok(list.into_iter().next())
+    }
+
+    pub async fn users_by_id(&self, ids: &[String]) -> anyhow::Result<Vec<User>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(100) {
+            let query: Vec<(&str, String)> = chunk.iter().map(|id| ("id", id.clone())).collect();
+            out.extend(self.get_list::<User>("/users", &query).await?);
+        }
+        Ok(out)
+    }
+
+    /// Emotes de los sets indicados (los que Twitch dice que la cuenta puede usar).
+    pub async fn emote_sets(&self, set_ids: &[String]) -> anyhow::Result<Vec<TwitchEmote>> {
+        let mut out = Vec::new();
+        for chunk in set_ids.chunks(EMOTE_SETS_PER_REQUEST) {
+            let query: Vec<(&str, String)> = chunk
+                .iter()
+                .map(|id| ("emote_set_id", id.clone()))
+                .collect();
+            out.extend(
+                self.get_list::<TwitchEmote>("/chat/emotes/set", &query)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Respuesta cuyo `data` es un objeto o puede venir vacío (`null`).
+    async fn get_data<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> anyhow::Result<Option<T>> {
+        let resp = self.send(reqwest::Method::GET, path, query, None).await?;
+        let env: Envelope<T> = resp
+            .json()
+            .await
+            .with_context(|| format!("respuesta inválida de {path}"))?;
+        Ok(env.data)
+    }
+
+    /// Número de seguidores. Con un token que no es del canal ni de un moderador, Twitch
+    /// sólo da el total (que es lo único que se pide).
+    pub async fn followers_total(&self, broadcaster_id: &str) -> anyhow::Result<u64> {
+        let query = [
+            ("broadcaster_id", broadcaster_id.to_string()),
+            ("first", "1".to_string()),
+        ];
+        let resp = self
+            .send(reqwest::Method::GET, "/channels/followers", &query, None)
+            .await?;
+        let body: FollowersTotal = resp
+            .json()
+            .await
+            .context("respuesta inválida de /channels/followers")?;
+        Ok(body.total)
+    }
+
+    pub async fn channel_info(&self, broadcaster_id: &str) -> anyhow::Result<Option<ChannelInfo>> {
+        let query = [("broadcaster_id", broadcaster_id.to_string())];
+        Ok(self
+            .get_list::<ChannelInfo>("/channels", &query)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// Horario publicado. Twitch responde 404 si el canal no tiene: se trata como vacío.
+    pub async fn schedule(&self, broadcaster_id: &str) -> anyhow::Result<Schedule> {
+        let query = [
+            ("broadcaster_id", broadcaster_id.to_string()),
+            ("first", SCHEDULE_ITEMS.to_string()),
+        ];
+        match self.get_data::<Schedule>("/schedule", &query).await {
+            Ok(s) => Ok(s.unwrap_or_default()),
+            Err(e) if is_not_found(&e) => Ok(Schedule::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn channel_teams(&self, broadcaster_id: &str) -> anyhow::Result<Vec<Team>> {
+        let query = [("broadcaster_id", broadcaster_id.to_string())];
+        Ok(self
+            .get_data::<Vec<Team>>("/teams/channel", &query)
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn users_by_login(&self, logins: &[String]) -> anyhow::Result<Vec<User>> {
+        let mut out = Vec::new();
+        for chunk in logins.chunks(100) {
+            let query: Vec<(&str, String)> =
+                chunk.iter().map(|l| ("login", l.to_lowercase())).collect();
+            out.extend(self.get_list::<User>("/users", &query).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn top_streams(&self, game_id: Option<&str>) -> anyhow::Result<Vec<Stream>> {
+        let mut query = vec![("first", "60".to_string())];
+        if let Some(g) = game_id {
+            query.push(("game_id", g.to_string()));
+        }
+        self.get_list("/streams", &query).await
+    }
+
+    pub async fn streams_by_login(&self, logins: &[String]) -> anyhow::Result<Vec<Stream>> {
+        let query: Vec<(&str, String)> = logins
+            .iter()
+            .take(100)
+            .map(|l| ("user_login", l.to_lowercase()))
+            .collect();
+        self.get_list("/streams", &query).await
+    }
+
+    pub async fn top_games(&self) -> anyhow::Result<Vec<Game>> {
+        self.get_list("/games/top", &[("first", "60".into())]).await
+    }
+
+    pub async fn search_channels(&self, text: &str) -> anyhow::Result<Vec<ChannelResult>> {
+        self.get_list(
+            "/search/channels",
+            &[("query", text.to_string()), ("first", "40".into())],
+        )
+        .await
+    }
+
+    pub async fn videos(&self, user_id: &str) -> anyhow::Result<Vec<Video>> {
+        self.get_list(
+            "/videos",
+            &[
+                ("user_id", user_id.to_string()),
+                ("first", "30".into()),
+                ("type", "archive".into()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn clips(&self, broadcaster_id: &str) -> anyhow::Result<Vec<Clip>> {
+        let since = chrono::Utc::now() - chrono::Duration::days(30);
+        self.get_list(
+            "/clips",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("first", "30".into()),
+                (
+                    "started_at",
+                    since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                ),
+            ],
+        )
+        .await
+    }
+
+    pub async fn global_badges(&self) -> anyhow::Result<Vec<BadgeSet>> {
+        self.get_list("/chat/badges/global", &[]).await
+    }
+
+    pub async fn channel_badges(&self, broadcaster_id: &str) -> anyhow::Result<Vec<BadgeSet>> {
+        self.get_list(
+            "/chat/badges",
+            &[("broadcaster_id", broadcaster_id.to_string())],
+        )
+        .await
+    }
+
+    // ---------------------------------------------------------------- moderación
+
+    /// Banea (`duration_secs = None`) o expulsa temporalmente a un usuario.
+    pub async fn ban(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+        duration_secs: Option<u32>,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let s = self.session()?;
+        let mut data = serde_json::json!({ "user_id": user_id, "reason": reason });
+        if let Some(d) = duration_secs {
+            data["duration"] = serde_json::json!(d.clamp(1, 1_209_600));
+        }
+        self.send(
+            reqwest::Method::POST,
+            "/moderation/bans",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("moderator_id", s.user_id),
+            ],
+            Some(serde_json::json!({ "data": data })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unban(&self, broadcaster_id: &str, user_id: &str) -> anyhow::Result<()> {
+        let s = self.session()?;
+        self.send(
+            reqwest::Method::DELETE,
+            "/moderation/bans",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("moderator_id", s.user_id),
+                ("user_id", user_id.to_string()),
+            ],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Advertencia: el usuario tiene que leerla antes de volver a escribir.
+    pub async fn warn(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let s = self.session()?;
+        self.send(
+            reqwest::Method::POST,
+            "/moderation/warnings",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("moderator_id", s.user_id),
+            ],
+            Some(serde_json::json!({ "data": { "user_id": user_id, "reason": reason } })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Cambia los modos del chat (`body` sólo lleva los campos que cambian).
+    pub async fn update_chat_settings(
+        &self,
+        broadcaster_id: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let s = self.session()?;
+        self.send(
+            reqwest::Method::PATCH,
+            "/chat/settings",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("moderator_id", s.user_id),
+            ],
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_shield_mode(&self, broadcaster_id: &str, active: bool) -> anyhow::Result<()> {
+        let s = self.session()?;
+        self.send(
+            reqwest::Method::PUT,
+            "/moderation/shield_mode",
+            &[
+                ("broadcaster_id", broadcaster_id.to_string()),
+                ("moderator_id", s.user_id),
+            ],
+            Some(serde_json::json!({ "is_active": active })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Borra un mensaje concreto, o todo el chat si `message_id` es `None`.
+    pub async fn delete_messages(
+        &self,
+        broadcaster_id: &str,
+        message_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        // Sin message_id se borra TODO el chat: un id vacío nunca debe convertirse en eso.
+        anyhow::ensure!(
+            message_id.is_none_or(|id| !id.trim().is_empty()),
+            "falta el identificador del mensaje"
+        );
+        let s = self.session()?;
+        let mut query = vec![
+            ("broadcaster_id", broadcaster_id.to_string()),
+            ("moderator_id", s.user_id),
+        ];
+        if let Some(id) = message_id {
+            query.push(("message_id", id.to_string()));
+        }
+        self.send(reqwest::Method::DELETE, "/moderation/chat", &query, None)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Tiempo transcurrido desde `started_at` (RFC 3339) en formato "2 h 05 min".
+/// Duración de Twitch («6h18m15s», «45m2s», «59s») en segundos.
+pub fn parse_duration(text: &str) -> Option<f64> {
+    let mut total = 0u64;
+    let mut number = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let n: u64 = number.parse().ok()?;
+        number.clear();
+        total += n * match c {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return None,
+        };
+    }
+    (number.is_empty() && total > 0).then_some(total as f64)
+}
+
+/// Ordena resultados de búsqueda: primero el canal cuyo nombre coincide exactamente, luego
+/// los que están en directo; el resto conserva el orden de Twitch.
+pub fn rank_search(mut results: Vec<ChannelResult>, query: &str) -> Vec<ChannelResult> {
+    let q = query.trim().trim_start_matches('@').to_lowercase();
+    results.sort_by_key(|r| {
+        let exact =
+            r.broadcaster_login.eq_ignore_ascii_case(&q) || r.display_name.to_lowercase() == q;
+        (!exact, !r.is_live)
+    });
+    results
+}
+
+pub fn uptime(started_at: &str) -> String {
+    let Ok(start) = chrono::DateTime::parse_from_rfc3339(started_at) else {
+        return String::new();
+    };
+    let secs = (chrono::Utc::now() - start.with_timezone(&chrono::Utc))
+        .num_seconds()
+        .max(0);
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    if h > 0 {
+        format!("{h} h {m:02} min")
+    } else {
+        format!("{m} min")
+    }
+}
+
+/// "12345" -> "12,3 mil".
+pub fn compact_number(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{} mil", one_decimal(n as f64 / 1_000.0)),
+        _ => format!("{} M", one_decimal(n as f64 / 1_000_000.0)),
+    }
+}
+
+/// Un decimal con coma, sin «,0» y sin decimales a partir de 100 («939 mil», «2,4 mil»).
+fn one_decimal(x: f64) -> String {
+    let text = if x >= 100.0 {
+        format!("{x:.0}")
+    } else {
+        format!("{x:.1}")
+    };
+    text.strip_suffix(".0").unwrap_or(&text).replace('.', ",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_are_templated() {
+        let s = Stream {
+            user_id: "2".into(),
+            user_login: "a".into(),
+            user_name: "A".into(),
+            game_id: String::new(),
+            game_name: String::new(),
+            title: String::new(),
+            viewer_count: 0,
+            started_at: String::new(),
+            thumbnail_url: "https://x/live_user_a-{width}x{height}.jpg".into(),
+        };
+        assert_eq!(s.thumbnail(320, 180), "https://x/live_user_a-320x180.jpg");
+    }
+
+    fn result(login: &str, live: bool) -> ChannelResult {
+        ChannelResult {
+            id: login.into(),
+            broadcaster_login: login.into(),
+            display_name: login.into(),
+            game_name: String::new(),
+            is_live: live,
+            thumbnail_url: String::new(),
+            title: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_twitch_durations() {
+        assert_eq!(parse_duration("6h18m15s"), Some(22695.0));
+        assert_eq!(parse_duration("45m2s"), Some(2702.0));
+        assert_eq!(parse_duration("59s"), Some(59.0));
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("12"), None);
+        assert_eq!(parse_duration("3x"), None);
+    }
+
+    #[test]
+    fn search_puts_exact_match_then_live_first() {
+        let input = vec![
+            result("grimmi", false),
+            result("grimmrival", true),
+            result("grimmzy", false),
+            result("grimm", true),
+        ];
+        let ranked: Vec<String> = rank_search(input, " Grimm ")
+            .into_iter()
+            .map(|r| r.broadcaster_login)
+            .collect();
+        assert_eq!(ranked, ["grimm", "grimmrival", "grimmi", "grimmzy"]);
+    }
+
+    #[test]
+    fn compact_numbers() {
+        assert_eq!(compact_number(999), "999");
+        assert_eq!(compact_number(12_345), "12,3 mil");
+        assert_eq!(compact_number(2_500_000), "2,5 M");
+        assert_eq!(compact_number(2_000), "2 mil");
+        assert_eq!(compact_number(939_012), "939 mil");
+        assert_eq!(compact_number(1_000_000), "1 M");
+    }
+
+    #[test]
+    fn uptime_handles_garbage() {
+        assert_eq!(uptime("no es fecha"), "");
+        let start = (chrono::Utc::now() - chrono::Duration::minutes(125)).to_rfc3339();
+        assert_eq!(uptime(&start), "2 h 05 min");
+    }
+
+    #[test]
+    fn page_parses_without_pagination() {
+        let p: Page<Game> =
+            serde_json::from_str(r#"{"data":[{"id":"1","name":"Chess","box_art_url":"u"}]}"#)
+                .expect("json");
+        assert_eq!(p.data.len(), 1);
+        assert!(p.pagination.cursor.is_none());
+    }
+}

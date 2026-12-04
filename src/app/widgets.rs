@@ -1,0 +1,646 @@
+//! Piezas de interfaz reutilizables.
+
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Vec2};
+
+use super::style;
+use crate::images::{ImageCache, ImgKind};
+
+/// Dibuja una imagen ajustada al tamaño pedido (o un recuadro mientras carga).
+pub fn image(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    kind: ImgKind,
+    size: Vec2,
+    rounding: u8,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    match images.get(url, kind) {
+        Some((tex, _)) => {
+            egui::Image::from_texture((tex, size))
+                .corner_radius(CornerRadius::same(rounding))
+                .paint_at(ui, rect);
+        }
+        None => {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(rounding), style::panel_hi());
+        }
+    }
+    resp
+}
+
+/// Avatar redondo; si no hay imagen, la inicial del nombre sobre un color estable.
+pub fn avatar(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        paint_avatar(ui, images, rect, url, name);
+    }
+    resp
+}
+
+/// Pinta un avatar redondo en `rect` (o la inicial mientras carga o si no hay imagen).
+pub fn paint_avatar(
+    ui: &egui::Ui,
+    images: &mut ImageCache,
+    rect: egui::Rect,
+    url: &str,
+    name: &str,
+) {
+    let size = rect.width();
+    if let Some((tex, _)) = images.get(url, ImgKind::Avatar) {
+        egui::Image::from_texture((tex, rect.size()))
+            .corner_radius(CornerRadius::same((size / 2.0) as u8))
+            .paint_at(ui, rect);
+        return;
+    }
+    let color = style::name_color(name);
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, color.gamma_multiply(0.45));
+    let initial = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        style::bold_font(size * 0.45),
+        Color32::WHITE,
+    );
+}
+
+/// Imagen con su tamaño natural escalado a una altura (emotes, insignias).
+pub fn inline_image(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    kind: ImgKind,
+    height: f32,
+) -> Option<egui::Response> {
+    let (tex, px) = images.get(url, kind)?;
+    let scale = height / px.y.max(1.0);
+    let size = egui::vec2((px.x * scale).max(4.0), height);
+    Some(ui.add(egui::Image::from_texture((tex, size)).sense(Sense::click())))
+}
+
+pub fn live_pill(ui: &mut egui::Ui, text: &str) {
+    tag(ui, text, Color32::WHITE, style::LIVE);
+}
+
+/// Etiqueta pequeña con fondo (estado del chat, calidad, duración…).
+pub fn tag(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(style::R_TAG)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .size(11.0)
+                    .family(style::bold())
+                    .color(fg),
+            );
+        })
+        .response
+}
+
+pub fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(heading(text, 20.0));
+    ui.add_space(6.0);
+}
+
+/// Texto en seminegrita (títulos, nombres).
+pub fn heading(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text.into())
+        .family(style::bold())
+        .size(size)
+        .color(style::TEXT)
+}
+
+pub fn dim(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(style::TEXT_DIM)
+}
+
+pub fn faint(text: impl Into<String>) -> RichText {
+    RichText::new(text.into()).color(style::TEXT_FAINT)
+}
+
+/// Rótulo de sección de la barra lateral («EN DIRECTO · 2»).
+pub fn overline(text: impl Into<String>) -> RichText {
+    RichText::new(text.into())
+        .family(style::bold())
+        .size(11.0)
+        .color(style::TEXT_FAINT)
+}
+
+pub fn accent_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(
+        RichText::new(text)
+            .color(Color32::WHITE)
+            .family(style::bold()),
+    )
+    .fill(style::accent())
+    .stroke(egui::Stroke::NONE)
+}
+
+/// Botón sin fondo hasta que se pasa el ratón (iconos de barras y controles).
+pub fn ghost_button(text: impl Into<String>, size: f32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).size(size))
+        .frame_when_inactive(false)
+        .min_size(egui::vec2(30.0, 28.0))
+}
+
+/// Pestaña de navegación: texto con subrayado de acento cuando está activa.
+pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egui::Response {
+    let font = style::bold_font(size);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, style::TEXT);
+    let pad = egui::vec2(size + 1.0, size - 1.0);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad, Sense::click());
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("tab"), selected || resp.hovered(), 0.1);
+    let color = if selected {
+        style::TEXT
+    } else {
+        lerp_color(style::TEXT_DIM, style::TEXT, t)
+    };
+    let pos = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(pos, galley, color);
+    if selected {
+        let y = rect.bottom() - 1.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + pad.x / 2.0, y),
+                egui::pos2(rect.right() - pad.x / 2.0, y),
+            ],
+            egui::Stroke::new(2.5, style::accent()),
+        );
+    }
+    resp
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Campo de texto de una línea con icono y borde de acento al tener el foco.
+/// Alto máximo del interior de un buscador (sin márgenes ni borde).
+const SEARCH_MAX_H: f32 = 32.0;
+
+pub fn search_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    icon: &str,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    let id = ui.next_auto_id().with("search_field");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let stroke = if focused {
+        egui::Stroke::new(1.0, style::accent())
+    } else {
+        egui::Stroke::new(1.0, style::border())
+    };
+    egui::Frame::new()
+        .fill(style::input_bg())
+        .stroke(stroke)
+        .corner_radius(style::R_CONTROL)
+        .inner_margin(egui::Margin::symmetric(8, 1))
+        .show(ui, |ui| {
+            // Ancho total = contenido + margen (2×8) + borde (2×1): nunca más que `width`, o un
+            // panel redimensionable crecería un poco en cada fotograma.
+            ui.set_width((width - 18.0).max(40.0));
+            // Siempre de izquierda a derecha, aunque el contenedor vaya al revés, y con alto
+            // limitado: en un contenedor vertical ocuparía todo el alto disponible.
+            let row = egui::vec2(
+                ui.available_width(),
+                ui.available_height().min(SEARCH_MAX_H),
+            );
+            ui.allocate_ui_with_layout(
+                row,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(icon).color(style::TEXT_FAINT));
+                    ui.add(
+                        egui::TextEdit::singleline(text)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width()),
+                    )
+                },
+            )
+            .inner
+        })
+        .inner
+}
+
+/// Deslizador compacto (volumen) con el mismo aspecto que la línea de tiempo.
+pub fn mini_slider(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    width: f32,
+) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, 20.0), Sense::click_and_drag());
+    let (lo, hi) = (*range.start(), *range.end());
+    if let Some(ptr) = resp.interact_pointer_pos()
+        && (resp.dragged() || resp.clicked())
+    {
+        let f = f64::from(((ptr.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+        let new = (lo + f * (hi - lo)).round();
+        if new != *value {
+            *value = new;
+            resp.mark_changed();
+        }
+    }
+    let t = ui.ctx().animate_bool_with_time(
+        resp.id.with("grow"),
+        resp.hovered() || resp.dragged(),
+        0.1,
+    );
+    let track =
+        egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0 + 2.0 * t));
+    let frac = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(track, 3, style::panel_hi());
+    let filled = egui::Rect::from_min_max(
+        track.min,
+        egui::pos2(track.left() + track.width() * frac, track.bottom()),
+    );
+    // Gris claro: así no se confunde con la línea de tiempo, que es violeta.
+    painter.rect_filled(filled, 3, style::TEXT_DIM);
+    painter.circle_filled(
+        egui::pos2(filled.right(), track.center().y),
+        4.0 + 2.5 * t,
+        Color32::WHITE,
+    );
+    resp
+}
+
+/// `egui::Slider` con el tirador blanco y macizo de la línea de tiempo y el volumen (el
+/// tirador usa el mismo color de fondo que las casillas, por eso se cambia sólo aquí).
+pub fn slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            v.bg_fill = Color32::WHITE;
+            v.fg_stroke = egui::Stroke::new(0.0, Color32::TRANSPARENT);
+        }
+        ui.add(slider)
+    })
+    .inner
+}
+
+/// Mensaje centrado para listas vacías o errores.
+pub fn empty_state(ui: &mut egui::Ui, icon: &str, title: &str, detail: &str) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(icon).size(34.0).color(style::TEXT_FAINT));
+        ui.add_space(6.0);
+        ui.label(heading(title, 16.0));
+        if !detail.is_empty() {
+            ui.add(egui::Label::new(dim(detail)).wrap());
+        }
+    });
+}
+
+/// Resultado de pulsar una tarjeta.
+pub enum CardClick {
+    None,
+    Open,
+    Secondary,
+}
+
+pub struct CardData<'a> {
+    pub thumb: &'a str,
+    pub kind: ImgKind,
+    pub title: &'a str,
+    pub line1: &'a str,
+    pub line2: &'a str,
+    pub badge: Option<String>,
+    pub corner: Option<String>,
+    pub live: bool,
+    /// Avatar del canal (URL, nombre) junto al título; sólo en directos.
+    pub avatar: Option<(&'a str, &'a str)>,
+    /// Parte ya vista (0–1) de un vídeo, dibujada como barra bajo la miniatura.
+    pub progress: Option<f32>,
+}
+
+/// Desplazamiento de la miniatura al pasar el ratón (deja ver el color de acento detrás).
+const LIFT: f32 = 5.0;
+
+/// Tarjeta con miniatura 16:9 (directos, vídeos y clips). Clic = abrir; clic derecho/central =
+/// acción secundaria (p. ej. añadir al mosaico).
+pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData<'_>) -> CardClick {
+    let mut click = CardClick::None;
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        let h = (width * 9.0 / 16.0).round();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), Sense::click());
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        if ui.is_rect_visible(rect) {
+            paint_lifted_thumb(ui, images, rect, t, d);
+        }
+        ui.add_space(4.0);
+        let title_color = if t > 0.5 {
+            style::accent_soft()
+        } else {
+            style::TEXT
+        };
+        let info = ui.horizontal_top(|ui| {
+            if let Some((url, name)) = d.avatar {
+                avatar(ui, images, url, name, 34.0);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(d.title)
+                            .family(style::bold())
+                            .color(title_color),
+                    )
+                    .truncate(),
+                );
+                if !d.line1.is_empty() {
+                    ui.add(egui::Label::new(dim(d.line1).size(13.0)).truncate());
+                }
+                if !d.line2.is_empty() {
+                    ui.add(egui::Label::new(faint(d.line2).size(12.0)).truncate());
+                }
+            });
+        });
+        let info = ui.interact(info.response.rect, resp.id.with("info"), Sense::click());
+        if resp.clicked() || info.clicked() {
+            click = CardClick::Open;
+        }
+        if resp.secondary_clicked() || resp.middle_clicked() || info.secondary_clicked() {
+            click = CardClick::Secondary;
+        }
+        resp.on_hover_text(if d.live {
+            "Clic: ver · Clic derecho: añadir al mosaico"
+        } else {
+            "Clic: abrir"
+        });
+    });
+    click
+}
+
+fn paint_lifted_thumb(
+    ui: &egui::Ui,
+    images: &mut ImageCache,
+    rect: egui::Rect,
+    t: f32,
+    d: &CardData<'_>,
+) {
+    let painter = ui.painter();
+    let radius = CornerRadius::same(style::R_CARD);
+    if t > 0.0 {
+        painter.rect_filled(rect, radius, style::accent().gamma_multiply(t));
+    }
+    let thumb = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
+    match images.get(d.thumb, d.kind) {
+        Some((tex, _)) => {
+            egui::Image::from_texture((tex, thumb.size()))
+                .corner_radius(radius)
+                .paint_at(ui, thumb);
+        }
+        None => {
+            // Cargando, o sin miniatura (p. ej. un VOD que aún se está emitiendo).
+            painter.rect_filled(thumb, radius, style::panel_hi());
+            painter.text(
+                thumb.center(),
+                egui::Align2::CENTER_CENTER,
+                "▶",
+                egui::FontId::proportional(28.0),
+                style::TEXT_FAINT,
+            );
+        }
+    }
+    if let Some(frac) = d.progress {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(thumb.left(), thumb.bottom() - 4.0),
+            thumb.right_bottom(),
+        );
+        let bottom = CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: style::R_CARD,
+            se: style::R_CARD,
+        };
+        painter.rect_filled(bar, bottom, Color32::from_black_alpha(160));
+        let done = egui::Rect::from_min_max(
+            bar.min,
+            egui::pos2(bar.left() + bar.width() * frac, bar.bottom()),
+        );
+        painter.rect_filled(done, CornerRadius { se: 0, ..bottom }, style::accent());
+    }
+    if let Some(b) = &d.badge {
+        let bg = if d.live {
+            style::LIVE
+        } else {
+            Color32::from_black_alpha(190)
+        };
+        overlay_tag(
+            painter,
+            thumb.left_top() + egui::vec2(8.0, 8.0),
+            b,
+            bg,
+            None,
+            false,
+        );
+    }
+    if let Some(c) = &d.corner {
+        overlay_tag(
+            painter,
+            thumb.left_bottom() + egui::vec2(8.0, -8.0),
+            c,
+            Color32::from_black_alpha(185),
+            d.live.then_some(style::LIVE),
+            true,
+        );
+    }
+}
+
+/// Etiqueta pintada sobre una miniatura; `dot` añade delante un punto de ese color y
+/// `from_bottom` la ancla por su borde inferior.
+fn overlay_tag(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    bg: Color32,
+    dot: Option<Color32>,
+    from_bottom: bool,
+) {
+    let galley = painter.layout_no_wrap(text.to_string(), style::bold_font(11.0), Color32::WHITE);
+    let dot_w = if dot.is_some() { 10.0 } else { 0.0 };
+    let size = galley.size() + egui::vec2(10.0 + dot_w, 4.0);
+    let min = if from_bottom {
+        pos - egui::vec2(0.0, size.y)
+    } else {
+        pos
+    };
+    let rect = egui::Rect::from_min_size(min, size);
+    painter.rect_filled(rect, style::R_TAG, bg);
+    if let Some(color) = dot {
+        painter.circle_filled(rect.left_center() + egui::vec2(8.0, 0.0), 3.0, color);
+    }
+    painter.galley(
+        rect.min + egui::vec2(5.0 + dot_w, 2.0),
+        galley,
+        Color32::WHITE,
+    );
+}
+
+/// Carátula de categoría (3:4) con el mismo efecto al pasar el ratón.
+pub fn box_art(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    width: f32,
+) -> bool {
+    let mut clicked = false;
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        let size = egui::vec2(width, (width * 4.0 / 3.0).round());
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        if ui.is_rect_visible(rect) {
+            let radius = CornerRadius::same(style::R_CARD);
+            if t > 0.0 {
+                ui.painter()
+                    .rect_filled(rect, radius, style::accent().gamma_multiply(t));
+            }
+            let art = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
+            match images.get(url, ImgKind::BoxArt) {
+                Some((tex, _)) => {
+                    egui::Image::from_texture((tex, art.size()))
+                        .corner_radius(radius)
+                        .paint_at(ui, art);
+                }
+                None => {
+                    ui.painter().rect_filled(art, radius, style::panel_hi());
+                }
+            }
+        }
+        ui.add_space(2.0);
+        let color = if t > 0.5 {
+            style::accent_soft()
+        } else {
+            style::TEXT
+        };
+        let label = ui.add(
+            egui::Label::new(RichText::new(name).family(style::bold()).color(color))
+                .truncate()
+                .sense(Sense::click()),
+        );
+        clicked = resp.clicked() || label.clicked();
+    });
+    clicked
+}
+
+/// Reparte `count` elementos en una cuadrícula de columnas del ancho disponible.
+pub fn grid(
+    ui: &mut egui::Ui,
+    min_width: f32,
+    count: usize,
+    mut item: impl FnMut(&mut egui::Ui, usize, f32),
+) {
+    let gap = 16.0;
+    let avail = ui.available_width();
+    let cols = ((avail + gap) / (min_width + gap)).floor().max(1.0) as usize;
+    let width = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let mut i = 0;
+    while i < count {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for _ in 0..cols {
+                if i >= count {
+                    break;
+                }
+                item(ui, i, width);
+                i += 1;
+            }
+        });
+        ui.add_space(14.0);
+    }
+}
+
+/// Formato "1:02:03" / "02:03".
+pub fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_field_stays_one_row_tall_in_vertical_layouts() {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut text = String::new();
+            let top = ui.cursor().top();
+            search_field(ui, &mut text, "🔍", "Buscar", 300.0);
+            height = ui.cursor().top() - top;
+        });
+        // Una fila: interior + márgenes y borde + separación con el siguiente widget.
+        assert!(height <= SEARCH_MAX_H + 12.0, "alto {height}");
+    }
+
+    /// Regresión: el campo con marco medía 2 px más que el espacio dado y la barra lateral
+    /// (redimensionable) crecía en cada fotograma hasta su máximo.
+    #[test]
+    fn search_field_never_exceeds_given_width() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("canal");
+        for width in [120.0_f32, 233.0, 300.0] {
+            let mut measured = 0.0;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let r = search_field(ui, &mut text, "#", "nombre", width);
+                measured = r.rect.width();
+                let outer = ui.min_rect().width();
+                assert!(
+                    outer <= width + 0.5,
+                    "ocupa {outer} con {width} disponibles"
+                );
+            });
+            assert!(measured > 0.0);
+        }
+    }
+
+    #[test]
+    fn clock_format() {
+        assert_eq!(clock(0.0), "00:00");
+        assert_eq!(clock(65.4), "01:05");
+        assert_eq!(clock(3723.0), "1:02:03");
+        assert_eq!(clock(-5.0), "00:00");
+    }
+}

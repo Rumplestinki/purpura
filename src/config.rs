@@ -1,0 +1,369 @@
+//! Configuración persistente en `%APPDATA%\Purpura\config.json`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use crate::alerts::AlertRule;
+use crate::history::VodEntry;
+use crate::reminders::Reminder;
+
+/// Bots habituales que se pueden ocultar del chat.
+pub const DEFAULT_BOTS: &[&str] = &[
+    "nightbot",
+    "streamelements",
+    "moobot",
+    "fossabot",
+    "streamlabs",
+    "sery_bot",
+    "wizebot",
+    "botisimo",
+    "soundalerts",
+    "pokemoncommunitygame",
+    "kofistreambot",
+    "commanderroot",
+];
+
+/// Límites del ancho del mini reproductor flotante.
+pub const MINI_MIN_W: f32 = 220.0;
+pub const MINI_MAX_W: f32 = 960.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Client ID de una aplicación registrada por el usuario en dev.twitch.tv (tipo público).
+    pub client_id: String,
+    /// Rutas a los ejecutables. Vacío = detección automática.
+    pub streamlink_path: String,
+    pub mpv_path: String,
+
+    // --- Reproducción ---
+    pub preferred_quality: String,
+    pub secondary_quality: String,
+    /// Mosaico con el principal grande arriba y los demás en una fila debajo.
+    pub mosaic_featured: bool,
+    pub low_latency: bool,
+    /// Códecs aceptados por Streamlink. "h264" es el más compatible; añadir h265/av1 ahorra datos.
+    pub codecs: String,
+    /// Minutos de directo que se pueden retroceder (caché en disco).
+    pub rewind_minutes: u32,
+    pub hwdec: bool,
+    /// Mosaico ligero: los directos secundarios van por HLS directo a mpv (sin un proceso de
+    /// Streamlink por directo). Ahorra ~50 MB por directo a cambio de algo más de retraso.
+    pub light_mosaic: bool,
+    /// Al minimizar o tapar la ventana, desactivar la decodificación de vídeo (sigue el audio).
+    pub audio_only_when_minimized: bool,
+    pub volume: f64,
+    pub channel_volumes: HashMap<String, f64>,
+    pub vod_positions: HashMap<String, f64>,
+    pub clip_seconds: u32,
+    pub clips_dir: String,
+
+    // --- Chat ---
+    pub chat_font_size: f32,
+    pub show_timestamps: bool,
+    pub show_badges: bool,
+    pub animated_emotes: bool,
+    pub hide_bots: bool,
+    pub bot_names: Vec<String>,
+    pub highlight_words: Vec<String>,
+    pub hidden_words: Vec<String>,
+    pub moments_enabled: bool,
+    pub moments_sensitivity: f32,
+
+    // --- Avisos ---
+    pub notifications: bool,
+    pub notify_all_live: bool,
+    pub muted_channels: Vec<String>,
+    pub alert_rules: Vec<AlertRule>,
+
+    // --- Interfaz ---
+    pub recent_channels: Vec<String>,
+    pub sidebar_width: f32,
+    pub chat_width: f32,
+    /// El usuario ocultó el chat con su botón.
+    pub chat_hidden: bool,
+    /// Barra lateral reducida a avatares por elección del usuario.
+    pub sidebar_collapsed: bool,
+    /// Modo cine: sólo vídeo, controles y chat.
+    pub theater: bool,
+    /// Ancho del mini reproductor flotante (puntos).
+    pub mini_width: f32,
+    /// Esquina superior izquierda del mini reproductor; `None` = abajo a la derecha.
+    pub mini_pos: Option<[f32; 2]>,
+    /// Cargar los mensajes recientes al abrir un chat (servicio de terceros).
+    pub chat_history: bool,
+    /// Emotes usados hace poco desde el selector (el más reciente primero).
+    pub recent_emotes: Vec<String>,
+    /// Sección «Acerca de» del canal desplegada bajo el vídeo.
+    pub about_open: bool,
+    /// Al cerrar la ventana, seguir en la bandeja del sistema avisando de directos.
+    pub close_to_tray: bool,
+    /// Ya se explicó una vez que la app sigue en la bandeja.
+    pub tray_hint_shown: bool,
+    /// Teclas multimedia y panel de medios de Windows.
+    pub media_keys: bool,
+    /// Con batería, limitar la calidad a 720p (opcional: desactivado salvo que se elija).
+    pub battery_saver: bool,
+    /// Directos programados de los que avisar al empezar.
+    pub reminders: Vec<Reminder>,
+    /// Color de acento de la interfaz (clave de `style::ACCENTS`).
+    pub accent: String,
+    /// Fondo negro puro (pantallas OLED).
+    pub oled: bool,
+    /// Mientras se ve un directo, la barra lateral se reduce a avatares (más sitio al vídeo).
+    pub rail_when_watching: bool,
+    /// Usuarios cuyos mensajes no se muestran (minúsculas).
+    pub ignored_users: Vec<String>,
+    /// Densidad del chat: 0 compacta, 1 normal, 2 cómoda.
+    pub chat_density: u8,
+    /// En el mosaico, un solo chat con los mensajes de todos los directos.
+    pub mosaic_chat_combined: bool,
+    /// Vídeos empezados (fila «Continuar viendo»).
+    pub vod_history: Vec<VodEntry>,
+    pub ui_scale: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            streamlink_path: String::new(),
+            mpv_path: String::new(),
+            preferred_quality: "best".into(),
+            secondary_quality: "480p".into(),
+            mosaic_featured: false,
+            low_latency: true,
+            codecs: "h264".into(),
+            rewind_minutes: 5,
+            hwdec: true,
+            light_mosaic: true,
+            audio_only_when_minimized: true,
+            volume: 70.0,
+            channel_volumes: HashMap::new(),
+            vod_positions: HashMap::new(),
+            clip_seconds: 30,
+            clips_dir: String::new(),
+            chat_font_size: 14.0,
+            show_timestamps: false,
+            show_badges: true,
+            animated_emotes: true,
+            hide_bots: false,
+            bot_names: DEFAULT_BOTS.iter().map(|s| s.to_string()).collect(),
+            highlight_words: Vec::new(),
+            hidden_words: Vec::new(),
+            moments_enabled: true,
+            moments_sensitivity: 1.0,
+            notifications: true,
+            notify_all_live: true,
+            muted_channels: Vec::new(),
+            alert_rules: Vec::new(),
+            recent_channels: Vec::new(),
+            sidebar_width: 240.0,
+            chat_width: 340.0,
+            chat_hidden: false,
+            sidebar_collapsed: false,
+            theater: false,
+            mini_width: 384.0,
+            mini_pos: None,
+            chat_history: true,
+            recent_emotes: Vec::new(),
+            about_open: false,
+            close_to_tray: true,
+            tray_hint_shown: false,
+            media_keys: true,
+            battery_saver: false,
+            reminders: Vec::new(),
+            accent: "violeta".into(),
+            oled: false,
+            rail_when_watching: true,
+            ignored_users: Vec::new(),
+            chat_density: 1,
+            mosaic_chat_combined: false,
+            vod_history: Vec::new(),
+            ui_scale: 1.0,
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        crate::paths::data_dir().join("config.json")
+    }
+
+    /// Carga la configuración; si no existe o está dañada devuelve los valores por defecto.
+    pub fn load() -> Self {
+        let path = Self::path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let parsed = decode_text(&bytes)
+            .ok_or_else(|| "no es texto UTF-8 ni UTF-16".to_string())
+            .and_then(|text| parse(&text).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(cfg) => cfg.sanitized(),
+            Err(err) => {
+                log::warn!("config.json inválido ({err}); se usan valores por defecto");
+                let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+                Self::default()
+            }
+        }
+    }
+
+    /// Escritura atómica: primero a un temporal y luego se renombra.
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::path();
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self).context("serializar configuración")?;
+        std::fs::write(&tmp, text).with_context(|| format!("escribir {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("reemplazar {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Corrige valores fuera de rango que pudieran venir de una edición manual.
+    pub fn sanitized(mut self) -> Self {
+        self.volume = self.volume.clamp(0.0, 130.0);
+        self.rewind_minutes = self.rewind_minutes.min(60);
+        self.clip_seconds = self.clip_seconds.clamp(5, 300);
+        self.chat_font_size = self.chat_font_size.clamp(9.0, 28.0);
+        self.moments_sensitivity = self.moments_sensitivity.clamp(0.3, 3.0);
+        self.sidebar_width = self.sidebar_width.clamp(160.0, 480.0);
+        self.chat_width = self.chat_width.clamp(220.0, 700.0);
+        self.mini_width = self.mini_width.clamp(MINI_MIN_W, MINI_MAX_W);
+        if self
+            .mini_pos
+            .is_some_and(|p| !p.iter().all(|v| v.is_finite()))
+        {
+            self.mini_pos = None;
+        }
+        self.ui_scale = self.ui_scale.clamp(0.7, 2.0);
+        if self.preferred_quality.trim().is_empty() {
+            self.preferred_quality = "best".into();
+        }
+        if self.codecs.trim().is_empty() {
+            self.codecs = "h264".into();
+        }
+        self.client_id = self.client_id.trim().to_string();
+        self.recent_channels.truncate(20);
+        self
+    }
+
+    pub fn clips_dir(&self) -> PathBuf {
+        if self.clips_dir.trim().is_empty() {
+            crate::paths::default_clips_dir()
+        } else {
+            PathBuf::from(self.clips_dir.trim())
+        }
+    }
+
+    pub fn remember_channel(&mut self, login: &str) {
+        let login = login.to_lowercase();
+        self.recent_channels.retain(|c| c != &login);
+        self.recent_channels.insert(0, login);
+        self.recent_channels.truncate(20);
+    }
+}
+
+/// Lee la configuración. Acepta la marca BOM del principio que añaden algunos editores de
+/// Windows (y PowerShell): sin esto, un `config.json` editado a mano se daba por inválido y se
+/// perdían todos los ajustes.
+/// Texto de un archivo que pudo editarse a mano: UTF-8 (con o sin BOM) o UTF-16 con BOM (lo
+/// que escribe `>` en PowerShell 5).
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], big_endian: bool| {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if big_endian {
+                    u16::from_be_bytes(pair)
+                } else {
+                    u16::from_le_bytes(pair)
+                }
+            })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, false),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, true),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
+fn parse(text: &str) -> serde_json::Result<Config> {
+    serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_with_bom_still_loads() {
+        let cfg = parse("\u{feff}{\"secondary_quality\": \"360p\"}").expect("con BOM");
+        assert_eq!(cfg.secondary_quality, "360p");
+        assert!(parse("no es json").is_err());
+    }
+
+    #[test]
+    fn config_in_utf16_still_loads() {
+        let json = "{\"secondary_quality\": \"720p30\"}";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(json.encode_utf16().flat_map(u16::to_le_bytes));
+        let text = decode_text(&bytes).expect("UTF-16");
+        assert_eq!(parse(&text).expect("json").secondary_quality, "720p30");
+        assert!(decode_text(&[0xC3, 0x28]).is_none());
+    }
+
+    #[test]
+    fn roundtrip_keeps_values() {
+        let cfg = Config {
+            client_id: "abc".into(),
+            alert_rules: vec![AlertRule {
+                enabled: true,
+                channel: "x".into(),
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&cfg).expect("serializa");
+        let back: Config = serde_json::from_str(&text).expect("deserializa");
+        assert_eq!(back.client_id, "abc");
+        assert_eq!(back.alert_rules.len(), 1);
+    }
+
+    #[test]
+    fn missing_fields_use_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"client_id":"z"}"#).expect("json parcial");
+        assert_eq!(cfg.client_id, "z");
+        assert_eq!(cfg.preferred_quality, "best");
+        assert!(!cfg.bot_names.is_empty());
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range() {
+        let cfg = Config {
+            volume: 900.0,
+            rewind_minutes: 999,
+            chat_font_size: 2.0,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.volume, 130.0);
+        assert_eq!(cfg.rewind_minutes, 60);
+        assert_eq!(cfg.chat_font_size, 9.0);
+    }
+
+    #[test]
+    fn remember_channel_dedups_and_orders() {
+        let mut cfg = Config::default();
+        cfg.remember_channel("A");
+        cfg.remember_channel("b");
+        cfg.remember_channel("a");
+        assert_eq!(cfg.recent_channels, vec!["a".to_string(), "b".to_string()]);
+    }
+}
