@@ -333,9 +333,11 @@ const MAX_APP_CACHE_ENTRIES: usize = 300;
 const AVATAR_KEYS_PER_USER: usize = 2;
 /// Margen extra en `avatars` para páginas de exploración, categorías, búsquedas y canales.
 const AVATAR_CACHE_EXTRA_MARGIN: usize = 500;
-/// Espera máxima al cerrar la app para que los `quit` lleguen a mpv y borre su caché en disco.
+/// Margen al salir (400 ms) para que `shutdown_timeout` deje acabar tareas `spawn_blocking` en curso
+/// (p. ej. decodificación o escrituras `.tmp` de caché de imágenes) sin retrasar el cierre.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(400);
-/// Espera máxima antes de abrir `pending_channel` mientras se comprueba `mpv --list-options`.
+/// Tope de espera (3 s) para detectar `--media-controls` antes de abrir `pending_channel`: sobra para
+/// `mpv --list-options` (~50-150 ms) y evita bloquear el arranque si mpv tarda o se queda colgado.
 const MEDIA_CONTROLS_WAIT_MAX: Duration = Duration::from_secs(3);
 /// Tope de URLs de avatares en memoria: cubre todos los canales seguidos (id + login) y margen.
 const MAX_AVATAR_CACHE_ENTRIES: usize =
@@ -1438,6 +1440,11 @@ impl App {
         });
     }
 
+    fn start_session_epoch(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.alert_state.reset();
+    }
+
     pub fn logout(&mut self) {
         if let Some(s) = self.session() {
             let http = self.http.clone();
@@ -1445,13 +1452,15 @@ impl App {
                 auth::revoke(&http, &s.client_id, &s.access_token).await;
             });
         }
-        self.session_epoch = self.session_epoch.wrapping_add(1);
         self.store.set(None);
+        // Sincronizamos `session_seen` para que `on_session_changed` no vuelva a subir la época.
+        self.session_seen = self.store.version();
+        self.start_session_epoch();
+        let _ = self.chat_tx.send(ChatCmd::Login(None));
         self.followed_live.clear();
         self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
         self.followed.clear();
         self.followed_ver = self.followed_ver.wrapping_add(1);
-        self.alert_state.reset();
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
     }
@@ -1475,8 +1484,7 @@ impl App {
             }
             self.poll_stream_info();
         } else {
-            self.session_epoch = self.session_epoch.wrapping_add(1);
-            self.alert_state.reset();
+            self.start_session_epoch();
         }
     }
 
@@ -1723,8 +1731,7 @@ impl App {
             }
             AuthEvent::Done(Ok(session)) => {
                 self.notice(format!("Sesión iniciada como {}", session.login));
-                self.session_epoch = self.session_epoch.wrapping_add(1);
-                self.alert_state.reset();
+                self.start_session_epoch();
                 self.store.set(Some(session));
                 self.login_state = LoginState::Idle;
                 if self.page == Page::Settings {
@@ -1737,8 +1744,7 @@ impl App {
                 match outcome {
                     auth::RestoreOutcome::Valid { session, changed } => {
                         log::info!("sesión restaurada: {}", session.login);
-                        self.session_epoch = self.session_epoch.wrapping_add(1);
-                        self.alert_state.reset();
+                        self.start_session_epoch();
                         if changed {
                             self.store.set(Some(session));
                         } else {
@@ -1749,8 +1755,7 @@ impl App {
                         log::warn!(
                             "no se pudo comprobar la sesión al arrancar ({reason}); se conserva la guardada"
                         );
-                        self.session_epoch = self.session_epoch.wrapping_add(1);
-                        self.alert_state.reset();
+                        self.start_session_epoch();
                         self.store.set_loaded(session);
                     }
                     auth::RestoreOutcome::Invalid(reason) => {
@@ -2165,6 +2170,9 @@ impl eframe::App for App {
         self.save_config();
         self.tiles.clear();
         if let Some(rt) = self.runtime.take() {
+            // `shutdown_timeout` deja terminar tareas `spawn_blocking` en curso (p. ej.
+            // decodificación/escrituras `.tmp` de caché de imágenes) hasta 400 ms; no espera
+            // tareas async pendientes.
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }

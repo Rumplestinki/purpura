@@ -54,22 +54,38 @@ fn log_dir_errors(errors: &[(std::path::PathBuf, std::io::Error)]) {
     }
 }
 
+fn run_selftest(args: &[String], dir_errors: &[(std::path::PathBuf, std::io::Error)]) -> ! {
+    attach_parent_console();
+    logging::init(false);
+    log_dir_errors(dir_errors);
+    win::kill_children_on_exit();
+    let channel = args
+        .iter()
+        .skip_while(|a| *a != "--selftest")
+        .nth(1)
+        .filter(|a| !a.starts_with("--"))
+        .cloned();
+    std::process::exit(selftest::run(channel));
+}
+
+fn handoff_to_running_instance(channel: Option<&str>) {
+    log::info!("ya hay una Purpura abierta: se muestra esa");
+    if let Some(ch) = channel
+        && let Err(e) = desktop::write_pending_channel(ch)
+    {
+        log::warn!("no se pudo pasar --channel a la instancia abierta: {e:#}");
+    }
+    if let Err(e) = desktop::wake_other_instance() {
+        log::warn!("{e:#}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir_errors = paths::ensure_all();
 
     if args.iter().any(|a| a == "--selftest") {
-        attach_parent_console();
-        logging::init(false);
-        log_dir_errors(&dir_errors);
-        win::kill_children_on_exit();
-        let channel = args
-            .iter()
-            .skip_while(|a| *a != "--selftest")
-            .nth(1)
-            .filter(|a| !a.starts_with("--"))
-            .cloned();
-        std::process::exit(selftest::run(channel));
+        run_selftest(&args, &dir_errors);
     }
 
     logging::init(cfg!(debug_assertions));
@@ -86,15 +102,7 @@ fn main() {
 
     // Una sola Purpura: si ya hay otra (quizá en la bandeja), se le pide que se muestre.
     if desktop::another_instance_running() {
-        log::info!("ya hay una Purpura abierta: se muestra esa");
-        if let Some(ch) = channel.as_deref()
-            && let Err(e) = desktop::write_pending_channel(ch)
-        {
-            log::warn!("no se pudo pasar --channel a la instancia abierta: {e:#}");
-        }
-        if let Err(e) = desktop::wake_other_instance() {
-            log::warn!("{e:#}");
-        }
+        handoff_to_running_instance(channel.as_deref());
         return;
     }
     let options = eframe::NativeOptions {
