@@ -239,14 +239,23 @@ impl Config {
             self.mini_pos = None;
         }
         self.ui_scale = self.ui_scale.clamp(0.7, 2.0);
+        let defaults = Self::default();
+        self.preferred_quality = self.preferred_quality.trim().to_string();
         if !crate::streamlink::valid_quality(&self.preferred_quality) {
-            self.preferred_quality = "best".into();
+            self.preferred_quality = defaults.preferred_quality;
         }
+        self.secondary_quality = self.secondary_quality.trim().to_string();
         if !crate::streamlink::valid_quality(&self.secondary_quality) {
-            self.secondary_quality = "480p".into();
+            self.secondary_quality = defaults.secondary_quality;
         }
+        self.codecs = self
+            .codecs
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
         if !crate::streamlink::valid_codecs(&self.codecs) {
-            self.codecs = "h264".into();
+            self.codecs = defaults.codecs;
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
@@ -419,5 +428,19 @@ mod tests {
         assert_eq!(cfg.preferred_quality, "best");
         assert_eq!(cfg.secondary_quality, "480p");
         assert_eq!(cfg.codecs, "h264");
+    }
+
+    #[test]
+    fn sanitize_trims_and_normalizes_valid_streamlink_options() {
+        let cfg = Config {
+            preferred_quality: " 720p60 ".into(),
+            secondary_quality: " 480p ".into(),
+            codecs: " H264, h265 ".into(),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.preferred_quality, "720p60");
+        assert_eq!(cfg.secondary_quality, "480p");
+        assert_eq!(cfg.codecs, "h264,h265");
     }
 }
