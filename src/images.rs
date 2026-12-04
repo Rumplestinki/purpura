@@ -1369,13 +1369,10 @@ mod tests {
         format!("http://{addr}/img")
     }
 
-    fn temp_cache_file(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("purpura-img-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join("item.img");
-        let _ = std::fs::remove_file(&p);
-        p
+    fn temp_cache_file(tag: &str) -> (crate::test_support::TempDir, PathBuf) {
+        let tmp = crate::test_support::TempDir::new(&format!("img-{tag}"));
+        let p = tmp.path().join("item.img");
+        (tmp, p)
     }
 
     #[tokio::test]
@@ -1388,13 +1385,12 @@ mod tests {
         .into_bytes();
         resp.extend_from_slice(&body);
         let url = spawn_raw_http_server(resp).await;
-        let path = temp_cache_file("cl-over");
+        let (_tmp, path) = temp_cache_file("cl-over");
         let http = reqwest::Client::new();
 
         let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true, false).await;
         assert!(err.is_err(), "debe rechazar Content-Length > límite");
         assert!(!path.exists(), "no debe escribir en disco al rechazarse");
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1409,13 +1405,12 @@ mod tests {
         }
         resp.extend_from_slice(b"0\r\n\r\n");
         let url = spawn_raw_http_server(resp).await;
-        let path = temp_cache_file("chunk-over");
+        let (_tmp, path) = temp_cache_file("chunk-over");
         let http = reqwest::Client::new();
 
         let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true, false).await;
         assert!(err.is_err(), "debe cortar descarga en streaming > límite");
         assert!(!path.exists(), "no debe escribir en disco al cortarse");
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1428,7 +1423,7 @@ mod tests {
         .into_bytes();
         resp.extend_from_slice(&body);
         let url = spawn_raw_http_server(resp).await;
-        let path = temp_cache_file("exact-ok");
+        let (_tmp, path) = temp_cache_file("exact-ok");
         let http = reqwest::Client::new();
 
         let got = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, body.len(), true, false)
@@ -1439,7 +1434,6 @@ mod tests {
             std::fs::read(&path).expect("archivo escrito en disco"),
             body
         );
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[test]
@@ -1456,8 +1450,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_atomic_replaces_target_and_leaves_no_tmp_files() {
-        let path = temp_cache_file("atomic-ok");
-        let dir = path.parent().expect("carpeta padre").to_path_buf();
+        let (tmp, path) = temp_cache_file("atomic-ok");
 
         write_atomic(&path, b"primero")
             .await
@@ -1469,13 +1462,12 @@ mod tests {
             .expect("reemplazo atómico");
         assert_eq!(std::fs::read(&path).expect("segunda lectura"), b"segundo");
 
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .expect("listar carpeta temporal")
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "no deben quedar archivos .tmp");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1489,7 +1481,7 @@ mod tests {
         resp.extend_from_slice(&valid_png);
         let url = spawn_raw_http_server(resp).await;
 
-        let path = temp_cache_file("corrupt-recover");
+        let (_tmp, path) = temp_cache_file("corrupt-recover");
         std::fs::write(&path, b"bytes corruptos en cache").expect("escribir basura");
 
         let http = reqwest::Client::new();
@@ -1507,7 +1499,6 @@ mod tests {
         assert_eq!(decoded.frames.len(), 1);
         assert_eq!(decoded.frames[0].image.dimensions(), (24, 24));
         assert_eq!(std::fs::read(&path).expect("caché reemplazada"), valid_png);
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1517,7 +1508,7 @@ mod tests {
                 .to_vec();
         let url = spawn_raw_http_server(resp).await;
 
-        let path = temp_cache_file("corrupt-fail");
+        let (_tmp, path) = temp_cache_file("corrupt-fail");
         std::fs::write(&path, b"basura truncada").expect("escribir basura");
 
         let http = reqwest::Client::new();
@@ -1536,7 +1527,6 @@ mod tests {
             !path.exists(),
             "el archivo corrupto debe quedar borrado de disco aunque falle el reintento HTTP"
         );
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[test]
@@ -1565,7 +1555,7 @@ mod tests {
         ));
         assert!(disk_cache_too_big(u64::MAX, MAX_IMAGE_BYTES));
 
-        let path = temp_cache_file("skip-reader");
+        let (_tmp, path) = temp_cache_file("skip-reader");
         std::fs::write(&path, vec![b'Z'; 129]).expect("escribir archivo de prueba");
         let reader_called = AtomicBool::new(false);
         let got = read_disk_bytes_if_bounded(&path, 128, |_| {
@@ -1582,7 +1572,6 @@ mod tests {
             !path.exists(),
             "debe eliminar el archivo sobredimensionado sin leerlo"
         );
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1631,7 +1620,7 @@ mod tests {
         resp.extend_from_slice(&valid_png);
         let url = spawn_raw_http_server(resp).await;
 
-        let path = temp_cache_file("disk-oversized");
+        let (_tmp, path) = temp_cache_file("disk-oversized");
         // Archivo en disco mayor que max_bytes: debe descartarse por metadata sin leerlo.
         std::fs::write(&path, vec![b'X'; max_bytes + 64])
             .expect("escribir archivo sobredimensionado");
@@ -1646,6 +1635,5 @@ mod tests {
             std::fs::read(&path).expect("caché sustituida por imagen válida"),
             valid_png
         );
-        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 }
