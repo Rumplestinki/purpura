@@ -1657,7 +1657,7 @@ impl App {
                     {
                         go_channel = true;
                     }
-                    // El directo ya lo indican el aro rojo del avatar y «EN VIVO» en la barra.
+                    // El directo ya lo indican el aro rojo del avatar y «EN DIRECTO» en la barra.
                     match &source {
                         Some(Source::Vod { .. }) => {
                             widgets::tag(ui, "VÍDEO", style::TEXT, style::panel_hi());

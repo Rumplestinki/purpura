@@ -655,7 +655,7 @@ impl App {
                     "Al cerrar la ventana, seguir en la bandeja del sistema para avisar de directos",
                 )
                 .on_hover_text(
-                    "El directo principal sigue en sólo audio y los demás del mosaico se detienen; \
+                    "El directo con sonido sigue en sólo audio y los demás del mosaico se detienen; \
                      al abrir la ventana vuelve todo como estaba. Para salir del todo: clic derecho \
                      en el icono → Salir.",
                 )
@@ -772,7 +772,9 @@ impl App {
             ui.separator();
             let resp = widgets::slider(
                 ui,
-                egui::Slider::new(&mut self.cfg.ui_scale, 0.8..=1.6).text("Tamaño de la interfaz"),
+                egui::Slider::new(&mut self.cfg.ui_scale, 0.8..=1.6)
+                    .text("Tamaño de la interfaz")
+                    .update_while_editing(false),
             );
             if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                 ui.ctx().set_zoom_factor(self.cfg.ui_scale);
@@ -822,7 +824,7 @@ impl App {
                         ("M", "Silenciar"),
                         (
                             "F / doble clic en el vídeo",
-                            "Pantalla completa (en el mosaico, doble clic lo ve solo en grande)",
+                            "Pantalla completa (en el mosaico, doble clic lo ve solo en grande o vuelve al mosaico)",
                         ),
                         ("P", "Ventana flotante siempre visible"),
                         ("← / →", "Retroceder / avanzar 10 s"),
