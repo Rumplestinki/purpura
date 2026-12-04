@@ -319,10 +319,16 @@ pub const MAX_CHAT_LINES: usize = 1500;
 const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
 /// Intervalo de reposo para sondeos periódicos y cuando la ventana está oculta en la bandeja.
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_secs(5);
+/// Espera tras el último cambio antes de escribir `config.json` en disco.
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Tiempo que permanece visible cada aviso flotante en pantalla.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
 /// Vigencia de los datos de páginas (`streams`, `channel_pages` y `about`) antes de refrescarlos.
 const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
-/// Tope de entradas por caché en memoria de `App` para acotar el crecimiento de RAM.
+/// Tope de entradas por caché de páginas e insignias en memoria de `App`.
 const MAX_APP_CACHE_ENTRIES: usize = 300;
+/// Tope de URLs de avatares en memoria (2 claves id+login por usuario: cubre 1000 seguidos y margen).
+const MAX_AVATAR_CACHE_ENTRIES: usize = 2500;
 
 /// Registra el instante y orden de inserción de las entradas de una caché `HashMap`
 /// para comprobar su caducidad (`PAGE_DATA_TTL`) y expulsar las más antiguas al superar el tope.
@@ -355,21 +361,39 @@ impl CacheTracker {
         protected: &HashSet<String>,
     ) -> usize {
         self.entries.retain(|k, _| map.contains_key(k));
+        let excess = map.len().saturating_sub(max);
+        if excess == 0 {
+            return 0;
+        }
+        let mut candidates: Vec<(Option<(Instant, u64)>, String)> = map
+            .keys()
+            .filter(|k| !protected.contains(k.as_str()))
+            .map(|k| (self.entries.get(k.as_str()).copied(), k.clone()))
+            .collect();
+        candidates.sort_by_key(|(stamp, _)| *stamp);
         let mut evicted = 0;
-        while map.len() > max {
-            let oldest = map
-                .keys()
-                .filter(|k| !protected.contains(k.as_str()))
-                .min_by_key(|k| self.entries.get(k.as_str()).copied())
-                .cloned();
-            let Some(key) = oldest else {
-                break;
-            };
+        for (_, key) in candidates.into_iter().take(excess) {
             map.remove(&key);
             self.entries.remove(&key);
             evicted += 1;
         }
         evicted
+    }
+}
+
+/// Protege las claves (id y login) de todos los canales seguidos para que sus avatares no desaparezcan.
+fn protect_followed_avatars(followed: &[helix::FollowedChannel], out: &mut HashSet<String>) {
+    for c in followed {
+        out.insert(c.broadcaster_id.clone());
+        out.insert(c.broadcaster_login.to_lowercase());
+    }
+}
+
+/// Protege las claves (id y login) de una lista de directos visibles en pantalla.
+fn protect_stream_avatars(streams: &[helix::Stream], out: &mut HashSet<String>) {
+    for s in streams {
+        out.insert(s.user_id.clone());
+        out.insert(s.user_login.to_lowercase());
     }
 }
 
@@ -892,19 +916,46 @@ impl App {
             protected.insert(s.user_id);
             protected.insert(s.login.to_lowercase());
         }
-        for s in &self.followed_live {
-            protected.insert(s.user_id.clone());
-            protected.insert(s.user_login.to_lowercase());
-        }
+        protect_stream_avatars(&self.followed_live, &mut protected);
+        protect_followed_avatars(&self.followed, &mut protected);
         for t in &self.tiles {
             if let Some(src) = &t.source {
                 protected.insert(src.login().to_lowercase());
             }
         }
-        if let Page::Channel(login) = &self.page {
-            protected.insert(login.to_lowercase());
-        }
+        self.protect_page_avatars(&mut protected);
         protected
+    }
+
+    fn protect_page_avatars(&self, protected: &mut HashSet<String>) {
+        match &self.page {
+            Page::Following | Page::Watch | Page::Settings => {}
+            Page::Explore => {
+                if let Some(Loadable::Ready(list)) = self.streams.get("top") {
+                    protect_stream_avatars(list, protected);
+                }
+            }
+            Page::Category { id, .. } => {
+                if let Some(Loadable::Ready(list)) = self.streams.get(id) {
+                    protect_stream_avatars(list, protected);
+                }
+            }
+            Page::Search(_) => {
+                if let Loadable::Ready(list) = &self.search.1 {
+                    for r in list {
+                        protected.insert(r.id.clone());
+                        protected.insert(r.broadcaster_login.to_lowercase());
+                    }
+                }
+            }
+            Page::Channel(login) => {
+                protected.insert(login.to_lowercase());
+                if let Some(Loadable::Ready(data)) = self.channel_pages.get(login) {
+                    protected.insert(data.user.id.clone());
+                    protected.insert(data.user.login.to_lowercase());
+                }
+            }
+        }
     }
 
     fn protected_streams(&self) -> HashSet<String> {
@@ -958,7 +1009,7 @@ impl App {
     fn prune_avatars(&mut self) {
         let protected = self.protected_avatars();
         self.avatars_cache
-            .evict_excess(&mut self.avatars, MAX_APP_CACHE_ENTRIES, &protected);
+            .evict_excess(&mut self.avatars, MAX_AVATAR_CACHE_ENTRIES, &protected);
     }
 
     // ------------------------------------------------------------ cargas en segundo plano
@@ -1800,11 +1851,10 @@ impl App {
         self.reminders_tick();
         self.player_tick();
 
-        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
+        if self.cfg_dirty && self.last_save.elapsed() > CONFIG_SAVE_DEBOUNCE {
             self.save_config();
         }
-        self.notices
-            .retain(|(t, _)| t.elapsed() < Duration::from_secs(6));
+        self.notices.retain(|(t, _)| t.elapsed() < NOTICE_TTL);
         ctx.request_repaint_after(repaint_interval(
             self.hidden,
             !self.tiles.is_empty(),
@@ -2336,6 +2386,110 @@ mod tests {
         assert!(
             map.contains_key(&format!("clave_{}", total - 1)),
             "la entrada más reciente debe conservarse"
+        );
+    }
+
+    fn sample_followed_and_visible(
+        avatars: &mut std::collections::HashMap<String, String>,
+        tracker: &mut super::CacheTracker,
+        t0: std::time::Instant,
+        followed_n: usize,
+        visible_n: usize,
+    ) -> (
+        Vec<crate::helix::FollowedChannel>,
+        Vec<crate::helix::Stream>,
+        u32,
+    ) {
+        /// Separación temporal artificial entre inserciones de prueba.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut tick = 0u32;
+        let mut record_pair = |id: &str, login: &str| {
+            let url = format!("https://img/{id}.png");
+            avatars.insert(id.to_string(), url.clone());
+            tracker.record(id.to_string(), t0 + STEP * tick);
+            tick += 1;
+            avatars.insert(login.to_string(), url);
+            tracker.record(login.to_string(), t0 + STEP * tick);
+            tick += 1;
+        };
+        let followed = (0..followed_n)
+            .map(|i| {
+                let (id, login) = (format!("f_id_{i}"), format!("seguido_{i}"));
+                record_pair(&id, &login);
+                crate::helix::FollowedChannel {
+                    broadcaster_id: id,
+                    broadcaster_login: login.clone(),
+                    broadcaster_name: login,
+                }
+            })
+            .collect();
+        let visible = (0..visible_n)
+            .map(|i| {
+                let (id, login) = (format!("v_id_{i}"), format!("visible_{i}"));
+                record_pair(&id, &login);
+                crate::helix::Stream {
+                    user_id: id,
+                    user_login: login.clone(),
+                    user_name: login,
+                    game_id: String::new(),
+                    game_name: String::new(),
+                    title: String::new(),
+                    viewer_count: 0,
+                    started_at: String::new(),
+                    thumbnail_url: String::new(),
+                }
+            })
+            .collect();
+        (followed, visible, tick)
+    }
+
+    #[test]
+    fn avatar_cache_protects_thousand_followed_and_visible_grid() {
+        /// Número de canales seguidos (2 claves cada uno: identificador y login).
+        const FOLLOWED_COUNT: usize = 1000;
+        /// Rejilla de directos visibles en la página actual.
+        const VISIBLE_STREAMS: usize = 100;
+        /// Entradas sobrantes que deben expulsarse al superar el tope.
+        const EXTRA_UNPROTECTED: usize = 500;
+        /// Separación temporal artificial entre inserciones.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut avatars = std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+        let (followed, visible, mut tick) = sample_followed_and_visible(
+            &mut avatars,
+            &mut tracker,
+            t0,
+            FOLLOWED_COUNT,
+            VISIBLE_STREAMS,
+        );
+        for i in 0..EXTRA_UNPROTECTED {
+            let key = format!("viejo_{i}");
+            avatars.insert(key.clone(), format!("https://img/{key}.png"));
+            tracker.record(key, t0 + STEP * tick);
+            tick += 1;
+        }
+        let mut protected = std::collections::HashSet::new();
+        super::protect_followed_avatars(&followed, &mut protected);
+        super::protect_stream_avatars(&visible, &mut protected);
+
+        let evicted =
+            tracker.evict_excess(&mut avatars, super::MAX_AVATAR_CACHE_ENTRIES, &protected);
+        assert!(evicted > 0, "debe expulsar el exceso no protegido");
+        assert_eq!(avatars.len(), super::MAX_AVATAR_CACHE_ENTRIES);
+        assert!(
+            followed
+                .iter()
+                .all(|c| avatars.contains_key(&c.broadcaster_id)
+                    && avatars.contains_key(&c.broadcaster_login)),
+            "no debe expulsar ningún avatar de un canal seguido"
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|s| avatars.contains_key(&s.user_id) && avatars.contains_key(&s.user_login)),
+            "no debe expulsar ningún avatar visible en pantalla"
         );
     }
 }

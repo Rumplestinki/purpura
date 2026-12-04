@@ -15,6 +15,8 @@ use crate::streamlink::{self, ProbeError, StreamOpts};
 use crate::win::{self, PixelRect, RawHwnd};
 
 pub const MAX_TILES: usize = 6;
+/// Tope de posiciones guardadas de vídeos (VOD) en `config.json`.
+const MAX_VOD_POSITIONS: usize = 200;
 /// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
 /// Windows, para que un doble clic sólo cambie la pantalla completa.
 fn click_delay() -> Duration {
@@ -959,7 +961,9 @@ impl App {
         }
         match result {
             Ok(direct) => {
-                apply_probe_meta(tile, direct.probe);
+                if should_store_direct_meta(tile.source.as_ref()) {
+                    apply_probe_meta(tile, direct.probe);
+                }
                 let opts: Vec<(&str, String)> = start
                     .filter(|s| *s > MIN_RESUME_SECS)
                     .map(|s| vec![("start", format!("{s:.1}"))])
@@ -969,20 +973,13 @@ impl App {
                     m.load(&direct.url, &opts);
                 }
             }
-            Err(ProbeError::Offline) => {
-                if matches!(tile.source, Some(Source::Live { .. })) {
+            Err(err) => {
+                let status = direct_error_status(tile.source.as_ref(), err);
+                if status == TileStatus::Offline {
                     mark_live_offline(tile);
                 } else {
-                    tile.status = TileStatus::Error(ProbeError::Offline.to_string());
+                    tile.status = status;
                 }
-            }
-            Err(ProbeError::Failed(e)) => {
-                tile.status =
-                    if e.contains("No playable streams") || e.contains("could not be found") {
-                        TileStatus::Offline
-                    } else {
-                        TileStatus::Error(e)
-                    };
             }
         }
     }
@@ -1079,15 +1076,16 @@ impl App {
         if let (Some(pos), Some(dur)) = (p.time_pos, p.duration) {
             let id = id.clone();
             if pos > 30.0 && pos < dur - 30.0 {
-                self.cfg.vod_positions.insert(id, pos);
+                self.cfg.vod_positions.insert(id.clone(), pos);
             } else {
                 self.cfg.vod_positions.remove(&id);
             }
-            if self.cfg.vod_positions.len() > 200 {
-                let first = self.cfg.vod_positions.keys().next().cloned();
-                if let Some(k) = first {
-                    self.cfg.vod_positions.remove(&k);
-                }
+            while self.cfg.vod_positions.len() > MAX_VOD_POSITIONS {
+                let Some(victim) = self.cfg.vod_positions.keys().find(|k| *k != &id).cloned()
+                else {
+                    break;
+                };
+                self.cfg.vod_positions.remove(&victim);
             }
             self.mark_dirty();
         }
@@ -1879,6 +1877,40 @@ struct SourceLaunch {
     light: bool,
 }
 
+/// En clips no se guardan calidades para no ofrecer un selector sin efecto que pise `preferred_quality`.
+fn should_store_direct_meta(source: Option<&Source>) -> bool {
+    !matches!(source, Some(Source::Clip { .. }))
+}
+
+/// Traduce un fallo de `probe_direct` al estado del reproductor según el tipo de fuente,
+/// evitando mensajes de «no está en directo» para vídeos grabados o clips.
+fn direct_error_status(source: Option<&Source>, err: ProbeError) -> TileStatus {
+    match source {
+        Some(Source::Live { .. }) => match err {
+            ProbeError::Offline => TileStatus::Offline,
+            ProbeError::Failed(e)
+                if e.contains("No playable streams") || e.contains("could not be found") =>
+            {
+                TileStatus::Offline
+            }
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        Some(Source::Vod { .. }) => match err {
+            ProbeError::Offline => TileStatus::Error(
+                "Este vídeo no está disponible o no tiene flujos reproducibles.".into(),
+            ),
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        Some(Source::Clip { .. }) => match err {
+            ProbeError::Offline => TileStatus::Error(
+                "Este clip no está disponible o no tiene flujos reproducibles.".into(),
+            ),
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        None => TileStatus::Error(err.to_string()),
+    }
+}
+
 fn apply_tile_cache_before_load(tile: &mut Tile, want_disk_cache: bool, rewind_minutes: u32) {
     let cache = crate::mpv::cache_config_for_role(want_disk_cache, rewind_minutes);
     if let Some(m) = tile.mpv() {
@@ -1983,5 +2015,73 @@ mod tests {
         assert!(tile_uses_disk_cache(SECOND_IDX, SECOND_IDX, MULTI_TILES));
         assert!(!tile_uses_disk_cache(SECOND_IDX, FIRST_IDX, MULTI_TILES));
         assert!(!tile_uses_disk_cache(FIRST_IDX, SECOND_IDX, MULTI_TILES));
+    }
+
+    #[test]
+    fn direct_error_status_never_says_offline_for_vod_or_clip() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "Resumen".into(),
+        };
+        let clip = Source::Clip {
+            url: "https://clips.twitch.tv/Ejemplo".into(),
+            login: "ibai".into(),
+            title: "Jugada".into(),
+        };
+
+        assert_eq!(
+            direct_error_status(Some(&live), ProbeError::Offline),
+            TileStatus::Offline
+        );
+        assert_eq!(
+            direct_error_status(
+                Some(&live),
+                ProbeError::Failed("No playable streams found".into())
+            ),
+            TileStatus::Offline
+        );
+
+        for src in [&vod, &clip] {
+            match direct_error_status(Some(src), ProbeError::Offline) {
+                TileStatus::Error(msg) => {
+                    assert!(
+                        !msg.to_lowercase().contains("en directo"),
+                        "un VOD o clip no debe decir 'en directo': {msg}"
+                    );
+                }
+                other => panic!("estado inesperado para VOD/clip: {other:?}"),
+            }
+            assert!(matches!(
+                direct_error_status(
+                    Some(src),
+                    ProbeError::Failed("No playable streams found".into())
+                ),
+                TileStatus::Error(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_probe_meta_keeps_clip_qualities_empty() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "Resumen".into(),
+        };
+        let clip = Source::Clip {
+            url: "https://clips.twitch.tv/Ejemplo".into(),
+            login: "ibai".into(),
+            title: "Jugada".into(),
+        };
+        assert!(should_store_direct_meta(Some(&live)));
+        assert!(should_store_direct_meta(Some(&vod)));
+        assert!(!should_store_direct_meta(Some(&clip)));
     }
 }

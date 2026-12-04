@@ -261,14 +261,15 @@ impl Config {
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
-        trim_channel_volumes(&mut self.channel_volumes);
+        cap_channel_volumes(&mut self.channel_volumes, None);
         self
     }
 
-    /// Guarda el volumen de un canal manteniendo el mapa dentro de `MAX_CHANNEL_VOLUMES`.
+    /// Guarda el volumen de un canal manteniendo el mapa dentro de `MAX_CHANNEL_VOLUMES`
+    /// sin expulsar nunca la clave recién guardada.
     pub fn set_channel_volume(&mut self, login: String, volume: f64) {
-        self.channel_volumes.insert(login, volume);
-        trim_channel_volumes(&mut self.channel_volumes);
+        self.channel_volumes.insert(login.clone(), volume);
+        cap_channel_volumes(&mut self.channel_volumes, Some(&login));
     }
 
     pub fn clips_dir(&self) -> PathBuf {
@@ -287,12 +288,12 @@ impl Config {
     }
 }
 
-fn trim_channel_volumes(map: &mut HashMap<String, f64>) {
+fn cap_channel_volumes(map: &mut HashMap<String, f64>, keep: Option<&str>) {
     while map.len() > MAX_CHANNEL_VOLUMES {
-        let Some(first) = map.keys().next().cloned() else {
+        let Some(victim) = map.keys().find(|k| keep != Some(k.as_str())).cloned() else {
             break;
         };
-        map.remove(&first);
+        map.remove(&victim);
     }
 }
 
@@ -490,5 +491,34 @@ mod tests {
             MAX_CHANNEL_VOLUMES,
             "sanitized debe recortar channel_volumes al tope"
         );
+    }
+
+    #[test]
+    fn set_channel_volume_never_evicts_newly_inserted_key() {
+        /// Inserciones adicionales con el mapa ya lleno para comprobar que ninguna se pierde.
+        const EXTRA_INSERTS: usize = 50;
+        /// Volumen inicial de relleno.
+        const INITIAL_VOLUME: f64 = 40.0;
+        /// Volumen distintivo de la clave recién guardada.
+        const FRESH_VOLUME: f64 = 85.0;
+
+        let mut cfg = Config::default();
+        for i in 0..MAX_CHANNEL_VOLUMES {
+            cfg.set_channel_volume(format!("base_{i}"), INITIAL_VOLUME);
+        }
+        for i in 0..EXTRA_INSERTS {
+            let key = format!("recien_guardado_{i}");
+            cfg.set_channel_volume(key.clone(), FRESH_VOLUME);
+            assert_eq!(
+                cfg.channel_volumes.len(),
+                MAX_CHANNEL_VOLUMES,
+                "el mapa debe seguir acotado al tope"
+            );
+            assert_eq!(
+                cfg.channel_volumes.get(&key).copied(),
+                Some(FRESH_VOLUME),
+                "la clave recién insertada ({key}) nunca debe expulsarse"
+            );
+        }
     }
 }
