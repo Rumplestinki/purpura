@@ -621,8 +621,10 @@ impl App {
     fn reset_tile_for_source(&mut self, idx: usize, source: Source, quality: String) -> (u64, u64) {
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
-        if let Some(mut s) = tile.server.take() {
-            let _ = s.start_kill();
+        if let Some(mut s) = tile.server.take()
+            && let Err(e) = s.start_kill()
+        {
+            log::debug!("no se pudo detener el proceso anterior de streamlink: {e}");
         }
         if let Some(m) = tile.mpv() {
             m.stop();
@@ -1859,8 +1861,10 @@ fn apply_probe_meta(tile: &mut Tile, p: streamlink::Probe) {
 fn mark_live_offline(tile: &mut Tile) {
     if matches!(tile.source, Some(Source::Live { .. })) {
         tile.status = TileStatus::Offline;
-        if let Some(mut s) = tile.server.take() {
-            let _ = s.start_kill();
+        if let Some(mut s) = tile.server.take()
+            && let Err(e) = s.start_kill()
+        {
+            log::debug!("no se pudo detener streamlink al marcar canal desconectado: {e}");
         }
         if let Some(m) = tile.mpv() {
             m.stop();

@@ -576,13 +576,20 @@ mod tests {
 
     #[test]
     fn secondary_tile_disables_disk_cache_and_uses_small_back_buffer() {
+        /// Identificador ficticio de ventana hija para la prueba de argumentos.
+        const TEST_WID: isize = 5678;
+        /// Volumen intermedio de prueba.
+        const TEST_VOLUME: f64 = 50.0;
+        /// Minutos de retroceso configurados que deben ignorarse en secundarios sin caché en disco.
+        const TEST_REWIND_MINUTES: u32 = 10;
+
         let opts = MpvOptions {
             exe: PathBuf::from("mpv.exe"),
-            wid: Some(5678),
-            volume: 50.0,
+            wid: Some(TEST_WID),
+            volume: TEST_VOLUME,
             muted: true,
             hwdec: true,
-            rewind_minutes: 10,
+            rewind_minutes: TEST_REWIND_MINUTES,
             disk_cache: false,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
