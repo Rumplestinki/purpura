@@ -5,6 +5,39 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Vec2};
 use super::style;
 use crate::images::{ImageCache, ImgKind};
 
+/// Fundido de una imagen recién cargada sobre su recuadro o inicial de espera.
+const IMG_FADE_SECS: f32 = 0.15;
+
+/// Pinta `tex` en `rect` y devuelve su opacidad. El fundido va por URL (no por el `Id` del
+/// widget): mientras no hay textura sólo se pinta `placeholder` y el fundido vuelve a 0 al
+/// instante; cuando llega, la textura se funde encima en `dur`. Una imagen que ya estaba en
+/// caché la primera vez que se pide sale opaca, sin animar ni repintar.
+fn paint_fading(
+    ui: &egui::Ui,
+    tex: Option<egui::TextureId>,
+    url: &str,
+    rect: egui::Rect,
+    radius: CornerRadius,
+    dur: f32,
+    placeholder: impl FnOnce(&egui::Painter),
+) -> f32 {
+    let id = egui::Id::unique(("img_fade", url));
+    let Some(tex) = tex else {
+        ui.ctx().animate_bool_with_time(id, false, 0.0);
+        placeholder(ui.painter());
+        return 0.0;
+    };
+    let t = ui.ctx().animate_bool_with_time(id, true, dur);
+    if t < 1.0 {
+        placeholder(ui.painter());
+    }
+    egui::Image::from_texture((tex, rect.size()))
+        .corner_radius(radius)
+        .tint(Color32::WHITE.gamma_multiply(t))
+        .paint_at(ui, rect);
+    t
+}
+
 /// Dibuja una imagen ajustada al tamaño pedido (o un recuadro mientras carga).
 pub fn image(
     ui: &mut egui::Ui,
@@ -18,17 +51,19 @@ pub fn image(
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    match images.get(url, kind) {
-        Some((tex, _)) => {
-            egui::Image::from_texture((tex, size))
-                .corner_radius(CornerRadius::same(rounding))
-                .paint_at(ui, rect);
-        }
-        None => {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(rounding), style::panel_hi());
-        }
-    }
+    let radius = CornerRadius::same(rounding);
+    let tex = images.get(url, kind).map(|(tex, _)| tex);
+    paint_fading(
+        ui,
+        tex,
+        url,
+        rect,
+        radius,
+        style::motion(IMG_FADE_SECS),
+        |p| {
+            p.rect_filled(rect, radius, style::panel_hi());
+        },
+    );
     resp
 }
 
@@ -40,9 +75,32 @@ pub fn avatar(
     name: &str,
     size: f32,
 ) -> egui::Response {
+    avatar_with(ui, images, url, name, size, true)
+}
+
+/// Como [`avatar`], pero la imagen aparece sin fundido (cabeceras del mosaico: ninguna
+/// animación por directo).
+pub fn avatar_no_fade(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+) -> egui::Response {
+    avatar_with(ui, images, url, name, size, false)
+}
+
+fn avatar_with(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+    fade: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_avatar(ui, images, rect, url, name);
+        paint_avatar_with(ui, images, rect, url, name, fade);
     }
     resp
 }
@@ -55,28 +113,60 @@ pub fn paint_avatar(
     url: &str,
     name: &str,
 ) {
-    let size = rect.width();
-    if let Some((tex, _)) = images.get(url, ImgKind::Avatar) {
-        egui::Image::from_texture((tex, rect.size()))
-            .corner_radius(CornerRadius::same((size / 2.0) as u8))
-            .paint_at(ui, rect);
+    paint_avatar_with(ui, images, rect, url, name, true);
+}
+
+fn paint_avatar_with(
+    ui: &egui::Ui,
+    images: &mut ImageCache,
+    rect: egui::Rect,
+    url: &str,
+    name: &str,
+    fade: bool,
+) {
+    // `get` antes de mirar la visibilidad: como hasta ahora, la barra lateral pide (y mantiene
+    // en caché) también los avatares fuera de la vista; sólo se salta el fundido y el pintado.
+    let tex = images.get(url, ImgKind::Avatar).map(|(tex, _)| tex);
+    if !ui.is_rect_visible(rect) {
         return;
     }
-    let color = style::name_color(name);
-    ui.painter()
-        .circle_filled(rect.center(), size / 2.0, color.gamma_multiply(0.45));
-    let initial = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        style::bold_font(size * 0.45),
-        Color32::WHITE,
-    );
+    let size = rect.width();
+    let radius = CornerRadius::same((size / 2.0) as u8);
+    let initial = |p: &egui::Painter| {
+        let color = style::name_color(name);
+        p.circle_filled(rect.center(), size / 2.0, color.gamma_multiply(0.45));
+        let initial = name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default();
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            style::bold_font(size * 0.45),
+            Color32::WHITE,
+        );
+    };
+    match (tex, fade) {
+        (Some(tex), false) => {
+            egui::Image::from_texture((tex, rect.size()))
+                .corner_radius(radius)
+                .paint_at(ui, rect);
+        }
+        (None, false) => initial(ui.painter()),
+        (tex, true) => {
+            paint_fading(
+                ui,
+                tex,
+                url,
+                rect,
+                radius,
+                style::motion(IMG_FADE_SECS),
+                initial,
+            );
+        }
+    }
 }
 
 /// Imagen con su tamaño natural escalado a una altura (emotes, insignias).
@@ -576,24 +666,26 @@ fn paint_lifted_thumb(
         painter.rect_filled(rect, radius, style::accent().gamma_multiply(t));
     }
     let thumb = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
-    match images.get(d.thumb, d.kind) {
-        Some((tex, _)) => {
-            egui::Image::from_texture((tex, thumb.size()))
-                .corner_radius(radius)
-                .paint_at(ui, thumb);
-        }
-        None => {
-            // Cargando, o sin miniatura (p. ej. un VOD que aún se está emitiendo).
-            painter.rect_filled(thumb, radius, style::panel_hi());
-            painter.text(
+    let tex = images.get(d.thumb, d.kind).map(|(tex, _)| tex);
+    // Cargando, o sin miniatura (p. ej. un VOD que aún se está emitiendo): recuadro con «▶».
+    paint_fading(
+        ui,
+        tex,
+        d.thumb,
+        thumb,
+        radius,
+        style::motion(IMG_FADE_SECS),
+        |p| {
+            p.rect_filled(thumb, radius, style::panel_hi());
+            p.text(
                 thumb.center(),
                 egui::Align2::CENTER_CENTER,
                 "▶",
                 egui::FontId::proportional(28.0),
                 style::TEXT_FAINT,
             );
-        }
-    }
+        },
+    );
     if let Some(frac) = d.progress {
         let bar = egui::Rect::from_min_max(
             egui::pos2(thumb.left(), thumb.bottom() - 4.0),
@@ -694,16 +786,18 @@ pub fn box_art(
                     .rect_filled(rect, radius, style::accent().gamma_multiply(t));
             }
             let art = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
-            match images.get(url, ImgKind::BoxArt) {
-                Some((tex, _)) => {
-                    egui::Image::from_texture((tex, art.size()))
-                        .corner_radius(radius)
-                        .paint_at(ui, art);
-                }
-                None => {
-                    ui.painter().rect_filled(art, radius, style::panel_hi());
-                }
-            }
+            let tex = images.get(url, ImgKind::BoxArt).map(|(tex, _)| tex);
+            paint_fading(
+                ui,
+                tex,
+                url,
+                art,
+                radius,
+                style::motion(IMG_FADE_SECS),
+                |p| {
+                    p.rect_filled(art, radius, style::panel_hi());
+                },
+            );
         }
         ui.add_space(2.0);
         let color = if t > 0.5 {
@@ -1085,5 +1179,130 @@ mod tests {
         assert!(!tab_had_prev_selection(Some((3, true)), 5));
         assert!(!tab_had_prev_selection(Some((5, true)), 5));
         assert!(!tab_had_prev_selection(Some((u64::MAX, true)), 0));
+    }
+
+    /// Un fotograma sin ventana pintando `tex` para `url`: opacidad y espera de repintado.
+    fn fade_frame(
+        ctx: &egui::Context,
+        time: f64,
+        url: &str,
+        tex: Option<egui::TextureId>,
+        dur: f32,
+    ) -> (f32, std::time::Duration) {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut t = -1.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+            t = paint_fading(ui, tex, url, rect, CornerRadius::ZERO, dur, |p| {
+                p.rect_filled(rect, 0, style::panel_hi());
+            });
+        });
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        (t, delay)
+    }
+
+    fn test_texture(ctx: &egui::Context) -> egui::TextureHandle {
+        ctx.load_texture(
+            "img_fade_test",
+            egui::ColorImage::filled([1, 1], Color32::WHITE),
+            egui::TextureOptions::default(),
+        )
+    }
+
+    #[test]
+    fn cached_image_appears_opaque_without_scheduling_repaints() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        // Calentamiento: un `Context` nuevo repinta sus primeros fotogramas por sí mismo.
+        fade_frame(&ctx, 0.0, "warmup", None, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.05, "warmup", None, IMG_FADE_SECS);
+
+        // La primera vez que se pide ya está en caché: opaca y sin repintados.
+        let cached = Some(tex.id());
+        let url = "https://img.test/cached.png";
+        assert_eq!(
+            fade_frame(&ctx, 0.5, url, cached, IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+        assert_eq!(
+            fade_frame(&ctx, 0.6, url, cached, IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+    }
+
+    #[test]
+    fn freshly_loaded_image_repaints_for_at_most_150_ms_then_stops() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        let url = "https://img.test/fresh.png";
+        // Mientras carga: sólo el recuadro, opacidad 0 y ningún repintado.
+        fade_frame(&ctx, 0.0, url, None, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.05, url, None, IMG_FADE_SECS);
+        assert_eq!(
+            fade_frame(&ctx, 0.5, url, None, IMG_FADE_SECS),
+            (0.0, Duration::MAX)
+        );
+
+        // Llega la imagen y se pinta a 60 fps hasta que deja de pedir repintados.
+        let start = 1.0;
+        let dt = 1.0 / 60.0;
+        let mut last = 0.0;
+        let mut repainting_until = None;
+        for frame in 0..60 {
+            let time = start + frame as f64 * dt;
+            let (t, delay) = fade_frame(&ctx, time, url, Some(tex.id()), IMG_FADE_SECS);
+            assert!(t >= last, "el fundido no debe retroceder ({last} → {t})");
+            last = t;
+            if delay == Duration::MAX {
+                repainting_until = Some(time - start);
+                break;
+            }
+        }
+        let stopped_after = repainting_until.expect("debe dejar de repintar");
+        assert_eq!(last, 1.0);
+        // 150 ms de fundido más el fotograma de cortesía que egui añade a cada petición.
+        assert!(
+            stopped_after <= f64::from(IMG_FADE_SECS) + 2.0 * dt + 1e-9,
+            "repintó durante {stopped_after} s"
+        );
+        assert_eq!(
+            fade_frame(&ctx, 3.0, url, Some(tex.id()), IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+
+        // Si se expulsa de la caché y vuelve a cargar, se funde otra vez.
+        fade_frame(&ctx, 4.0, url, None, IMG_FADE_SECS);
+        let (t, delay) = fade_frame(&ctx, 4.5, url, Some(tex.id()), IMG_FADE_SECS);
+        assert!(t < 1.0);
+        assert_eq!(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn freshly_loaded_image_is_instant_without_motion() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        let url = "https://img.test/no-motion.png";
+        let dur = style::motion_duration(false, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.0, url, None, dur);
+        fade_frame(&ctx, 0.05, url, None, dur);
+        assert_eq!(fade_frame(&ctx, 0.5, url, None, dur), (0.0, Duration::MAX));
+        assert_eq!(
+            fade_frame(&ctx, 1.0, url, Some(tex.id()), dur),
+            (1.0, Duration::MAX)
+        );
     }
 }
