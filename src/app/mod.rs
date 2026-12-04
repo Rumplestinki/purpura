@@ -327,8 +327,13 @@ const NOTICE_TTL: Duration = Duration::from_secs(6);
 const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
 /// Tope de entradas por caché de páginas e insignias en memoria de `App`.
 const MAX_APP_CACHE_ENTRIES: usize = 300;
-/// Tope de URLs de avatares en memoria (2 claves id+login por usuario: cubre 1000 seguidos y margen).
-const MAX_AVATAR_CACHE_ENTRIES: usize = 2500;
+/// Número de claves que ocupa cada usuario en `avatars` (identificador numérico y login).
+const AVATAR_KEYS_PER_USER: usize = 2;
+/// Margen extra en `avatars` para páginas de exploración, categorías, búsquedas y canales.
+const AVATAR_CACHE_EXTRA_MARGIN: usize = 500;
+/// Tope de URLs de avatares en memoria: cubre todos los canales seguidos (id + login) y margen.
+const MAX_AVATAR_CACHE_ENTRIES: usize =
+    crate::helix::MAX_FOLLOWED_CHANNELS * AVATAR_KEYS_PER_USER + AVATAR_CACHE_EXTRA_MARGIN;
 
 /// Registra el instante y orden de inserción de las entradas de una caché `HashMap`
 /// para comprobar su caducidad (`PAGE_DATA_TTL`) y expulsar las más antiguas al superar el tope.
@@ -1071,6 +1076,9 @@ impl App {
     }
 
     fn prune_avatars(&mut self) {
+        if self.avatars.len() <= MAX_AVATAR_CACHE_ENTRIES {
+            return;
+        }
         let protected = self.protected_avatars();
         self.avatars_cache
             .evict_excess(&mut self.avatars, MAX_AVATAR_CACHE_ENTRIES, &protected);

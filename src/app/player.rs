@@ -17,6 +17,10 @@ use crate::win::{self, PixelRect, RawHwnd};
 pub const MAX_TILES: usize = 6;
 /// Tope de posiciones guardadas de vídeos (VOD) en `config.json`.
 const MAX_VOD_POSITIONS: usize = 200;
+/// Índice del reproductor principal al abrir el primer vídeo o directo.
+const PRIMARY_TILE_IDX: usize = 0;
+/// Cantidad de reproductores cuando sólo hay uno abierto.
+const SINGLE_TILE_COUNT: usize = 1;
 /// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
 /// Windows, para que un doble clic sólo cambie la pantalla completa.
 fn click_delay() -> Duration {
@@ -180,7 +184,8 @@ pub struct Tile {
     /// Recorte aplicado a la ventana del vídeo: (ancho, alto, agujeros); vacío = sin recorte.
     cut: (i32, i32, Vec<PixelRect>),
     log_slot: usize,
-    /// Estado actual de `--cache-on-disk` en el proceso mpv de este reproductor.
+    /// Caché en disco pedida para este tile (se actualiza al lanzar/recargar porque `set_property`
+    /// no espera confirmación de mpv).
     pub(super) disk_cache: bool,
 }
 
@@ -453,7 +458,8 @@ impl App {
         if !self.tiles.is_empty() {
             return Some(self.focused.min(self.tiles.len() - 1));
         }
-        let disk_cache = tile_uses_disk_cache(0, 0, 1);
+        let disk_cache =
+            tile_uses_disk_cache(PRIMARY_TILE_IDX, PRIMARY_TILE_IDX, SINGLE_TILE_COUNT);
         match self.create_tile(false, disk_cache) {
             Ok(i) => {
                 self.focused = i;
@@ -645,6 +651,7 @@ impl App {
     }
 
     fn reset_tile_for_source(&mut self, idx: usize, source: Source, quality: String) -> (u64, u64) {
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
         if let Some(mut s) = tile.server.take()
@@ -669,7 +676,12 @@ impl App {
                 m.set("speed", 1.0);
             }
         }
-        tile.quality = quality;
+        apply_source_role_state(
+            &mut tile.quality,
+            &mut tile.disk_cache,
+            quality,
+            want_disk_cache,
+        );
         tile.show_quality = false;
         tile.meta = Meta::default();
         (tile.id, tile.epoch)
@@ -1229,7 +1241,13 @@ impl App {
             self.cfg.volume = v;
         }
         if let Some(l) = login {
-            self.cfg.set_channel_volume(l, v);
+            let open: Vec<String> = self
+                .tiles
+                .iter()
+                .filter_map(|tile| tile.live_login().map(str::to_string))
+                .collect();
+            let open_refs: Vec<&str> = open.iter().map(String::as_str).collect();
+            self.cfg.set_channel_volume(l, v, &open_refs);
         }
         self.mark_dirty();
     }
@@ -1877,6 +1895,18 @@ struct SourceLaunch {
     light: bool,
 }
 
+/// Actualiza de inmediato la calidad y caché en disco pedidas al iniciar una carga,
+/// evitando que una segunda pasada inmediata de `apply_roles` lance otro Streamlink.
+fn apply_source_role_state(
+    tile_quality: &mut String,
+    tile_disk_cache: &mut bool,
+    quality: String,
+    want_disk_cache: bool,
+) {
+    *tile_quality = quality;
+    *tile_disk_cache = want_disk_cache;
+}
+
 /// En clips no se guardan calidades para no ofrecer un selector sin efecto que pise `preferred_quality`.
 fn should_store_direct_meta(source: Option<&Source>) -> bool {
     !matches!(source, Some(Source::Clip { .. }))
@@ -2083,5 +2113,46 @@ mod tests {
         assert!(should_store_direct_meta(Some(&live)));
         assert!(should_store_direct_meta(Some(&vod)));
         assert!(!should_store_direct_meta(Some(&clip)));
+    }
+
+    #[test]
+    fn consecutive_role_passes_after_promotion_trigger_only_one_reload() {
+        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_roles`.
+        const EXPECTED_RELOADS: usize = 1;
+
+        for (initial_quality, preferred, secondary, expected_quality) in [
+            ("best", "best", "best", "best"),
+            ("audio_only", "best", "480p", "audio_only"),
+            ("480p", "best", "480p", "best"),
+        ] {
+            let mut quality = initial_quality.to_string();
+            let mut disk_cache = false;
+            let want_disk_cache = true;
+            let mut reloads = 0usize;
+
+            for _ in 0..2 {
+                if let Some(next_q) = super::super::mosaic::role_reload_quality(
+                    &quality,
+                    true,
+                    preferred,
+                    secondary,
+                    disk_cache,
+                    want_disk_cache,
+                ) {
+                    apply_source_role_state(&mut quality, &mut disk_cache, next_q, want_disk_cache);
+                    reloads += 1;
+                }
+            }
+
+            assert_eq!(
+                reloads, EXPECTED_RELOADS,
+                "dos pasadas seguidas tras promocionar ({initial_quality}) deben lanzar un solo Streamlink"
+            );
+            assert_eq!(quality, expected_quality);
+            assert!(
+                disk_cache,
+                "la caché pedida debe quedar fijada al iniciar la recarga"
+            );
+        }
     }
 }

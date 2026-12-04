@@ -417,7 +417,7 @@ impl App {
                 .changed();
             ui.label(
                 widgets::dim(
-                    "Los cambios de retroceso y GPU se aplican al abrir un reproductor nuevo.",
+                    "Los cambios de retroceso se aplican en la siguiente carga y los de GPU al abrir un reproductor nuevo.",
                 )
                 .size(11.0),
             );

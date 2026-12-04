@@ -261,15 +261,18 @@ impl Config {
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
-        cap_channel_volumes(&mut self.channel_volumes, None);
+        cap_channel_volumes(&mut self.channel_volumes, &[]);
         self
     }
 
-    /// Guarda el volumen de un canal manteniendo el mapa dentro de `MAX_CHANNEL_VOLUMES`
-    /// sin expulsar nunca la clave recién guardada.
-    pub fn set_channel_volume(&mut self, login: String, volume: f64) {
+    /// Guarda el volumen de un canal acotando el mapa a `MAX_CHANNEL_VOLUMES`,
+    /// protegiendo tanto la clave recién guardada como los canales abiertos en pantalla.
+    pub fn set_channel_volume(&mut self, login: String, volume: f64, open: &[&str]) {
         self.channel_volumes.insert(login.clone(), volume);
-        cap_channel_volumes(&mut self.channel_volumes, Some(&login));
+        let mut protected = Vec::with_capacity(open.len() + 1);
+        protected.push(login.as_str());
+        protected.extend_from_slice(open);
+        cap_channel_volumes(&mut self.channel_volumes, &protected);
     }
 
     pub fn clips_dir(&self) -> PathBuf {
@@ -288,9 +291,13 @@ impl Config {
     }
 }
 
-fn cap_channel_volumes(map: &mut HashMap<String, f64>, keep: Option<&str>) {
+fn cap_channel_volumes(map: &mut HashMap<String, f64>, protected: &[&str]) {
     while map.len() > MAX_CHANNEL_VOLUMES {
-        let Some(victim) = map.keys().find(|k| keep != Some(k.as_str())).cloned() else {
+        let Some(victim) = map
+            .keys()
+            .find(|k| !protected.contains(&k.as_str()))
+            .cloned()
+        else {
             break;
         };
         map.remove(&victim);
@@ -472,7 +479,7 @@ mod tests {
 
         let mut cfg = Config::default();
         for i in 0..(MAX_CHANNEL_VOLUMES + EXTRA_ENTRIES) {
-            cfg.set_channel_volume(format!("canal_{i}"), SAMPLE_VOLUME);
+            cfg.set_channel_volume(format!("canal_{i}"), SAMPLE_VOLUME, &[]);
         }
         assert_eq!(
             cfg.channel_volumes.len(),
@@ -504,11 +511,11 @@ mod tests {
 
         let mut cfg = Config::default();
         for i in 0..MAX_CHANNEL_VOLUMES {
-            cfg.set_channel_volume(format!("base_{i}"), INITIAL_VOLUME);
+            cfg.set_channel_volume(format!("base_{i}"), INITIAL_VOLUME, &[]);
         }
         for i in 0..EXTRA_INSERTS {
             let key = format!("recien_guardado_{i}");
-            cfg.set_channel_volume(key.clone(), FRESH_VOLUME);
+            cfg.set_channel_volume(key.clone(), FRESH_VOLUME, &[]);
             assert_eq!(
                 cfg.channel_volumes.len(),
                 MAX_CHANNEL_VOLUMES,
@@ -519,6 +526,46 @@ mod tests {
                 Some(FRESH_VOLUME),
                 "la clave recién insertada ({key}) nunca debe expulsarse"
             );
+        }
+    }
+
+    #[test]
+    fn set_channel_volume_keeping_preserves_new_and_open_channels() {
+        /// Inserciones adicionales con el mapa lleno para forzar expulsiones repetidas.
+        const EXTRA_INSERTS: usize = 50;
+        /// Volumen de los canales abiertos protegidos.
+        const OPEN_VOLUME: f64 = 55.0;
+        /// Volumen de relleno para canales cerrados.
+        const FILLER_VOLUME: f64 = 30.0;
+        /// Volumen del canal recién ajustado.
+        const FRESH_VOLUME: f64 = 90.0;
+
+        let open = ["abierto_1", "abierto_2", "abierto_3"];
+        let mut cfg = Config::default();
+        for ch in open {
+            cfg.channel_volumes.insert(ch.to_string(), OPEN_VOLUME);
+        }
+        for i in 0..(MAX_CHANNEL_VOLUMES - open.len()) {
+            cfg.channel_volumes
+                .insert(format!("cerrado_{i}"), FILLER_VOLUME);
+        }
+
+        for i in 0..EXTRA_INSERTS {
+            let key = format!("nuevo_{i}");
+            cfg.set_channel_volume(key.clone(), FRESH_VOLUME, &open);
+            assert_eq!(cfg.channel_volumes.len(), MAX_CHANNEL_VOLUMES);
+            assert_eq!(
+                cfg.channel_volumes.get(&key).copied(),
+                Some(FRESH_VOLUME),
+                "la clave recién guardada ({key}) debe permanecer"
+            );
+            for ch in open {
+                assert_eq!(
+                    cfg.channel_volumes.get(ch).copied(),
+                    Some(OPEN_VOLUME),
+                    "el canal abierto ({ch}) nunca debe expulsarse"
+                );
+            }
         }
     }
 }

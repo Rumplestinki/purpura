@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use crate::auth::{self, SessionStore};
 
 const BASE: &str = "https://api.twitch.tv/helix";
+/// Tope máximo de canales seguidos que se recuperan de la API de Twitch.
+pub const MAX_FOLLOWED_CHANNELS: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Stream {
@@ -453,7 +455,7 @@ impl Helix {
         self.get_all(
             "/channels/followed",
             &[("user_id", s.user_id), ("first", "100".into())],
-            1000,
+            MAX_FOLLOWED_CHANNELS,
         )
         .await
     }
