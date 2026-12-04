@@ -20,6 +20,7 @@ mod park;
 mod player;
 mod player_actions;
 mod player_events;
+mod player_view;
 mod power;
 mod rail;
 mod session;
