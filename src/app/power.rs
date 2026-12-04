@@ -1,5 +1,5 @@
-//! Ahorro de energía: sin vídeo cuando nadie lo ve (ventana minimizada o tapada por otras
-//! aplicaciones; el audio sigue) y calidad limitada a 720p mientras el equipo va con batería.
+//! Ahorro de energía: sin vídeo cuando la ventana está minimizada (el audio sigue) y calidad
+//! limitada a 720p mientras el equipo va con batería.
 
 use std::time::{Duration, Instant};
 
@@ -9,10 +9,6 @@ use super::App;
 use super::player::Source;
 use crate::streamlink::quality_rank;
 
-/// Cada cuánto se mira si otra ventana tapa el vídeo.
-const COVER_CHECK: Duration = Duration::from_secs(2);
-/// Tiempo tapado antes de apagar el vídeo (para no parpadear al cambiar de ventana).
-const COVER_GRACE: Duration = Duration::from_secs(3);
 /// Cada cuánto se mira si el equipo está enchufado.
 const POWER_CHECK: Duration = Duration::from_secs(20);
 /// Calidad máxima con batería.
@@ -20,8 +16,6 @@ pub const BATTERY_MAX_QUALITY: &str = "720p60";
 
 #[derive(Default)]
 pub struct PowerState {
-    last_cover_check: Option<Instant>,
-    covered_since: Option<Instant>,
     /// El vídeo está apagado ahora mismo por ahorro.
     video_off: bool,
     /// Directo que se veía solo en grande la última vez (los demás, sin imagen).
@@ -29,6 +23,12 @@ pub struct PowerState {
     video_off_tiles: usize,
     last_power_check: Option<Instant>,
     pub on_battery: bool,
+}
+
+/// `true` cuando el vídeo debe apagarse por ahorro: sólo con la ventana minimizada y la opción
+/// activada.
+fn video_should_be_off(audio_only_when_minimized: bool, minimized: bool) -> bool {
+    audio_only_when_minimized && minimized
 }
 
 /// Calidad a usar con batería en lugar de `wanted`, si hay que bajarla.
@@ -45,8 +45,7 @@ pub fn battery_cap(wanted: &str) -> Option<String> {
 impl App {
     pub(super) fn power_tick(&mut self, ctx: &egui::Context) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let covered = self.cover_tick(minimized);
-        let want_off = self.cfg.audio_only_when_minimized && (minimized || covered);
+        let want_off = video_should_be_off(self.cfg.audio_only_when_minimized, minimized);
         // Viendo uno solo en grande, los demás del mosaico no necesitan imagen.
         let solo = self.solo_idx().map(|i| self.tiles[i].id);
         let p = &mut self.power;
@@ -64,33 +63,6 @@ impl App {
         }
         p.video_off_tiles = self.tiles.len();
         self.battery_tick();
-    }
-
-    /// `true` cuando el vídeo lleva un rato tapado del todo por otras ventanas.
-    fn cover_tick(&mut self, minimized: bool) -> bool {
-        if self.tiles.is_empty() || minimized || self.hidden {
-            self.power.covered_since = None;
-            return false;
-        }
-        let due = self
-            .power
-            .last_cover_check
-            .is_none_or(|t| t.elapsed() >= COVER_CHECK);
-        if due {
-            self.power.last_cover_check = Some(Instant::now());
-            let covered = self
-                .tiles
-                .iter()
-                .all(|t| crate::desktop::video_covered(t.host()));
-            self.power.covered_since = match (covered, self.power.covered_since) {
-                (true, Some(since)) => Some(since),
-                (true, None) => Some(Instant::now()),
-                (false, _) => None,
-            };
-        }
-        self.power
-            .covered_since
-            .is_some_and(|since| since.elapsed() >= COVER_GRACE)
     }
 
     fn battery_tick(&mut self) {
@@ -196,6 +168,22 @@ mod tests {
             "worst",
         ] {
             assert_eq!(battery_cap(keep), None, "{keep}");
+        }
+    }
+
+    #[test]
+    fn video_off_requires_minimized_window_with_option_enabled() {
+        for (audio_only_when_minimized, minimized, want) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                video_should_be_off(audio_only_when_minimized, minimized),
+                want,
+                "audio_only_when_minimized={audio_only_when_minimized}, minimized={minimized}"
+            );
         }
     }
 }

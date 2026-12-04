@@ -1,23 +1,15 @@
 //! Integración con el escritorio de Windows: identidad para las notificaciones, inicio con
-//! Windows, una sola instancia (la segunda despierta a la primera), batería y si el vídeo
-//! queda tapado por otras ventanas.
+//! Windows, una sola instancia (la segunda despierta a la primera) y estado de la batería.
 
 use anyhow::Context;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT, WAIT_OBJECT_0,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
     WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint,
-};
 use windows::core::HSTRING;
 use windows_registry::CURRENT_USER;
-
-use crate::win::RawHwnd;
 
 /// Identificador de la app para Windows (nombre e icono de las notificaciones).
 pub const APP_ID: &str = "Purpura.Twitch";
@@ -98,63 +90,5 @@ pub fn on_battery() -> Option<bool> {
         0 => Some(true),
         1 => Some(false),
         _ => None,
-    }
-}
-
-/// Puntos de muestra dentro de un rectángulo: el centro y cuatro cerca de las esquinas.
-pub fn sample_points(r: (i32, i32, i32, i32)) -> Vec<(i32, i32)> {
-    let (left, top, right, bottom) = r;
-    let (w, h) = (right - left, bottom - top);
-    if w <= 0 || h <= 0 {
-        return Vec::new();
-    }
-    let inset = |len: i32| (len / 8).max(1);
-    let (ix, iy) = (inset(w), inset(h));
-    vec![
-        (left + w / 2, top + h / 2),
-        (left + ix, top + iy),
-        (right - ix, top + iy),
-        (left + ix, bottom - iy),
-        (right - ix, bottom - iy),
-    ]
-}
-
-/// ¿Está el vídeo de `host` completamente tapado por ventanas de otras aplicaciones?
-/// Sirve aunque el vídeo esté oculto: su rectángulo sigue siendo el último que tuvo.
-pub fn video_covered(host: RawHwnd) -> bool {
-    let mut rect = RECT::default();
-    let host = HWND(host as *mut core::ffi::c_void);
-    // SAFETY: `rect` es válido para escritura; si el handle ya no existe, falla sin más.
-    if unsafe { GetWindowRect(host, &mut rect) }.is_err() {
-        return false;
-    }
-    let own = std::process::id();
-    let points = sample_points((rect.left, rect.top, rect.right, rect.bottom));
-    !points.is_empty()
-        && points.iter().all(|&(x, y)| {
-            let mut pid = 0u32;
-            // SAFETY: consultas de sólo lectura sobre ventanas del escritorio.
-            unsafe {
-                let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
-                GetWindowThreadProcessId(root, Some(&mut pid));
-            }
-            // Las ventanas propias (la principal, el chat aparte) no cuentan como tapar.
-            pid != own
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sample_points_stay_inside_the_rect() {
-        let pts = sample_points((100, 50, 900, 500));
-        assert_eq!(pts.len(), 5);
-        assert_eq!(pts[0], (500, 275));
-        for (x, y) in pts {
-            assert!((100..900).contains(&x) && (50..500).contains(&y), "{x},{y}");
-        }
-        assert!(sample_points((10, 10, 10, 40)).is_empty());
     }
 }

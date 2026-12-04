@@ -235,7 +235,7 @@ impl App {
             changed |= ui
                 .checkbox(
                     &mut self.cfg.audio_only_when_minimized,
-                    "Al minimizar la ventana o taparla con otras, apagar el vídeo y dejar sólo el audio",
+                    "Al minimizar la ventana, apagar el vídeo y dejar sólo el audio",
                 )
                 .changed();
             changed |= ui
