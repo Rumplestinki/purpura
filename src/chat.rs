@@ -381,14 +381,34 @@ pub fn own_twitch_emotes(
 
 // ---------------------------------------------------------------- tokenizador
 
-const LINK_TRAILING_PUNCT: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\''];
+fn trim_trailing_link_punct(mut s: &str) -> &str {
+    loop {
+        if let Some(rest) = s.strip_suffix(['.', ',', ';', ':', '!', '?', '>', '"', '\'']) {
+            s = rest;
+            continue;
+        }
+        let closing = [('(', ')'), ('[', ']'), ('{', '}')]
+            .into_iter()
+            .find_map(|(open, close)| {
+                let rest = s.strip_suffix(close)?;
+                let opens = s.bytes().filter(|&b| b == open as u8).count();
+                let closes = s.bytes().filter(|&b| b == close as u8).count();
+                (closes > opens).then_some(rest)
+            });
+        if let Some(rest) = closing {
+            s = rest;
+            continue;
+        }
+        return s;
+    }
+}
 
 /// Valida y normaliza un posible enlace del chat para abrirlo de forma segura en el navegador.
 pub fn link_target(word: &str) -> Option<String> {
     if word.chars().any(char::is_control) {
         return None;
     }
-    let trimmed = word.trim_end_matches(LINK_TRAILING_PUNCT);
+    let trimmed = trim_trailing_link_punct(word);
     if trimmed.is_empty() {
         return None;
     }
@@ -405,14 +425,17 @@ pub fn link_target(word: &str) -> Option<String> {
         return None;
     }
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('\\') {
+    if authority.contains('\\') || authority.contains('@') {
         return None;
     }
     let url = reqwest::Url::parse(&candidate).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return None;
     }
-    let host = url.host_str()?;
+    let host = url.domain()?;
     if !host.contains('.') || host.split('.').any(str::is_empty) {
         return None;
     }
@@ -646,10 +669,45 @@ mod tests {
             link_target("http://sub.ejemplo.org:8080/ok;").as_deref(),
             Some("http://sub.ejemplo.org:8080/ok")
         );
+        // Paréntesis, corchetes y llaves balanceados se conservan; los sobrantes se quitan.
+        assert_eq!(
+            link_target("https://es.wikipedia.org/wiki/Rust_(lenguaje)").as_deref(),
+            Some("https://es.wikipedia.org/wiki/Rust_(lenguaje)")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a)").as_deref(),
+            Some("https://ejemplo.com/a")
+        );
+        assert_eq!(
+            link_target("https://es.wikipedia.org/wiki/Rust_(lenguaje)).").as_deref(),
+            Some("https://es.wikipedia.org/wiki/Rust_(lenguaje)")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a[1]).").as_deref(),
+            Some("https://ejemplo.com/a[1]")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a{1}}!").as_deref(),
+            Some("https://ejemplo.com/a%7B1%7D")
+        );
+        // En "(ver https://ejemplo.com/a)", la palabra del enlace pierde el ")" sobrante.
+        let m: HashMap<String, EmoteInfo> = HashMap::new();
+        let tokens = tokenize("(ver https://ejemplo.com/a)", &[], |w| m.get(w));
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Text("(ver".into()),
+                Token::Link("https://ejemplo.com/a)".into()),
+            ]
+        );
+        if let Token::Link(raw) = &tokens[1] {
+            assert_eq!(link_target(raw).as_deref(), Some("https://ejemplo.com/a"));
+        }
         // Propiedad de idempotencia: normalizar la salida devuelve la misma URL.
         for raw in [
             "WWW.Ejemplo.com",
             "https://ejemplo.com/a).",
+            "https://es.wikipedia.org/wiki/Rust_(lenguaje)).",
             "http://t.co/abc!",
         ] {
             let target = link_target(raw).expect("debería ser válido");
@@ -672,6 +730,13 @@ mod tests {
             "https://ejemplo.com./ruta",
             "https://a..b.com",
             "https:ejemplo.com",
+            "https://www.twitch.tv@evil.com/login",
+            "https://user:pass@ejemplo.com/",
+            "https://@ejemplo.com/",
+            "http://192.168.1.1",
+            "http://0x7f.1",
+            "http://127.0.0.1/x",
+            "http://[::1]/x",
             "https://ejemplo.com/\tok",
             "https://ejemplo.com/\nok",
             "https://ejemplo.com/\rok",

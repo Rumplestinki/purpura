@@ -393,11 +393,13 @@ impl App {
                             }
                         }
                         Token::Link(url) => {
+                            let target = crate::chat::link_target(url);
+                            let tip = target.as_deref().unwrap_or("Abrir en el navegador");
                             if ui
                                 .link(RichText::new(url).size(font))
-                                .on_hover_text("Abrir en el navegador")
+                                .on_hover_text(tip)
                                 .clicked()
-                                && let Some(target) = crate::chat::link_target(url)
+                                && let Some(target) = target
                             {
                                 let _ = open::that(target);
                             }
