@@ -161,8 +161,113 @@ pub fn ghost_button(text: impl Into<String>, size: f32) -> egui::Button<'static>
         .min_size(egui::vec2(30.0, 28.0))
 }
 
-/// Pestaña de navegación: texto con subrayado de acento cuando está activa.
-pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egui::Response {
+/// Duración de la transición del subrayado deslizante entre pestañas (180 ms).
+const TAB_UNDERLINE_SECS: f32 = 0.18;
+
+/// Regla pura que decide la duración de la animación del subrayado de un grupo de pestañas:
+/// - `None` si no hay ninguna pestaña seleccionada en este fotograma (no pinta ni repinta);
+/// - `Some(0.0)` si no había selección previa o el movimiento está apagado (salto inmediato);
+/// - `Some(TAB_UNDERLINE_SECS)` al pasar de una pestaña seleccionada a otra con movimiento activo.
+fn tab_underline_duration(
+    had_prev_selection: bool,
+    has_selection: bool,
+    motion_enabled: bool,
+) -> Option<f32> {
+    if !has_selection {
+        return None;
+    }
+    if !had_prev_selection {
+        return Some(0.0);
+    }
+    Some(style::motion_duration(motion_enabled, TAB_UNDERLINE_SECS))
+}
+
+/// Cuenta como selección previa sólo la del pase inmediatamente anterior: si la fila no se
+/// dibujó (barra superior oculta en pantalla completa, picker cerrado…), el subrayado aparece
+/// en su sitio en vez de deslizarse desde una posición vieja.
+fn tab_had_prev_selection(prev: Option<(u64, bool)>, pass_nr: u64) -> bool {
+    prev.is_some_and(|(seen_pass, had_sel)| had_sel && seen_pass.saturating_add(1) == pass_nr)
+}
+
+/// Tramo del subrayado, en x relativa al borde izquierdo de la primera pestaña de la fila.
+#[derive(Clone, Copy)]
+struct TabUnderline {
+    left: f32,
+    right: f32,
+    y: f32,
+}
+
+/// Agrupa una fila de pestañas para pintar un único subrayado de acento deslizante tras la fila.
+pub struct TabGroup {
+    id: egui::Id,
+    /// Borde izquierdo de la primera pestaña: se anima relativo a él, así mover o
+    /// redimensionar la fila entera (panel del chat, logotipo) no desliza el subrayado.
+    origin: f32,
+    selected: Option<TabUnderline>,
+}
+
+impl TabGroup {
+    pub fn new(id: egui::Id) -> Self {
+        Self {
+            id,
+            origin: f32::NAN,
+            selected: None,
+        }
+    }
+
+    fn register(&mut self, rect: egui::Rect, pad_x: f32, selected: bool) {
+        if self.origin.is_nan() {
+            self.origin = rect.left();
+        }
+        if selected {
+            self.selected = Some(TabUnderline {
+                left: rect.left() + pad_x / 2.0 - self.origin,
+                right: rect.right() - pad_x / 2.0 - self.origin,
+                y: rect.bottom() - 1.5,
+            });
+        }
+    }
+
+    /// Dibuja el subrayado deslizante tras haber pintado todas las pestañas de la fila.
+    pub fn finish(self, ui: &egui::Ui) {
+        self.finish_with_motion(ui, style::motion_enabled());
+    }
+
+    fn finish_with_motion(self, ui: &egui::Ui, motion_enabled: bool) {
+        let ctx = ui.ctx();
+        let state_id = self.id.with("has_sel");
+        let pass_nr = ctx.cumulative_pass_nr();
+        let prev = ctx.data(|d| d.get_temp::<(u64, bool)>(state_id));
+        let has_sel = self.selected.is_some();
+        ctx.data_mut(|d| d.insert_temp(state_id, (pass_nr, has_sel)));
+        let had_prev = tab_had_prev_selection(prev, pass_nr);
+        let (Some(dur), Some(u)) = (
+            tab_underline_duration(had_prev, has_sel, motion_enabled),
+            self.selected,
+        ) else {
+            return;
+        };
+        let left = ctx.animate_value_with_time(self.id.with("left"), u.left, dur);
+        let right = ctx.animate_value_with_time(self.id.with("right"), u.right, dur);
+        ui.painter().line_segment(
+            [
+                egui::pos2(self.origin + left, u.y),
+                egui::pos2(self.origin + right, u.y),
+            ],
+            egui::Stroke::new(2.5, style::accent()),
+        );
+    }
+}
+
+/// Pestaña de navegación; registra su tramo horizontal en `group` cuando está activa
+/// para que `TabGroup::finish` pinte el subrayado deslizante tras la fila.
+pub fn nav_tab(
+    ui: &mut egui::Ui,
+    group: &mut TabGroup,
+    label: &str,
+    selected: bool,
+    size: f32,
+) -> egui::Response {
     let font = style::bold_font(size);
     let galley = ui
         .painter()
@@ -181,16 +286,7 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egu
     };
     let pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(pos, galley, color);
-    if selected {
-        let y = rect.bottom() - 1.5;
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + pad.x / 2.0, y),
-                egui::pos2(rect.right() - pad.x / 2.0, y),
-            ],
-            egui::Stroke::new(2.5, style::accent()),
-        );
-    }
+    group.register(rect, pad.x, selected);
     resp
 }
 
@@ -848,5 +944,146 @@ mod tests {
             Duration::MAX,
             "con duración 0 no debe programar repintados extra"
         );
+    }
+
+    #[test]
+    fn tab_underline_duration_decides_none_snap_or_slide() {
+        assert_eq!(tab_underline_duration(false, false, true), None);
+        assert_eq!(tab_underline_duration(true, false, true), None);
+        assert_eq!(tab_underline_duration(false, false, false), None);
+        assert_eq!(tab_underline_duration(true, false, false), None);
+        assert_eq!(tab_underline_duration(false, true, true), Some(0.0));
+        assert_eq!(tab_underline_duration(false, true, false), Some(0.0));
+        assert_eq!(
+            tab_underline_duration(true, true, true),
+            Some(TAB_UNDERLINE_SECS)
+        );
+        assert_eq!(tab_underline_duration(true, true, false), Some(0.0));
+    }
+
+    #[test]
+    fn tab_group_slides_between_tabs_snaps_after_none_and_stops_repainting() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let group_id = egui::Id::unique("test_tab_group_slide");
+        let a = TabUnderline {
+            left: 10.0,
+            right: 60.0,
+            y: 30.0,
+        };
+        let b = TabUnderline {
+            left: 80.0,
+            right: 150.0,
+            y: 30.0,
+        };
+
+        let run_at = |time: f64, origin: f32, sel: Option<TabUnderline>, motion: bool| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut g = TabGroup::new(group_id);
+                g.origin = origin;
+                g.selected = sel;
+                g.finish_with_motion(ui, motion);
+            });
+            out.textures_delta.clear();
+            let line = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => Some((points[0].x, points[1].x)),
+                _ => None,
+            });
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("viewport raíz")
+                .repaint_delay;
+            (line, delay)
+        };
+        let run =
+            |time: f64, sel: Option<TabUnderline>, motion: bool| run_at(time, 0.0, sel, motion);
+
+        // Calentamiento inicial sin selección para estabilizar egui.
+        let _ = run(0.0, None, true);
+        let _ = run(0.05, None, true);
+
+        // Primera selección desde «sin selección»: aparece al instante sin deslizarse ni repintar.
+        let (line, delay) = run(0.1, Some(a), true);
+        assert_eq!(line, Some((10.0, 60.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Cambio de pestaña A -> B con movimiento: arranca la interpolación y pide repintado.
+        let (line, delay) = run(0.5, Some(b), true);
+        assert!(line.is_some());
+        assert!(
+            delay < Duration::MAX,
+            "debe repintar durante el deslizamiento"
+        );
+
+        // A mitad de los 180 ms (90 ms): debe estar entre A y B.
+        let (line, _) = run(0.59, Some(b), true);
+        let (l, r) = line.expect("subrayado visible a mitad de la transición");
+        assert!(
+            l > 10.0 && l < 80.0,
+            "left intermedio esperado, obtenido {l}"
+        );
+        assert!(
+            r > 60.0 && r < 150.0,
+            "right intermedio esperado, obtenido {r}"
+        );
+
+        // Pasados los 180 ms: llega a B. egui da dos repintados por cada `request_repaint()`,
+        // así que el fotograma siguiente ya no programa ninguno.
+        let (line, _) = run(0.75, Some(b), true);
+        assert_eq!(line, Some((80.0, 150.0)));
+        let (line, delay) = run(0.76, Some(b), true);
+        assert_eq!(line, Some((80.0, 150.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Sin selección (p. ej. navegar a Ajustes): no pinta subrayado ni repinta.
+        let (line, delay) = run(1.0, None, true);
+        assert_eq!(line, None);
+        assert_eq!(delay, Duration::MAX);
+
+        // Volver a A tras «sin selección»: salta directamente a A sin deslizarse desde B.
+        let (line, delay) = run(1.2, Some(a), true);
+        assert_eq!(line, Some((10.0, 60.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Con movimiento apagado: cambiar a B salta al instante sin repintar.
+        let (line, delay) = run(1.5, Some(b), false);
+        assert_eq!(line, Some((80.0, 150.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // La fila entera se mueve (panel redimensionado) con la misma pestaña: sigue a la
+        // fila sin deslizarse ni repintar.
+        let (line, delay) = run_at(1.8, 200.0, Some(b), true);
+        assert_eq!(line, Some((280.0, 350.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Un pase sin dibujar la fila (barra superior oculta en pantalla completa) y vuelta con
+        // otra pestaña: aparece en su sitio, sin deslizarse desde B.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        out.textures_delta.clear();
+        let (line, delay) = run_at(2.2, 200.0, Some(a), true);
+        assert_eq!(line, Some((210.0, 260.0)));
+        assert_eq!(delay, Duration::MAX);
+    }
+
+    #[test]
+    fn tab_prev_selection_only_counts_the_immediately_previous_pass() {
+        assert!(!tab_had_prev_selection(None, 5));
+        assert!(!tab_had_prev_selection(Some((4, false)), 5));
+        assert!(tab_had_prev_selection(Some((4, true)), 5));
+        assert!(!tab_had_prev_selection(Some((3, true)), 5));
+        assert!(!tab_had_prev_selection(Some((5, true)), 5));
+        assert!(!tab_had_prev_selection(Some((u64::MAX, true)), 0));
     }
 }

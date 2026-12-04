@@ -87,9 +87,13 @@ impl App {
         // Pestañas, herramientas y modos del chat en una sola fila (el canal ya se ve bajo el
         // vídeo: no hace falta repetirlo aquí).
         let modes = chat_modes(&chat);
+        let mut chat_tabs =
+            widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::nav_tab(ui, "Chat", chat.tab == ChatTab::Chat, 13.0).clicked() {
+            if widgets::nav_tab(ui, &mut chat_tabs, "Chat", chat.tab == ChatTab::Chat, 13.0)
+                .clicked()
+            {
                 chat.tab = ChatTab::Chat;
             }
             let moments_label = if chat.unread_moments > 0 {
@@ -97,7 +101,15 @@ impl App {
             } else {
                 format!("Momentos ({})", chat.moments.len())
             };
-            if widgets::nav_tab(ui, &moments_label, chat.tab == ChatTab::Moments, 13.0).clicked() {
+            if widgets::nav_tab(
+                ui,
+                &mut chat_tabs,
+                &moments_label,
+                chat.tab == ChatTab::Moments,
+                13.0,
+            )
+            .clicked()
+            {
                 chat.tab = ChatTab::Moments;
                 chat.unread_moments = 0;
             }
@@ -113,6 +125,7 @@ impl App {
             line,
             egui::Stroke::new(1.0, style::border()),
         );
+        chat_tabs.finish(ui);
         ui.add_space(4.0);
 
         match chat.tab {

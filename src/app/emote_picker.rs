@@ -330,6 +330,7 @@ fn build_lists(
 }
 
 fn draw_picker_tabs(ui: &mut egui::Ui, picker: &mut Picker, tab: Tab, lists: &Lists) {
+    let mut group = widgets::TabGroup::new(ui.scope_id().with("emote_picker_tabs"));
     ui.horizontal(|ui| {
         let tabs = [
             (Tab::Twitch, "Twitch", lists.twitch.len()),
@@ -338,13 +339,14 @@ fn draw_picker_tabs(ui: &mut egui::Ui, picker: &mut Picker, tab: Tab, lists: &Li
             (Tab::Recent, "Recientes", lists.recent.len()),
         ];
         for (t, label, n) in tabs {
-            let r =
-                widgets::nav_tab(ui, label, tab == t, 13.0).on_hover_text(format!("{n} emotes"));
+            let r = widgets::nav_tab(ui, &mut group, label, tab == t, 13.0)
+                .on_hover_text(format!("{n} emotes"));
             if r.clicked() {
                 picker.tab = Some(t);
             }
         }
     });
+    group.finish(ui);
     ui.add_space(4.0);
 }
 
