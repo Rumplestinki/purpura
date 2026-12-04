@@ -196,14 +196,24 @@ fn next_pipe_name() -> anyhow::Result<String> {
 }
 
 impl Mpv {
-    /// Lanza mpv. `on_event` se llama desde una tarea de tokio por cada evento.
+    /// Lanza mpv con vídeo activo. `on_event` se llama desde una tarea de tokio por cada evento.
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         opts: &MpvOptions,
         on_event: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_video(rt, opts, true, on_event)
+    }
+
+    /// Lanza mpv permitiendo arrancarlo ya sin vídeo (`--vid=no`) cuando aplica ahorro.
+    pub fn spawn_with_video(
+        rt: &tokio::runtime::Handle,
+        opts: &MpvOptions,
+        video_enabled: bool,
+        on_event: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         let pipe_name = next_pipe_name()?;
-        let args = build_args(opts, &pipe_name);
+        let args = build_args_with_video(opts, &pipe_name, video_enabled);
         let child = Command::new(&opts.exe)
             .args(&args)
             .stdin(Stdio::null())
@@ -371,7 +381,30 @@ fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
     args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
 }
 
-fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
+fn push_optional_args(args: &mut Vec<String>, opts: &MpvOptions, video_enabled: bool) {
+    match opts.wid {
+        Some(wid) => {
+            args.push(format!("--wid={wid}"));
+            args.push("--force-window=yes".into());
+        }
+        None => {
+            args.push("--vo=null".into());
+            args.push("--force-window=no".into());
+        }
+    }
+    if !video_enabled {
+        args.push("--vid=no".into());
+    }
+    if opts.no_media_controls {
+        args.push("--media-controls=no".into());
+    }
+    if let Some(log) = &opts.log_file {
+        args.push("--msg-level=all=warn".into());
+        args.push(format!("--log-file={}", log.display()));
+    }
+}
+
+fn build_args_with_video(opts: &MpvOptions, pipe: &str, video_enabled: bool) -> Vec<String> {
     let mut args = vec![
         "--no-config".to_string(),
         format!("--input-ipc-server={pipe}"),
@@ -400,23 +433,7 @@ fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
         format!("--hwdec={}", if opts.hwdec { "auto-safe" } else { "no" }),
     ];
     push_cache_args(&mut args, opts);
-    match opts.wid {
-        Some(wid) => {
-            args.push(format!("--wid={wid}"));
-            args.push("--force-window=yes".into());
-        }
-        None => {
-            args.push("--vo=null".into());
-            args.push("--force-window=no".into());
-        }
-    }
-    if opts.no_media_controls {
-        args.push("--media-controls=no".into());
-    }
-    if let Some(log) = &opts.log_file {
-        args.push("--msg-level=all=warn".into());
-        args.push(format!("--log-file={}", log.display()));
-    }
+    push_optional_args(&mut args, opts, video_enabled);
     args
 }
 
@@ -731,7 +748,7 @@ mod tests {
             log_file: None,
             no_media_controls: true,
         };
-        let args = build_args(&opts, r"\\.\pipe\x");
+        let args = build_args_with_video(&opts, r"\\.\pipe\x", true);
         assert!(args.contains(&"--wid=1234".to_string()));
         assert!(args.contains(&"--demuxer-max-back-bytes=320MiB".to_string()));
         assert!(args.contains(&"--cache-on-disk=yes".to_string()));
@@ -761,7 +778,7 @@ mod tests {
             log_file: None,
             no_media_controls: false,
         };
-        let args = build_args(&opts, r"\\.\pipe\sec");
+        let args = build_args_with_video(&opts, r"\\.\pipe\sec", true);
         assert!(args.contains(&"--cache-on-disk=no".to_string()));
         assert!(!args.contains(&"--cache-on-disk=yes".to_string()));
         assert!(
@@ -976,6 +993,39 @@ mod tests {
         assert!(
             err.to_string().contains(&EXIT_CODE.to_string()),
             "el error debe incluir el código de salida: {err}"
+        );
+    }
+
+    #[test]
+    fn args_disable_video_when_starting_with_video_off() {
+        /// Identificador ficticio de ventana hija para la prueba de argumentos.
+        const TEST_WID: isize = 4321;
+        /// Volumen de prueba para la configuración de mpv.
+        const TEST_VOLUME: f64 = 60.0;
+        /// Minutos de retroceso configurados para la prueba.
+        const TEST_REWIND_MIN: u32 = 2;
+
+        let opts = MpvOptions {
+            exe: PathBuf::from("mpv.exe"),
+            wid: Some(TEST_WID),
+            volume: TEST_VOLUME,
+            muted: false,
+            hwdec: true,
+            rewind_minutes: TEST_REWIND_MIN,
+            disk_cache: true,
+            input_conf: PathBuf::from("input.conf"),
+            log_file: None,
+            no_media_controls: false,
+        };
+        let off = build_args_with_video(&opts, r"\\.\pipe\off", false);
+        assert!(
+            off.contains(&"--vid=no".to_string()),
+            "arrancar sin vídeo debe incluir --vid=no"
+        );
+        let on = build_args_with_video(&opts, r"\\.\pipe\on", true);
+        assert!(
+            !on.contains(&"--vid=no".to_string()),
+            "arrancar con vídeo activo no debe incluir --vid=no"
         );
     }
 }

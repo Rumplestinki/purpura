@@ -401,9 +401,15 @@ impl App {
         disk_cache: bool,
     ) -> Result<Mpv, String> {
         let opts = self.build_mpv_options(host, muted, slot, disk_cache)?;
+        let video_enabled = self
+            .power
+            .tile_should_enable_video(self.cfg.audio_only_when_minimized, id);
+        if let Ok(mut p) = props.lock() {
+            p.vid_on = video_enabled;
+        }
         let bridge = self.bridge.clone();
         let repaint = self.bridge.clone();
-        Mpv::spawn(&self.bridge.rt, &opts, move |ev| match ev {
+        Mpv::spawn_with_video(&self.bridge.rt, &opts, video_enabled, move |ev| match ev {
             MpvEvent::Prop(name, v) => {
                 let important = props
                     .lock()
