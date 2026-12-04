@@ -84,9 +84,9 @@ por canal.
 - **Notificaciones de Windows** a nombre de Purpura, con el avatar del canal; al pulsarla se
   abre el directo. Una sola ventana: abrir Purpura otra vez muestra la que ya está abierta.
 - **Teclas multimedia** y panel de medios de Windows (reproducir/pausa, título y canal).
-- **Ahorro de energía:** con la ventana minimizada *o tapada por otras* apaga el vídeo y deja
-  el audio. Opcional (desactivado de serie, en Ajustes → Reproducción): con batería limitar la
-  calidad a 720p60 y restaurarla al enchufar (si eliges la calidad a mano, se respeta).
+- **Ahorro de energía:** con la ventana minimizada apaga el vídeo y deja el audio. Opcional
+  (desactivado de serie, en Ajustes → Reproducción): con batería limitar la calidad a 720p60 y
+  restaurarla al enchufar (si eliges la calidad a mano, se respeta).
 - **Recordatorios:** en «Acerca de» → próximos directos, «🔔 Avisarme» te avisa cuando empiece.
 
 **Apariencia:** color de acento (violeta, azul, turquesa, verde, naranja, rosa) y modo OLED

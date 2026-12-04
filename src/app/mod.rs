@@ -1458,7 +1458,7 @@ impl App {
             chat.detector.tick(t);
         }
 
-        // Ventana minimizada o tapada: sin vídeo (el audio sigue). Con batería, hasta 720p.
+        // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
         self.power_tick(ctx);
         self.reminders_tick();
 
