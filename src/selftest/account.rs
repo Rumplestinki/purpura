@@ -27,9 +27,19 @@ pub(super) async fn run(
         r.skip("Funciones con cuenta", "no hay sesión iniciada");
         return;
     };
-    let restored = auth::restore(http, stored)
-        .await
-        .and_then(|s| s.ok_or_else(|| anyhow!("la sesión caducó: vuelve a iniciar sesión")));
+    let (restored, changed) = match auth::restore(http, stored).await {
+        auth::RestoreOutcome::Valid { session, changed } => (Ok(session), changed),
+        auth::RestoreOutcome::Invalid(reason) => (
+            Err(anyhow!(
+                "la sesión caducó: vuelve a iniciar sesión ({reason})"
+            )),
+            false,
+        ),
+        auth::RestoreOutcome::Unchecked { reason, .. } => (
+            Err(anyhow!("no se pudo comprobar la sesión: {reason}")),
+            false,
+        ),
+    };
     let Some(session) = r.check("Sesión (token válido o renovado)", restored, |s| {
         format!("{} · permisos: {}", s.login, s.scopes.join(" "))
     }) else {
@@ -37,7 +47,11 @@ pub(super) async fn run(
     };
     // Si el token se renovó, el anterior ya no sirve: se guarda como haría la app.
     let store = SessionStore::default();
-    store.set(Some(session.clone()));
+    if changed {
+        store.set(Some(session.clone()));
+    } else {
+        store.set_loaded(session.clone());
+    }
     let helix = Helix::new(http.clone(), store);
 
     r.check("Permisos concedidos", missing_scopes(&session), |later| {

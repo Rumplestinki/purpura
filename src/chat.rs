@@ -106,7 +106,7 @@ pub enum ChatEvent {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ChatCmd {
     Join(String),
     Part(String),
@@ -117,6 +117,29 @@ pub enum ChatCmd {
     },
     /// Cambia las credenciales: `None` = anónimo. Reconecta y vuelve a unirse a los canales.
     Login(Option<(String, String)>),
+}
+
+impl std::fmt::Debug for ChatCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Join(ch) => f.debug_tuple("Join").field(ch).finish(),
+            Self::Part(ch) => f.debug_tuple("Part").field(ch).finish(),
+            Self::Say {
+                channel,
+                text,
+                reply_to,
+            } => f
+                .debug_struct("Say")
+                .field("channel", channel)
+                .field("text", text)
+                .field("reply_to", reply_to)
+                .finish(),
+            Self::Login(creds) => {
+                let redacted = creds.as_ref().map(|(login, _)| (login, "<redacted>"));
+                f.debug_tuple("Login").field(&redacted).finish()
+            }
+        }
+    }
 }
 
 /// Lanza el servicio de chat. Devuelve el canal para enviarle órdenes.
@@ -553,5 +576,17 @@ mod tests {
     fn keyword_filter() {
         let words: Vec<&str> = keywords("a KEKW @x https://t.co/abc KEKW").collect();
         assert_eq!(words, vec!["KEKW", "KEKW"]);
+    }
+
+    #[test]
+    fn chat_cmd_debug_redacts_login_token() {
+        let cmd = ChatCmd::Login(Some(("usuario".into(), "oauth-secreto-999".into())));
+        let dbg = format!("{cmd:?}");
+        assert!(!dbg.contains("oauth-secreto-999"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("usuario"));
+
+        let anon = ChatCmd::Login(None);
+        assert_eq!(format!("{anon:?}"), "Login(None)");
     }
 }

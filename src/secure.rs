@@ -8,14 +8,25 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::core::PCWSTR;
 
-/// Copia el contenido de un blob devuelto por DPAPI y libera su memoria.
+/// Sobrescribe un buffer sensible con ceros evitando que el compilador elimine la escritura.
+pub fn wipe(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` es una referencia mutable válida a un `u8` dentro del slice.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Copia el contenido de un blob devuelto por DPAPI, limpia su memoria y la libera.
 fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     if blob.pbData.is_null() {
         return Vec::new();
     }
-    // SAFETY: DPAPI garantiza que `pbData` apunta a `cbData` bytes válidos que reservó con
-    // LocalAlloc; los copiamos antes de liberarlos y no volvemos a usar el puntero.
-    let data = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
+    // SAFETY: DPAPI garantiza que `pbData` apunta a `cbData` bytes válidos y mutables que
+    // reservó con LocalAlloc; los copiamos y los sobrescribimos con ceros antes de liberarlos.
+    let slice = unsafe { std::slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize) };
+    let data = slice.to_vec();
+    wipe(slice);
     // SAFETY: la memoria fue reservada por DPAPI con LocalAlloc y se libera una sola vez.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(blob.pbData.cast())));
@@ -90,5 +101,15 @@ mod tests {
     fn garbage_fails() {
         assert!(unprotect(&[1, 2, 3, 4]).is_err());
         assert!(unprotect(&[]).is_err());
+    }
+
+    #[test]
+    fn wipe_zeroes_buffer() {
+        let mut buf = b"secreto-en-memoria".to_vec();
+        wipe(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        let mut empty: [u8; 0] = [];
+        wipe(&mut empty);
     }
 }

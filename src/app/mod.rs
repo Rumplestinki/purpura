@@ -91,7 +91,7 @@ pub struct ChannelPageData {
 pub enum AuthEvent {
     Code(DeviceCode),
     Done(Result<Session, String>),
-    Restored(Option<Session>),
+    Restored(auth::RestoreOutcome),
 }
 
 /// Mensajes de las tareas en segundo plano hacia la interfaz.
@@ -560,13 +560,7 @@ impl App {
         if let Some(saved) = auth::load_session() {
             let (b, http) = (self.bridge.clone(), self.http.clone());
             self.bridge.spawn(async move {
-                let restored = match auth::restore(&http, saved).await {
-                    Ok(s) => s,
-                    Err(err) => {
-                        log::warn!("no se pudo restaurar la sesión: {err:#}");
-                        None
-                    }
-                };
+                let restored = auth::restore(&http, saved).await;
                 b.send(Event::Auth(AuthEvent::Restored(restored)));
             });
         } else {
@@ -1165,14 +1159,25 @@ impl App {
                 }
             }
             AuthEvent::Done(Err(e)) => self.login_state = LoginState::Failed(e),
-            AuthEvent::Restored(session) => {
+            AuthEvent::Restored(outcome) => {
                 self.session_checked = true;
-                match session {
-                    Some(s) => {
-                        log::info!("sesión restaurada: {}", s.login);
-                        self.store.set(Some(s));
+                match outcome {
+                    auth::RestoreOutcome::Valid { session, changed } => {
+                        log::info!("sesión restaurada: {}", session.login);
+                        if changed {
+                            self.store.set(Some(session));
+                        } else {
+                            self.store.set_loaded(session);
+                        }
                     }
-                    None => {
+                    auth::RestoreOutcome::Unchecked { session, reason } => {
+                        log::warn!(
+                            "no se pudo comprobar la sesión al arrancar ({reason}); se conserva la guardada"
+                        );
+                        self.store.set_loaded(session);
+                    }
+                    auth::RestoreOutcome::Invalid(reason) => {
+                        log::warn!("sesión guardada rechazada por Twitch: {reason}");
                         auth::delete_session();
                         self.notice("La sesión guardada caducó; vuelve a iniciar sesión.");
                     }

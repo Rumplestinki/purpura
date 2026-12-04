@@ -3,6 +3,8 @@
 //! No hace falta ningún secreto: el usuario registra una aplicación pública en
 //! dev.twitch.tv y pega aquí su Client ID. Los tokens se guardan cifrados con DPAPI.
 
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -25,7 +27,7 @@ pub const LATER_SCOPES: &[&str] = &[
 
 const ID_BASE: &str = "https://id.twitch.tv/oauth2";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub client_id: String,
     pub access_token: String,
@@ -35,40 +37,138 @@ pub struct Session {
     pub scopes: Vec<String>,
 }
 
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("client_id", &self.client_id)
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("login", &self.login)
+            .field("user_id", &self.user_id)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+enum Persist {
+    Default,
+    #[cfg(test)]
+    Memory,
+    #[cfg(test)]
+    Path(PathBuf),
+}
+
 /// Sesión compartida entre la interfaz y las tareas de red. `version` cambia cada vez que
 /// el token cambia (inicio de sesión, renovación o cierre), para que el chat se reconecte.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<RwLock<Option<Session>>>,
     version: Arc<AtomicU64>,
+    persist: Persist,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(None)),
+            version: Arc::new(AtomicU64::new(0)),
+            persist: Persist::Default,
+        }
+    }
 }
 
 impl SessionStore {
+    #[cfg(test)]
+    pub(crate) fn in_memory(session: Option<Session>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(session)),
+            version: Arc::new(AtomicU64::new(0)),
+            persist: Persist::Memory,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_path(path: PathBuf, session: Option<Session>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(session)),
+            version: Arc::new(AtomicU64::new(0)),
+            persist: Persist::Path(path),
+        }
+    }
+
     pub fn get(&self) -> Option<Session> {
         self.inner.read().ok().and_then(|g| g.clone())
     }
 
+    /// Devuelve la sesión actual junto con su número de versión de forma coherente.
+    pub fn snapshot(&self) -> (Option<Session>, u64) {
+        let guard = self.inner.read().ok();
+        let session = guard.as_ref().and_then(|g| (*g).clone());
+        let version = self.version.load(Ordering::SeqCst);
+        (session, version)
+    }
+
+    /// Actualiza la sesión en memoria y en disco solo si ha cambiado respecto a la actual.
     pub fn set(&self, session: Option<Session>) {
-        if let Ok(mut guard) = self.inner.write() {
-            *guard = session.clone();
+        if !self.replace_in_memory(session.clone()) {
+            return;
         }
-        self.version.fetch_add(1, Ordering::SeqCst);
-        match session {
-            Some(s) => {
-                if let Err(err) = save_session(&s) {
-                    log::warn!("no se pudo guardar la sesión: {err:#}");
-                }
-            }
-            None => delete_session(),
-        }
+        self.sync_disk(session.as_ref());
+    }
+
+    /// Carga en memoria una sesión ya persistida en disco sin reescribir `session.bin`.
+    pub fn set_loaded(&self, session: Session) {
+        self.replace_in_memory(Some(session));
     }
 
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)
     }
+
+    fn replace_in_memory(&self, session: Option<Session>) -> bool {
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
+        };
+        if *guard == session {
+            return false;
+        }
+        *guard = session;
+        self.version.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    fn sync_disk(&self, session: Option<&Session>) {
+        match &self.persist {
+            Persist::Default => match session {
+                Some(s) => {
+                    if let Err(err) = save_session(s) {
+                        log::warn!("no se pudo guardar la sesión: {err:#}");
+                    }
+                }
+                None => delete_session(),
+            },
+            #[cfg(test)]
+            Persist::Memory => {}
+            #[cfg(test)]
+            Persist::Path(path) => match session {
+                Some(s) => {
+                    if let Err(err) = save_session_to(path, s) {
+                        log::warn!("no se pudo guardar la sesión: {err:#}");
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
+            },
+        }
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -77,10 +177,102 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     pub refresh_token: Option<String>,
+}
+
+impl fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Clasificación de un error OAuth contra `id.twitch.tv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthErrorKind {
+    /// Rechazo OAuth confirmado (HTTP 400 o 401): la sesión o el token ya no sirven.
+    Invalid,
+    /// Fallo temporal o de red (timeout, sin conexión, 429, 5xx…): no se puede confirmar
+    /// que la sesión haya caducado.
+    Unchecked,
+}
+
+/// Clasifica un fallo al consultar `id.twitch.tv`: `Some(status)` si hubo respuesta HTTP
+/// no exitosa, o `None` en fallos de red/timeout antes de recibir código HTTP.
+pub fn classify_oauth_status(status: Option<reqwest::StatusCode>) -> AuthErrorKind {
+    match status {
+        Some(reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED) => {
+            AuthErrorKind::Invalid
+        }
+        _ => AuthErrorKind::Unchecked,
+    }
+}
+
+/// Error devuelto por `validate` y `refresh` que conserva si fue rechazo OAuth confirmado.
+#[derive(Debug)]
+pub struct AuthError {
+    pub kind: AuthErrorKind,
+    pub message: String,
+}
+
+impl AuthError {
+    pub fn new(kind: AuthErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.kind == AuthErrorKind::Invalid
+    }
+
+    fn from_status(status: reqwest::StatusCode, message: String) -> Self {
+        Self::new(classify_oauth_status(Some(status)), message)
+    }
+
+    fn unchecked(message: impl Into<String>) -> Self {
+        Self::new(classify_oauth_status(None), message)
+    }
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// Resultado de comprobar la sesión guardada al arrancar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// La sesión sirve (validada o renovada). `changed` indica si difiere de la guardada.
+    Valid { session: Session, changed: bool },
+    /// Twitch rechazó la sesión de forma confirmada (400/401 o 401 sin refresh token).
+    Invalid(String),
+    /// No se pudo comprobar (red, timeout, 429 o 5xx): se conserva la sesión guardada.
+    Unchecked { session: Session, reason: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,7 +385,7 @@ pub async fn refresh(
     http: &reqwest::Client,
     client_id: &str,
     refresh_token: &str,
-) -> anyhow::Result<TokenResponse> {
+) -> Result<TokenResponse, AuthError> {
     let resp = http
         .post(format!("{ID_BASE}/token"))
         .form(&[
@@ -203,37 +395,39 @@ pub async fn refresh(
         ])
         .send()
         .await
-        .context("no se pudo renovar el token")?;
-    if !resp.status().is_success() {
-        bail!(
-            "no se pudo renovar la sesión ({})",
-            error_message(resp).await
-        );
+        .map_err(|err| AuthError::unchecked(format!("no se pudo renovar el token: {err}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = error_message(resp).await;
+        return Err(AuthError::from_status(
+            status,
+            format!("no se pudo renovar la sesión ({msg})"),
+        ));
     }
     resp.json()
         .await
-        .context("respuesta de renovación inválida")
+        .map_err(|err| AuthError::unchecked(format!("respuesta de renovación inválida: {err}")))
 }
 
-/// Valida un token. `Ok(None)` significa que el token ya no es válido.
-pub async fn validate(http: &reqwest::Client, token: &str) -> anyhow::Result<Option<Validation>> {
+/// Valida un token. Distingue rechazo OAuth (400/401) de fallos temporales/de red.
+pub async fn validate(http: &reqwest::Client, token: &str) -> Result<Validation, AuthError> {
     let resp = http
         .get(format!("{ID_BASE}/validate"))
         .header("Authorization", format!("OAuth {token}"))
         .send()
         .await
-        .context("no se pudo validar el token")?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Ok(None);
+        .map_err(|err| AuthError::unchecked(format!("no se pudo validar el token: {err}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = error_message(resp).await;
+        return Err(AuthError::from_status(
+            status,
+            format!("validación fallida ({msg})"),
+        ));
     }
-    if !resp.status().is_success() {
-        bail!("validación fallida ({})", error_message(resp).await);
-    }
-    Ok(Some(
-        resp.json()
-            .await
-            .context("respuesta de validación inválida")?,
-    ))
+    resp.json()
+        .await
+        .map_err(|err| AuthError::unchecked(format!("respuesta de validación inválida: {err}")))
 }
 
 pub async fn revoke(http: &reqwest::Client, client_id: &str, token: &str) {
@@ -250,9 +444,7 @@ pub async fn session_from_tokens(
     client_id: &str,
     tokens: TokenResponse,
 ) -> anyhow::Result<Session> {
-    let info = validate(http, &tokens.access_token)
-        .await?
-        .context("Twitch devolvió un token que no es válido")?;
+    let info = validate(http, &tokens.access_token).await?;
     Ok(Session {
         client_id: client_id.trim().to_string(),
         access_token: tokens.access_token,
@@ -264,45 +456,108 @@ pub async fn session_from_tokens(
 }
 
 /// Comprueba la sesión guardada al arrancar y la renueva si hace falta.
-pub async fn restore(http: &reqwest::Client, stored: Session) -> anyhow::Result<Option<Session>> {
-    if let Some(info) = validate(http, &stored.access_token).await? {
-        return Ok(Some(Session {
-            login: info.login,
-            user_id: info.user_id,
-            scopes: info.scopes,
-            ..stored
-        }));
-    }
-    let Some(refresh_token) = stored.refresh_token.as_deref() else {
-        return Ok(None);
-    };
-    match refresh(http, &stored.client_id, refresh_token).await {
-        Ok(tokens) => Ok(Some(
-            session_from_tokens(http, &stored.client_id, tokens).await?,
-        )),
+pub async fn restore(http: &reqwest::Client, stored: Session) -> RestoreOutcome {
+    match validate(http, &stored.access_token).await {
+        Ok(info) => {
+            let updated = Session {
+                login: info.login,
+                user_id: info.user_id,
+                scopes: info.scopes,
+                ..stored.clone()
+            };
+            let changed = updated != stored;
+            RestoreOutcome::Valid {
+                session: updated,
+                changed,
+            }
+        }
+        Err(err) if !err.is_invalid() => RestoreOutcome::Unchecked {
+            session: stored,
+            reason: err.to_string(),
+        },
         Err(err) => {
-            log::warn!("no se pudo renovar la sesión guardada: {err:#}");
-            Ok(None)
+            let Some(refresh_token) = stored.refresh_token.as_deref() else {
+                return RestoreOutcome::Invalid(err.to_string());
+            };
+            match refresh(http, &stored.client_id, refresh_token).await {
+                Ok(tokens) => match validate(http, &tokens.access_token).await {
+                    Ok(info) => {
+                        let refreshed = Session {
+                            client_id: stored.client_id.clone(),
+                            access_token: tokens.access_token,
+                            refresh_token: tokens.refresh_token.or(stored.refresh_token.clone()),
+                            login: info.login,
+                            user_id: info.user_id,
+                            scopes: info.scopes,
+                        };
+                        let changed = refreshed != stored;
+                        RestoreOutcome::Valid {
+                            session: refreshed,
+                            changed,
+                        }
+                    }
+                    Err(val_err) if val_err.is_invalid() => {
+                        RestoreOutcome::Invalid(val_err.to_string())
+                    }
+                    Err(val_err) => {
+                        log::warn!(
+                            "token renovado al arrancar, pero falló /validate ({val_err}); se conserva el nuevo token"
+                        );
+                        let refreshed = Session {
+                            access_token: tokens.access_token,
+                            refresh_token: tokens.refresh_token.or(stored.refresh_token.clone()),
+                            ..stored.clone()
+                        };
+                        let changed = refreshed != stored;
+                        RestoreOutcome::Valid {
+                            session: refreshed,
+                            changed,
+                        }
+                    }
+                },
+                Err(ref_err) if ref_err.is_invalid() => {
+                    RestoreOutcome::Invalid(ref_err.to_string())
+                }
+                Err(ref_err) => RestoreOutcome::Unchecked {
+                    session: stored,
+                    reason: ref_err.to_string(),
+                },
+            }
         }
     }
 }
 
-fn session_path() -> std::path::PathBuf {
+fn session_path() -> PathBuf {
     crate::paths::data_dir().join("session.bin")
 }
 
+fn save_session_to(path: &Path, session: &Session) -> anyhow::Result<()> {
+    let mut json = serde_json::to_vec(session)?;
+    let enc = crate::secure::protect(&json);
+    crate::secure::wipe(&mut json);
+    let enc = enc?;
+    let tmp = path.with_extension("bin.tmp");
+    std::fs::write(&tmp, enc).with_context(|| format!("escribir {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("reemplazar {}", path.display()))?;
+    Ok(())
+}
+
+fn load_session_from(path: &Path) -> Option<Session> {
+    let enc = std::fs::read(path).ok()?;
+    let mut plain = crate::secure::unprotect(&enc)
+        .map_err(|err| log::warn!("sesión guardada ilegible: {err:#}"))
+        .ok()?;
+    let session = serde_json::from_slice(&plain).ok();
+    crate::secure::wipe(&mut plain);
+    session
+}
+
 pub fn save_session(session: &Session) -> anyhow::Result<()> {
-    let json = serde_json::to_vec(session)?;
-    let enc = crate::secure::protect(&json)?;
-    std::fs::write(session_path(), enc).context("escribir session.bin")
+    save_session_to(&session_path(), session)
 }
 
 pub fn load_session() -> Option<Session> {
-    let enc = std::fs::read(session_path()).ok()?;
-    let plain = crate::secure::unprotect(&enc)
-        .map_err(|err| log::warn!("sesión guardada ilegible: {err:#}"))
-        .ok()?;
-    serde_json::from_slice(&plain).ok()
+    load_session_from(&session_path())
 }
 
 pub fn delete_session() {
@@ -311,7 +566,32 @@ pub fn delete_session() {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_client_id;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use reqwest::StatusCode;
+
+    use super::*;
+
+    fn sample_session(access: &str, refresh: Option<&str>) -> Session {
+        Session {
+            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            access_token: access.into(),
+            refresh_token: refresh.map(str::to_string),
+            login: "tester".into(),
+            user_id: "42".into(),
+            scopes: vec!["chat:read".into()],
+        }
+    }
+
+    fn temp_session_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "purpura-test-{label}-{}-{nanos}.bin",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn accepts_pasted_client_id_with_noise() {
@@ -327,5 +607,124 @@ mod tests {
         assert!(clean_client_id("Client ID: gp762nuuoqcoxypju8c569th9wz7q5").is_err());
         assert!(clean_client_id("abc").is_err());
         assert!(clean_client_id("https://dev.twitch.tv/console/apps").is_err());
+    }
+
+    #[test]
+    fn classify_oauth_status_distinguishes_invalid_and_unchecked() {
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::BAD_REQUEST)),
+            AuthErrorKind::Invalid
+        );
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::UNAUTHORIZED)),
+            AuthErrorKind::Invalid
+        );
+
+        // Error de red / timeout (sin código HTTP), limitación de tasa y errores 5xx.
+        assert_eq!(classify_oauth_status(None), AuthErrorKind::Unchecked);
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::TOO_MANY_REQUESTS)),
+            AuthErrorKind::Unchecked
+        );
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::INTERNAL_SERVER_ERROR)),
+            AuthErrorKind::Unchecked
+        );
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::BAD_GATEWAY)),
+            AuthErrorKind::Unchecked
+        );
+        assert_eq!(
+            classify_oauth_status(Some(StatusCode::SERVICE_UNAVAILABLE)),
+            AuthErrorKind::Unchecked
+        );
+    }
+
+    #[test]
+    fn debug_redacts_tokens() {
+        let session = sample_session("secret-access-token-123", Some("secret-refresh-token-456"));
+        let session_dbg = format!("{session:?}");
+        assert!(!session_dbg.contains("secret-access-token-123"));
+        assert!(!session_dbg.contains("secret-refresh-token-456"));
+        assert!(session_dbg.contains("<redacted>"));
+
+        let tokens = TokenResponse {
+            access_token: "tok-access-xyz".into(),
+            refresh_token: Some("tok-refresh-abc".into()),
+        };
+        let tokens_dbg = format!("{tokens:?}");
+        assert!(!tokens_dbg.contains("tok-access-xyz"));
+        assert!(!tokens_dbg.contains("tok-refresh-abc"));
+        assert!(tokens_dbg.contains("<redacted>"));
+
+        let device = DeviceCode {
+            device_code: "secret-device-code-789".into(),
+            user_code: "ABCD-EFGH".into(),
+            verification_uri: "https://www.twitch.tv/activate".into(),
+            expires_in: 1800,
+            interval: 5,
+        };
+        let device_dbg = format!("{device:?}");
+        assert!(!device_dbg.contains("secret-device-code-789"));
+        assert!(device_dbg.contains("<redacted>"));
+        assert!(device_dbg.contains("ABCD-EFGH"));
+    }
+
+    #[test]
+    fn save_and_load_session_atomic_roundtrip() {
+        let path = temp_session_path("atomic");
+        let tmp = path.with_extension("bin.tmp");
+        let session = sample_session("access-atomic", Some("refresh-atomic"));
+
+        save_session_to(&path, &session).expect("guardar sesión en temporal");
+        assert!(path.exists());
+        assert!(
+            !tmp.exists(),
+            "el temporal debe renombrarse, no quedar suelto"
+        );
+
+        let loaded = load_session_from(&path).expect("cargar sesión");
+        assert_eq!(loaded, session);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn session_store_skips_redundant_writes_and_set_loaded_does_not_write() {
+        let path = temp_session_path("store");
+        let s1 = sample_session("tok-1", Some("ref-1"));
+        let s2 = sample_session("tok-2", Some("ref-2"));
+        let store = SessionStore::with_path(path.clone(), None);
+
+        // `set_loaded` actualiza memoria y versión sin escribir a disco.
+        store.set_loaded(s1.clone());
+        assert_eq!(store.version(), 1);
+        assert_eq!(store.get().as_ref(), Some(&s1));
+        assert!(!path.exists());
+
+        // `set` con la misma sesión no incrementa versión ni escribe en disco.
+        store.set(Some(s1.clone()));
+        assert_eq!(store.version(), 1);
+        assert!(!path.exists());
+
+        // `set` con una sesión distinta sí escribe y sube la versión.
+        store.set(Some(s2.clone()));
+        assert_eq!(store.version(), 2);
+        assert!(path.exists());
+
+        // Repetir `set` con `s2` no sube versión.
+        store.set(Some(s2));
+        assert_eq!(store.version(), 2);
+
+        // `set(None)` borra el archivo y sube la versión; repetir `set(None)` no hace nada.
+        store.set(None);
+        assert_eq!(store.version(), 3);
+        assert!(!path.exists());
+        store.set(None);
+        assert_eq!(store.version(), 3);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
     }
 }
