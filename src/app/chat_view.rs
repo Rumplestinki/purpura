@@ -2,8 +2,9 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::chat_store::ChannelChat;
 use super::moderation::{ChatCommand, Moderation, PendingKind, normalize_me, parse_command};
-use super::{App, ChannelChat, ChatTab, UserCard, layout, style, widgets};
+use super::{App, ChatTab, UserCard, layout, style, widgets};
 use crate::chat::{ChatCmd, ChatLine, LineKind, Token};
 use crate::images::ImgKind;
 
@@ -577,7 +578,7 @@ impl App {
                 historical: false,
             };
             chat.lines.push_back(line);
-            while chat.lines.len() > super::MAX_CHAT_LINES {
+            while chat.lines.len() > super::chat_store::MAX_CHAT_LINES {
                 chat.lines.pop_front();
             }
         }

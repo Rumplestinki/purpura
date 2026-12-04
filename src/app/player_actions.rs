@@ -1,0 +1,331 @@
+//! Acciones de control del reproductor (gestos, atajos, volumen, saltos, clips) y colocación de ventanas.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use serde_json::json;
+
+use super::mosaic::TileAction;
+use super::tile::{PlayerEv, Source, Tile, TileStatus};
+use super::{App, Event, Page};
+use crate::win;
+
+/// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
+/// Windows, para que un doble clic sólo cambie la pantalla completa.
+fn click_delay() -> Duration {
+    win::double_click_time() + Duration::from_millis(30)
+}
+
+impl App {
+    // ------------------------------------------------------------ acciones
+
+    /// Ratón sobre el vídeo: clic pausa o reanuda (o enfoca otro directo del mosaico), doble
+    /// clic cambia la pantalla completa, clic derecho pausa y la rueda cambia el volumen.
+    pub(super) fn video_gesture(&mut self, idx: usize, g: win::VideoMouse, ctx: &egui::Context) {
+        use win::VideoMouse;
+        match g {
+            VideoMouse::Click => {
+                // Si el primer clic recargó el vídeo (al darle el foco sube de calidad), el
+                // segundo ya no llega como doble clic: se reconoce aquí por el tiempo.
+                let id = self.tiles.get(idx).map(|t| t.id);
+                if let (Some(id), Some((last, at))) = (id, self.last_click)
+                    && id == last
+                    && at.elapsed() <= win::double_click_time()
+                {
+                    return self.video_gesture(idx, VideoMouse::DoubleClick, ctx);
+                }
+                self.last_click = id.map(|id| (id, Instant::now()));
+                if let Some(main) = self.main_hwnd {
+                    win::reclaim_focus(main);
+                }
+                // egui no ve este clic (es de la ventana del vídeo): soltar el foco del cuadro
+                // del chat, para que los atajos vuelvan a funcionar, y cerrar los menús.
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                egui::Popup::close_all(ctx);
+                let was_focused = idx == self.focused;
+                self.focus_tile(idx);
+                if self.page != Page::Watch && self.pip.is_none() {
+                    self.navigate(Page::Watch);
+                } else if was_focused && !self.just_double_clicked() {
+                    // Pausa o reanuda, pero no al momento: si llega el segundo clic de un doble
+                    // clic (pantalla completa), no se pausa.
+                    if let Some(t) = self.tiles.get(idx) {
+                        self.pending_click = Some((t.id, Instant::now()));
+                        ctx.request_repaint_after(click_delay());
+                    }
+                }
+            }
+            VideoMouse::DoubleClick => {
+                self.last_click = None;
+                self.pending_click = None;
+                self.last_dblclick = Some(Instant::now());
+                if self.tiles.len() > 1 {
+                    // En el mosaico: ver ese solo en grande, o volver a verlos todos.
+                    if self.solo_idx().is_some() {
+                        self.back_to_mosaic();
+                    } else {
+                        self.show_only(idx);
+                    }
+                } else {
+                    self.toggle_fullscreen(ctx);
+                }
+            }
+            // En el mosaico: ponerlo en principal (arriba y más grande); en el principal,
+            // alterna con la cuadrícula. Fuera del mosaico, pausa.
+            VideoMouse::RightClick if self.tiles.len() > 1 && self.solo_idx().is_none() => {
+                egui::Popup::close_all(ctx);
+                self.tile_action(idx, TileAction::Feature);
+            }
+            VideoMouse::RightClick => self.player_key(Some(idx), "space", ctx),
+            // El volumen es el del directo con sonido: en el mosaico, girar sobre otro no lo
+            // activa (sonarían dos a la vez).
+            VideoMouse::Wheel(steps) => {
+                let target = if self.audible(idx) { idx } else { self.focused };
+                self.change_volume(target, 5.0 * f64::from(steps));
+            }
+        }
+    }
+
+    fn just_double_clicked(&self) -> bool {
+        self.last_dblclick
+            .is_some_and(|t| t.elapsed() < click_delay())
+    }
+
+    /// Clic en el vídeo: pasado el tiempo de doble clic sin que llegue el segundo, pausa o
+    /// reanuda.
+    pub(super) fn click_tick(&mut self, ctx: &egui::Context) {
+        let Some((id, at)) = self.pending_click else {
+            return;
+        };
+        let left = click_delay().saturating_sub(at.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.pending_click = None;
+        // Por identificador: en ese rato el directo pudo cambiar de sitio o cerrarse.
+        if let Some(idx) = self.tiles.iter().position(|t| t.id == id) {
+            self.player_key(Some(idx), "space", ctx);
+        }
+    }
+
+    fn change_volume(&mut self, idx: usize, delta: f64) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        let v = (t.props().volume + delta).clamp(0.0, 130.0);
+        self.set_volume(idx, v);
+    }
+
+    /// Velocidad de reproducción (sólo vídeos y clips: un directo no puede adelantarse).
+    pub(super) fn set_speed(&mut self, idx: usize, speed: f64) {
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
+        if matches!(t.source, Some(Source::Live { .. })) {
+            return;
+        }
+        t.speed = speed;
+        if let Some(m) = t.mpv() {
+            m.set("speed", speed);
+        }
+    }
+
+    pub(super) fn set_volume(&mut self, idx: usize, v: f64) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        if let Some(m) = t.mpv() {
+            m.set("volume", v);
+            m.set("mute", false);
+            m.show_text(&format!("Volumen {v:.0}%"));
+        }
+        if let Ok(mut p) = t.props.lock() {
+            p.volume = v;
+        }
+        let login = t.live_login().map(str::to_string);
+        // El volumen por defecto es el del directo principal.
+        if idx == self.focused {
+            self.cfg.volume = v;
+        }
+        if let Some(l) = login {
+            let open: Vec<String> = self
+                .tiles
+                .iter()
+                .filter_map(|tile| tile.live_login().map(str::to_string))
+                .collect();
+            let open_refs: Vec<&str> = open.iter().map(String::as_str).collect();
+            self.cfg.set_channel_volume(l, v, &open_refs);
+        }
+        self.mark_dirty();
+    }
+
+    pub fn player_key(&mut self, idx: Option<usize>, key: &str, ctx: &egui::Context) {
+        let idx = idx.unwrap_or(self.focused);
+        match key {
+            "f" => return self.toggle_fullscreen(ctx),
+            "p" => return self.toggle_pip(ctx),
+            "t" => return self.toggle_theater(),
+            "h" => return self.toggle_chat(),
+            "a" => return self.toggle_listen(idx),
+            "i" => return self.toggle_about(),
+            "esc" => {
+                if self.fullscreen {
+                    self.toggle_fullscreen(ctx);
+                } else if self.pip.is_some() {
+                    self.toggle_pip(ctx);
+                } else if self.solo_idx().is_some() {
+                    self.back_to_mosaic();
+                } else if self.theater_active() {
+                    self.toggle_theater();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(t) = self.tiles.get(idx) else { return };
+        let Some(m) = t.mpv() else { return };
+        match key {
+            "space" => m.command(json!(["cycle", "pause"])),
+            "m" => m.command(json!(["cycle", "mute"])),
+            "left" => self.seek_relative(idx, -10.0),
+            "right" => self.seek_relative(idx, 10.0),
+            "up" => self.change_volume(idx, 5.0),
+            "down" => self.change_volume(idx, -5.0),
+            "c" => self.save_clip(idx, None),
+            "l" => self.go_live(idx),
+            _ => {}
+        }
+    }
+
+    pub fn seek_relative(&mut self, idx: usize, secs: f64) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        let p = t.props();
+        if let (Some(m), Some(pos)) = (t.mpv(), p.time_pos) {
+            let mut target = pos + secs;
+            if let Some((s, e)) = p
+                .cache
+                .filter(|_| matches!(t.source, Some(Source::Live { .. })))
+            {
+                target = target.clamp(s + 0.5, (e - 1.0).max(s + 0.5));
+            }
+            m.command(json!(["seek", target, "absolute"]));
+        }
+    }
+
+    pub fn seek_absolute(&mut self, idx: usize, target: f64) {
+        if let Some(m) = self.tiles.get(idx).and_then(|t| t.mpv()) {
+            m.command(json!(["seek", target, "absolute"]));
+        }
+    }
+
+    pub fn go_live(&mut self, idx: usize) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        if let (Some(m), Some((_, end))) = (t.mpv(), t.props().cache) {
+            m.command(json!(["seek", (end - 1.5).max(0.0), "absolute"]));
+            m.set("pause", false);
+        }
+    }
+
+    /// Guarda un clip local desde la caché: los últimos N segundos, o alrededor de `around`.
+    pub fn save_clip(&mut self, idx: usize, around: Option<f64>) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        let p = t.props();
+        let Some((cs, ce)) = p.cache else {
+            self.notice("Todavía no hay vídeo suficiente en el búfer.");
+            return;
+        };
+        let Some(handle) = t.mpv().map(|m| m.handle()) else {
+            return;
+        };
+        let len = self.cfg.clip_seconds as f64;
+        let (start, end) = match around {
+            Some(at) => ((at - len * 0.6).max(cs), (at + len * 0.4).min(ce)),
+            None => {
+                let end = p.time_pos.map(|x| (x + 2.0).min(ce)).unwrap_or(ce);
+                ((end - len).max(cs), end)
+            }
+        };
+        if end - start < 2.0 {
+            self.notice("Ese momento ya no está en el búfer.");
+            return;
+        }
+        let dir = self.cfg.clips_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notice(format!("No se pudo crear {}: {e}", dir.display()));
+            return;
+        }
+        let name = t
+            .source
+            .as_ref()
+            .map(|s| s.login().to_string())
+            .unwrap_or_else(|| "clip".into());
+        let path = dir.join(format!(
+            "{name}_{}.ts",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let (b, id) = (self.bridge.clone(), t.id);
+        self.bridge.spawn(async move {
+            let result = handle
+                .request(json!([
+                    "dump-cache",
+                    start,
+                    end,
+                    path.display().to_string()
+                ]))
+                .await
+                .map(|_| path)
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::Player {
+                tile: id,
+                ev: PlayerEv::ClipSaved(result),
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ colocación de ventanas
+
+    pub(super) fn begin_placement(&mut self) {
+        for t in &mut self.tiles {
+            t.placed = false;
+        }
+    }
+
+    pub(super) fn place(&mut self, idx: usize, rect: egui::Rect, ppp: f32) {
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
+        let r = super::mosaic::pixel_rect(rect, ppp);
+        if t.hidden || t.last_rect != Some(r) {
+            win::place(t.host, r);
+            t.last_rect = Some(r);
+            t.hidden = false;
+        }
+        t.placed = true;
+    }
+
+    pub(super) fn end_placement(&mut self) {
+        for t in &mut self.tiles {
+            if !t.placed && !t.hidden {
+                win::hide(t.host);
+                t.hidden = true;
+            }
+        }
+    }
+
+    /// ¿Debe verse la ventana de mpv? Sólo cuando hay imagen; si no, se dibuja el estado con egui.
+    pub(super) fn shows_video(t: &Tile) -> bool {
+        t.status == TileStatus::Playing && t.props().video.is_some() && t.props().vid_on
+    }
+
+    pub(super) fn place_tiles_for_mini(&mut self) {
+        self.begin_placement();
+        if let (Some(rect), Some(t)) = (self.mini_rect(), self.tiles.get(self.focused))
+            && Self::shows_video(t)
+        {
+            let ppp = self.bridge.ctx.pixels_per_point();
+            self.place(self.focused, rect, ppp);
+        }
+        self.end_placement();
+    }
+}

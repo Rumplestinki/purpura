@@ -6,7 +6,8 @@
 use eframe::egui::{self, RichText};
 use serde_json::json;
 
-use super::{App, ChannelChat, ChatTab, Event, UserCard, style, widgets};
+use super::chat_store::ChannelChat;
+use super::{App, ChatTab, Event, UserCard, style, widgets};
 
 /// Acción de moderación sobre el canal de un chat.
 #[derive(Debug, Clone, PartialEq)]

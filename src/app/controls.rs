@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
-use super::player::{Props, Source, TileStatus};
+use super::tile::{Props, Source, TileStatus};
 use super::{App, Page, layout, modes, mosaic, style, widgets};
 
 /// Acción diferida: se ejecuta después de dibujar, cuando ya no hay préstamos de la interfaz.

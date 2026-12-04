@@ -96,12 +96,12 @@ pub fn map_event(e: &MediaControlEvent) -> Option<MediaCmd> {
 }
 
 fn build_now_playing(
-    source: Option<&super::player::Source>,
+    source: Option<&super::tile::Source>,
     paused: bool,
     stream_info: &std::collections::HashMap<String, crate::helix::Stream>,
     avatars: &std::collections::HashMap<String, String>,
 ) -> NowPlaying {
-    let login = source.map_or("—", super::player::Source::login);
+    let login = source.map_or("—", super::tile::Source::login);
     let key = login.to_lowercase();
     let info = stream_info.get(&key);
     let artist = info
@@ -109,8 +109,8 @@ fn build_now_playing(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| login.to_string());
     let title = match source {
-        Some(super::player::Source::Vod { title, .. })
-        | Some(super::player::Source::Clip { title, .. }) => title.clone(),
+        Some(super::tile::Source::Vod { title, .. })
+        | Some(super::tile::Source::Clip { title, .. }) => title.clone(),
         _ => info.map(|s| s.title.clone()).unwrap_or_default(),
     };
     NowPlaying {
@@ -205,7 +205,7 @@ mod tests {
         avatars.insert("xqc".to_string(), "https://cdn.example/xqc.png".into());
 
         // VOD con canal presente en stream_info y avatars.
-        let vod = super::super::player::Source::Vod {
+        let vod = super::super::tile::Source::Vod {
             id: "999".into(),
             login: "Ibai".into(),
             title: "Resumen del torneo".into(),
@@ -217,7 +217,7 @@ mod tests {
         assert!(np_vod.playing);
 
         // Clip cuyo canal no está en directo (sin stream_info): usa el login, no el título.
-        let clip = super::super::player::Source::Clip {
+        let clip = super::super::tile::Source::Clip {
             url: "https://clips.twitch.tv/ejemplo".into(),
             login: "xQc".into(),
             title: "Jugada imposible".into(),

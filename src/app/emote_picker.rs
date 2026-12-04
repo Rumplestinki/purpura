@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Sense};
 
-use super::{App, ChannelChat, style, widgets};
+use super::chat_store::ChannelChat;
+use super::{App, style, widgets};
 use crate::emotes::{self, EmoteMap};
 use crate::helix::TwitchEmote;
 use crate::images::ImgKind;

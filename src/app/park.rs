@@ -4,7 +4,7 @@
 
 use super::App;
 use super::modes::AUDIO_ONLY;
-use super::player::Source;
+use super::tile::Source;
 
 /// Lo que se cambió al ocultar la ventana, para deshacerlo al mostrarla (por identificador:
 /// mientras tanto pueden cerrarse o cambiar de sitio).
