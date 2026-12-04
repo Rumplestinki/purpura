@@ -79,6 +79,11 @@ fn main() {
     // Una sola Purpura: si ya hay otra (quizá en la bandeja), se le pide que se muestre.
     if desktop::another_instance_running() {
         log::info!("ya hay una Purpura abierta: se muestra esa");
+        if let Some(ch) = channel.as_deref()
+            && let Err(e) = desktop::write_pending_channel(ch)
+        {
+            log::warn!("no se pudo pasar --channel a la instancia abierta: {e:#}");
+        }
         if let Err(e) = desktop::wake_other_instance() {
             log::warn!("{e:#}");
         }

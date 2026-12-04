@@ -42,7 +42,7 @@ use crate::helix::{self, Helix};
 use crate::images::ImageCache;
 use crate::win::RawHwnd;
 
-pub use player::{PlayerEv, Tile};
+pub use player::{PlayerEv, Tile, parse_channel};
 
 /// Clave (conjunto, versión) -> (url de la imagen, título).
 pub type BadgeMap = HashMap<(String, String), (String, String)>;
@@ -1996,6 +1996,17 @@ impl App {
         self.last_save = Instant::now();
         if let Err(e) = self.cfg.save() {
             log::warn!("no se pudo guardar la configuración: {e:#}");
+        }
+    }
+
+    /// Encola uno o varios canales separados por comas en el flujo de `pending_channel`.
+    pub(super) fn enqueue_pending_channels(&mut self, channels: String) {
+        match &mut self.pending_channel {
+            Some(existing) if !existing.is_empty() => {
+                existing.push(',');
+                existing.push_str(&channels);
+            }
+            slot => *slot = Some(channels),
         }
     }
 

@@ -58,7 +58,13 @@ impl App {
 
     pub(super) fn handle_desktop(&mut self, cmd: DesktopCmd) {
         match cmd {
-            DesktopCmd::Show => self.pending_show = true,
+            DesktopCmd::Show => {
+                self.pending_show = true;
+                if let Some(channels) = crate::desktop::take_pending_channel() {
+                    log::info!("canal recibido de otra instancia: {channels}");
+                    self.enqueue_pending_channels(channels);
+                }
+            }
             DesktopCmd::Quit => self.pending_quit = true,
             DesktopCmd::OpenLive(login) => {
                 self.pending_show = true;
