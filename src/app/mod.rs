@@ -18,6 +18,7 @@ mod modes;
 mod mosaic;
 mod park;
 mod player;
+mod player_events;
 mod power;
 mod rail;
 mod session;
