@@ -308,12 +308,12 @@ impl App {
                     .map(style::readable)
                     .unwrap_or_else(|| style::name_color(&line.login));
                 let name = ui.add(
-                    egui::Label::new(
-                        RichText::new(&line.display)
-                            .color(color)
-                            .family(style::bold())
-                            .size(font),
-                    )
+                    egui::Label::new(author_label_job(
+                        &line.display,
+                        color,
+                        font,
+                        line.kind != LineKind::Action,
+                    ))
                     .sense(Sense::click()),
                 );
                 if name.clicked() {
@@ -357,9 +357,6 @@ impl App {
                         }
                     }
                 });
-                if line.kind != LineKind::Action {
-                    ui.label(RichText::new(":").size(font));
-                }
                 if line.deleted {
                     ui.label(widgets::dim("‹mensaje eliminado›").italics().size(font));
                     return;
@@ -684,6 +681,38 @@ impl App {
     }
 }
 
+/// Construye el `LayoutJob` del nombre de usuario en el chat, pegando `:` en fuente normal
+/// para mensajes normales (las acciones `/me` van sin dos puntos).
+fn author_label_job(
+    display: &str,
+    color: Color32,
+    font: f32,
+    with_colon: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        display,
+        0.0,
+        egui::TextFormat {
+            font_id: style::bold_font(font),
+            color,
+            ..Default::default()
+        },
+    );
+    if with_colon {
+        job.append(
+            ":",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(font),
+                color: style::TEXT,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
 /// Modos activos del chat como etiquetas cortas con su explicación.
 /// Modos del chat junto a las pestañas; si no caben todos, uno solo con la lista al pasar el
 /// ratón.
@@ -851,5 +880,31 @@ mod tests {
             )),
             "se esperaba Token::Emote para Kappa, obtenido: {tokens:?}"
         );
+    }
+
+    #[test]
+    fn author_label_job_attaches_colon_only_for_non_action_messages() {
+        use egui::text::ByteIndex;
+
+        let color = Color32::from_rgb(99, 179, 255);
+        let normal = author_label_job("Ana", color, 14.0, true);
+        assert_eq!(normal.text, "Ana:");
+        assert_eq!(normal.sections.len(), 2);
+        assert_eq!(normal.sections[0].byte_range, ByteIndex(0)..ByteIndex(3));
+        assert_eq!(normal.sections[0].format.font_id, style::bold_font(14.0));
+        assert_eq!(normal.sections[0].format.color, color);
+        assert_eq!(normal.sections[1].byte_range, ByteIndex(3)..ByteIndex(4));
+        assert_eq!(
+            normal.sections[1].format.font_id,
+            egui::FontId::proportional(14.0)
+        );
+        assert_eq!(normal.sections[1].format.color, style::TEXT);
+
+        let action = author_label_job("Ana", color, 14.0, false);
+        assert_eq!(action.text, "Ana");
+        assert_eq!(action.sections.len(), 1);
+        assert_eq!(action.sections[0].byte_range, ByteIndex(0)..ByteIndex(3));
+        assert_eq!(action.sections[0].format.font_id, style::bold_font(14.0));
+        assert_eq!(action.sections[0].format.color, color);
     }
 }
