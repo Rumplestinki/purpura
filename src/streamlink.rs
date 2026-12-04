@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -12,6 +14,12 @@ use tokio::process::{Child, Command};
 
 /// Evita que se abra una consola al lanzar procesos.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Tiempo máximo de espera a que Streamlink devuelva el JSON de calidades o URL.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tiempo máximo de espera a que Streamlink abra el servidor HTTP local.
+const LIVE_SERVER_TIMEOUT: Duration = Duration::from_secs(25);
+/// Número máximo de líneas finales de `stderr` incluidas al diagnosticar un fallo de Streamlink.
+const MAX_STDERR_TAIL_LINES: usize = 3;
 
 fn env_path(var: &str, rest: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(|v| PathBuf::from(v).join(rest))
@@ -181,6 +189,15 @@ fn probe_args(url: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
+fn probe_direct_args(url: &str, quality: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
+    let url = validate_invocation(url, Some(quality), opts)?;
+    let mut args = vec!["--json".to_string()];
+    args.extend(opts.args());
+    args.push("--".into());
+    args.push(url.as_str().to_string());
+    Ok(args)
+}
+
 fn stream_url_args(url: &str, quality: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
     let url = validate_invocation(url, Some(quality), opts)?;
     let mut args = vec!["--stream-url".to_string()];
@@ -257,6 +274,107 @@ struct ProbeMeta {
     author: Option<String>,
     #[serde(default)]
     category: Option<String>,
+}
+
+/// Resultado de un único `streamlink --json`: calidades, metadatos y URL directa elegida.
+#[derive(Debug, Clone)]
+pub struct DirectProbe {
+    pub probe: Probe,
+    pub url: String,
+}
+
+/// Analiza `stdout` y `stderr` de `streamlink --json`, usando las últimas líneas de `stderr`
+/// cuando `stdout` está vacío o no contiene JSON válido.
+pub fn parse_direct_output(
+    stdout: &str,
+    stderr: &str,
+    quality: &str,
+) -> Result<DirectProbe, ProbeError> {
+    if stdout.trim().is_empty() {
+        return Err(stderr_probe_error(stderr, "streamlink no devolvió datos"));
+    }
+    match parse_direct_probe(stdout, quality) {
+        Ok(direct) => Ok(direct),
+        Err(ProbeError::Failed(msg)) if msg.starts_with("salida de streamlink inesperada:") => {
+            Err(stderr_probe_error(stderr, &msg))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn stderr_probe_error(stderr: &str, fallback: &str) -> ProbeError {
+    if stderr.contains("No playable streams") || stderr.contains("offline") {
+        return ProbeError::Offline;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines
+        .iter()
+        .skip(lines.len().saturating_sub(MAX_STDERR_TAIL_LINES))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if tail.is_empty() {
+        ProbeError::Failed(fallback.to_string())
+    } else {
+        ProbeError::Failed(format!("streamlink falló: {tail}"))
+    }
+}
+
+/// Parsea la salida de `streamlink --json` y selecciona la URL directa para `quality`.
+pub fn parse_direct_probe(json: &str, quality: &str) -> Result<DirectProbe, ProbeError> {
+    let parsed: ProbeJson = serde_json::from_str(json)
+        .map_err(|e| ProbeError::Failed(format!("salida de streamlink inesperada: {e}")))?;
+    if let Some(err) = parsed.error {
+        if err.contains("No playable streams") || err.contains("offline") {
+            return Err(ProbeError::Offline);
+        }
+        return Err(ProbeError::Failed(err));
+    }
+    let streams = parsed.streams.filter(|s| !s.is_empty()).ok_or_else(|| {
+        ProbeError::Failed("la respuesta de Streamlink no contiene flujos disponibles".into())
+    })?;
+    let url = select_stream_url(&streams, quality).ok_or_else(|| {
+        ProbeError::Failed(
+            "la respuesta de Streamlink no incluye una URL de reproducción válida".into(),
+        )
+    })?;
+    let names: Vec<String> = streams.keys().cloned().collect();
+    let meta = parsed.metadata.unwrap_or_default();
+    Ok(DirectProbe {
+        probe: Probe {
+            qualities: sort_qualities(&names),
+            title: meta.title.unwrap_or_default(),
+            author: meta.author.unwrap_or_default(),
+            category: meta.category.unwrap_or_default(),
+        },
+        url,
+    })
+}
+
+fn stream_entry_url(entry: &serde_json::Value) -> Option<String> {
+    let url = entry.get("url")?.as_str()?.trim();
+    (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
+}
+
+fn select_stream_url(
+    streams: &serde_json::Map<String, serde_json::Value>,
+    quality: &str,
+) -> Option<String> {
+    let candidates = quality
+        .split(',')
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .chain(["best", "worst"]);
+    for name in candidates {
+        if let Some(url) = streams.get(name).and_then(stream_entry_url) {
+            return Some(url);
+        }
+    }
+    streams.values().find_map(stream_entry_url)
 }
 
 /// Parsea la salida de `streamlink --json`.
@@ -348,6 +466,31 @@ fn base_command(exe: &Path) -> Command {
     cmd
 }
 
+/// Consulta calidades, metadatos y URL directa en un único `streamlink --json`.
+pub async fn probe_direct(
+    exe: &Path,
+    url: &str,
+    quality: &str,
+    opts: &StreamOpts,
+) -> Result<DirectProbe, ProbeError> {
+    let args =
+        probe_direct_args(url, quality, opts).map_err(|e| ProbeError::Failed(e.to_string()))?;
+    let fut = base_command(exe)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let out = tokio::time::timeout(PROBE_TIMEOUT, fut)
+        .await
+        .map_err(|_| ProbeError::Failed("streamlink tardó demasiado en responder".into()))?
+        .map_err(|e| ProbeError::Failed(format!("no se pudo ejecutar streamlink: {e}")))?;
+    parse_direct_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        quality,
+    )
+}
+
 /// Consulta calidades y metadatos (título, categoría) de un directo, vídeo o clip.
 pub async fn probe(exe: &Path, url: &str, opts: &StreamOpts) -> Result<Probe, ProbeError> {
     let args = probe_args(url, opts).map_err(|e| ProbeError::Failed(e.to_string()))?;
@@ -356,7 +499,7 @@ pub async fn probe(exe: &Path, url: &str, opts: &StreamOpts) -> Result<Probe, Pr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
-    let out = tokio::time::timeout(Duration::from_secs(30), fut)
+    let out = tokio::time::timeout(PROBE_TIMEOUT, fut)
         .await
         .map_err(|_| ProbeError::Failed("streamlink tardó demasiado en responder".into()))?
         .map_err(|e| ProbeError::Failed(format!("no se pudo ejecutar streamlink: {e}")))?;
@@ -412,51 +555,73 @@ pub async fn start_live_server(
     let stdout = child.stdout.take().context("sin stdout de streamlink")?;
     let stderr = child.stderr.take().context("sin stderr de streamlink")?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let listening = Arc::new(AtomicBool::new(true));
     // Se siguen leyendo ambas salidas durante toda la vida del proceso; si no, el búfer de la
     // tubería se llenaría y streamlink se bloquearía.
     for reader in [
         Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Send + Unpin>,
         Box::new(stderr),
     ] {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("[error]") || line.contains("error:") {
-                    log::warn!("streamlink: {line}");
-                }
-                let _ = tx.send(line);
-            }
-        });
+        spawn_output_drain(reader, tx.clone(), Arc::clone(&listening));
     }
     drop(tx);
 
-    let wait = async {
-        let mut last = String::new();
-        while let Some(line) = rx.recv().await {
-            if let Some(found) = extract_local_url(&line) {
-                return Ok(found);
+    let found = tokio::time::timeout(LIVE_SERVER_TIMEOUT, wait_for_local_url(&mut rx))
+        .await
+        .map_err(|_| anyhow::anyhow!("streamlink no respondió a tiempo"));
+    listening.store(false, Ordering::Relaxed);
+    drop(rx);
+    Ok(LiveServer {
+        child,
+        url: found??,
+    })
+}
+
+fn spawn_output_drain(
+    reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    listening: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let mut tx = Some(tx);
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("[error]") || line.contains("error:") {
+                log::warn!("streamlink: {line}");
             }
-            if line.contains("error") {
-                last = line.clone();
+            if !listening.load(Ordering::Relaxed) {
+                tx = None;
+                continue;
+            }
+            if let Some(sender) = tx.as_ref()
+                && sender.send(line).is_err()
+            {
+                tx = None;
             }
         }
-        bail!(
-            "streamlink terminó sin iniciar el servidor{}",
-            if last.is_empty() {
-                String::new()
-            } else {
-                format!(": {last}")
-            }
-        )
-    };
-    let found = match tokio::time::timeout(Duration::from_secs(25), wait).await {
-        Ok(result) => result?,
-        Err(_) => bail!("streamlink no respondió a tiempo"),
-    };
-    // Mantiene vivo el canal de líneas para que las tareas lectoras sigan drenando la salida.
-    tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    Ok(LiveServer { child, url: found })
+    });
+}
+
+async fn wait_for_local_url(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> anyhow::Result<String> {
+    let mut last = String::new();
+    while let Some(line) = rx.recv().await {
+        if let Some(found) = extract_local_url(&line) {
+            return Ok(found);
+        }
+        if line.contains("error") {
+            last = line;
+        }
+    }
+    bail!(
+        "streamlink terminó sin iniciar el servidor{}",
+        if last.is_empty() {
+            String::new()
+        } else {
+            format!(": {last}")
+        }
+    )
 }
 
 fn extract_local_url(line: &str) -> Option<String> {
@@ -798,5 +963,126 @@ mod tests {
             err.to_string().contains("lista de códecs no válida"),
             "error inesperado: {err}"
         );
+    }
+
+    #[test]
+    fn direct_probe_selects_requested_quality_falls_back_to_best_and_errors_on_empty() {
+        let json = r#"{
+            "metadata": {"author": "Ibai", "category": "Just Chatting", "title": "Charla"},
+            "streams": {
+                "480p": {"type": "hls", "url": "https://cdn.example/480p.m3u8"},
+                "720p60": {"type": "hls", "url": "https://cdn.example/720p60.m3u8"},
+                "best": {"type": "hls", "url": "https://cdn.example/best.m3u8"}
+            }
+        }"#;
+        let exact = parse_direct_probe(json, "720p60").expect("calidad exacta");
+        assert_eq!(exact.url, "https://cdn.example/720p60.m3u8");
+        assert_eq!(exact.probe.qualities, vec!["720p60", "480p"]);
+        assert_eq!(exact.probe.title, "Charla");
+
+        let chain = parse_direct_probe(json, "1080p60,480p,worst").expect("cadena de respaldo");
+        assert_eq!(chain.url, "https://cdn.example/480p.m3u8");
+
+        let fallback = parse_direct_probe(json, "1080p60").expect("respaldo a best");
+        assert_eq!(fallback.url, "https://cdn.example/best.m3u8");
+
+        let err_missing = parse_direct_probe(r#"{"metadata":{}}"#, "best")
+            .expect_err("falta streams debe fallar");
+        assert!(
+            err_missing.to_string().contains("flujos"),
+            "error esperado en español: {err_missing}"
+        );
+
+        let err_empty =
+            parse_direct_probe(r#"{"streams":{}}"#, "best").expect_err("streams vacío debe fallar");
+        assert!(
+            err_empty.to_string().contains("flujos"),
+            "error esperado en español: {err_empty}"
+        );
+    }
+
+    #[test]
+    fn direct_output_uses_stderr_when_stdout_is_empty_or_invalid_json() {
+        let stderr = "linea previa\nerror: No se pudo conectar con Twitch\n";
+        let err_empty = parse_direct_output("", stderr, "best")
+            .expect_err("stdout vacío debe fallar con detalle de stderr");
+        let msg = err_empty.to_string();
+        assert!(
+            msg.contains("No se pudo conectar con Twitch"),
+            "el error debe incluir las últimas líneas de stderr: {msg}"
+        );
+        assert!(
+            !msg.contains("EOF while parsing"),
+            "no debe mostrar el error crudo de EOF: {msg}"
+        );
+
+        let err_bad = parse_direct_output("no-es-json", "detalle util de stderr\n", "best")
+            .expect_err("JSON inválido debe incluir stderr");
+        assert!(
+            err_bad.to_string().contains("detalle util de stderr"),
+            "el error debe incluir stderr ante JSON inválido: {err_bad}"
+        );
+
+        let err_offline = parse_direct_output("", "error: No playable streams found\n", "best")
+            .expect_err("stderr de canal offline debe detectarse");
+        assert!(matches!(err_offline, ProbeError::Offline));
+    }
+
+    #[test]
+    fn direct_probe_args_validate_and_normalize_inputs() {
+        let opts = StreamOpts {
+            low_latency: true,
+            codecs: "h264".into(),
+        };
+        let args = probe_direct_args("HTTPS://WWW.TWITCH.TV:443/ibai", "720p60,best", &opts)
+            .expect("argumentos válidos");
+        assert_eq!(
+            args,
+            vec![
+                "--json",
+                "--twitch-supported-codecs=h264",
+                "--twitch-low-latency",
+                "--",
+                "https://www.twitch.tv/ibai",
+            ]
+        );
+        assert!(probe_direct_args("https://www.twitch.tv/ibai", "--player=calc", &opts).is_err());
+        assert!(probe_direct_args("http://evil.com/x", "best", &opts).is_err());
+    }
+
+    #[tokio::test]
+    async fn output_drain_keeps_reading_after_receiver_drops() {
+        use tokio::io::AsyncWriteExt;
+
+        /// Búfer pequeño en memoria para forzar bloqueo si nadie drena el extremo lector.
+        const TEST_PIPE_CAPACITY: usize = 256;
+        /// Repeticiones suficientes para superar con holgura la capacidad del búfer de prueba.
+        const DRAIN_REPEAT_LINES: usize = 32;
+        /// Límite de espera holgado para la escritura drenada en el test.
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+        let (mut writer, reader) = tokio::io::duplex(TEST_PIPE_CAPACITY);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let listening = Arc::new(AtomicBool::new(true));
+        spawn_output_drain(Box::new(reader), tx, Arc::clone(&listening));
+
+        writer
+            .write_all(b"[cli][info] http://127.0.0.1:50000/\n")
+            .await
+            .expect("escribir primera línea");
+        let first = rx.recv().await.expect("debe llegar la primera línea");
+        assert_eq!(
+            extract_local_url(&first).as_deref(),
+            Some("http://127.0.0.1:50000/")
+        );
+
+        listening.store(false, Ordering::Relaxed);
+        drop(rx);
+
+        let payload = "linea de relleno tras encontrar la url\n".repeat(DRAIN_REPEAT_LINES);
+        tokio::time::timeout(DRAIN_TIMEOUT, writer.write_all(payload.as_bytes()))
+            .await
+            .expect("la escritura no debe bloquearse")
+            .expect("debe drenarse sin error");
     }
 }

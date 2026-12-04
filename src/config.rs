@@ -29,6 +29,8 @@ pub const DEFAULT_BOTS: &[&str] = &[
 /// Límites del ancho del mini reproductor flotante.
 pub const MINI_MIN_W: f32 = 220.0;
 pub const MINI_MAX_W: f32 = 960.0;
+/// Tope de volúmenes guardados por canal en `config.json` (mismo límite que `vod_positions`).
+pub const MAX_CHANNEL_VOLUMES: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -259,7 +261,18 @@ impl Config {
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
+        cap_channel_volumes(&mut self.channel_volumes, &[]);
         self
+    }
+
+    /// Guarda el volumen de un canal acotando el mapa a `MAX_CHANNEL_VOLUMES`,
+    /// protegiendo tanto la clave recién guardada como los canales abiertos en pantalla.
+    pub fn set_channel_volume(&mut self, login: String, volume: f64, open: &[&str]) {
+        self.channel_volumes.insert(login.clone(), volume);
+        let mut protected = Vec::with_capacity(open.len() + 1);
+        protected.push(login.as_str());
+        protected.extend_from_slice(open);
+        cap_channel_volumes(&mut self.channel_volumes, &protected);
     }
 
     pub fn clips_dir(&self) -> PathBuf {
@@ -275,6 +288,19 @@ impl Config {
         self.recent_channels.retain(|c| c != &login);
         self.recent_channels.insert(0, login);
         self.recent_channels.truncate(20);
+    }
+}
+
+fn cap_channel_volumes(map: &mut HashMap<String, f64>, protected: &[&str]) {
+    while map.len() > MAX_CHANNEL_VOLUMES {
+        let Some(victim) = map
+            .keys()
+            .find(|k| !protected.contains(&k.as_str()))
+            .cloned()
+        else {
+            break;
+        };
+        map.remove(&victim);
     }
 }
 
@@ -442,5 +468,104 @@ mod tests {
         assert_eq!(cfg.preferred_quality, "720p60");
         assert_eq!(cfg.secondary_quality, "480p");
         assert_eq!(cfg.codecs, "h264,h265");
+    }
+
+    #[test]
+    fn channel_volumes_is_capped_on_insert_and_sanitize() {
+        /// Entradas extra por encima del límite para comprobar el recorte.
+        const EXTRA_ENTRIES: usize = 25;
+        /// Volumen de prueba válido dentro del rango permitido.
+        const SAMPLE_VOLUME: f64 = 65.0;
+
+        let mut cfg = Config::default();
+        for i in 0..(MAX_CHANNEL_VOLUMES + EXTRA_ENTRIES) {
+            cfg.set_channel_volume(format!("canal_{i}"), SAMPLE_VOLUME, &[]);
+        }
+        assert_eq!(
+            cfg.channel_volumes.len(),
+            MAX_CHANNEL_VOLUMES,
+            "set_channel_volume debe respetar el tope"
+        );
+
+        let mut raw = Config::default();
+        for i in 0..(MAX_CHANNEL_VOLUMES + EXTRA_ENTRIES) {
+            raw.channel_volumes
+                .insert(format!("guardado_{i}"), SAMPLE_VOLUME);
+        }
+        let sanitized = raw.sanitized();
+        assert_eq!(
+            sanitized.channel_volumes.len(),
+            MAX_CHANNEL_VOLUMES,
+            "sanitized debe recortar channel_volumes al tope"
+        );
+    }
+
+    #[test]
+    fn set_channel_volume_never_evicts_newly_inserted_key() {
+        /// Inserciones adicionales con el mapa ya lleno para comprobar que ninguna se pierde.
+        const EXTRA_INSERTS: usize = 50;
+        /// Volumen inicial de relleno.
+        const INITIAL_VOLUME: f64 = 40.0;
+        /// Volumen distintivo de la clave recién guardada.
+        const FRESH_VOLUME: f64 = 85.0;
+
+        let mut cfg = Config::default();
+        for i in 0..MAX_CHANNEL_VOLUMES {
+            cfg.set_channel_volume(format!("base_{i}"), INITIAL_VOLUME, &[]);
+        }
+        for i in 0..EXTRA_INSERTS {
+            let key = format!("recien_guardado_{i}");
+            cfg.set_channel_volume(key.clone(), FRESH_VOLUME, &[]);
+            assert_eq!(
+                cfg.channel_volumes.len(),
+                MAX_CHANNEL_VOLUMES,
+                "el mapa debe seguir acotado al tope"
+            );
+            assert_eq!(
+                cfg.channel_volumes.get(&key).copied(),
+                Some(FRESH_VOLUME),
+                "la clave recién insertada ({key}) nunca debe expulsarse"
+            );
+        }
+    }
+
+    #[test]
+    fn set_channel_volume_keeping_preserves_new_and_open_channels() {
+        /// Inserciones adicionales con el mapa lleno para forzar expulsiones repetidas.
+        const EXTRA_INSERTS: usize = 50;
+        /// Volumen de los canales abiertos protegidos.
+        const OPEN_VOLUME: f64 = 55.0;
+        /// Volumen de relleno para canales cerrados.
+        const FILLER_VOLUME: f64 = 30.0;
+        /// Volumen del canal recién ajustado.
+        const FRESH_VOLUME: f64 = 90.0;
+
+        let open = ["abierto_1", "abierto_2", "abierto_3"];
+        let mut cfg = Config::default();
+        for ch in open {
+            cfg.channel_volumes.insert(ch.to_string(), OPEN_VOLUME);
+        }
+        for i in 0..(MAX_CHANNEL_VOLUMES - open.len()) {
+            cfg.channel_volumes
+                .insert(format!("cerrado_{i}"), FILLER_VOLUME);
+        }
+
+        for i in 0..EXTRA_INSERTS {
+            let key = format!("nuevo_{i}");
+            cfg.set_channel_volume(key.clone(), FRESH_VOLUME, &open);
+            assert_eq!(cfg.channel_volumes.len(), MAX_CHANNEL_VOLUMES);
+            assert_eq!(
+                cfg.channel_volumes.get(&key).copied(),
+                Some(FRESH_VOLUME),
+                "la clave recién guardada ({key}) debe permanecer"
+            );
+            for ch in open {
+                assert_eq!(
+                    cfg.channel_volumes.get(ch).copied(),
+                    Some(OPEN_VOLUME),
+                    "el canal abierto ({ch}) nunca debe expulsarse"
+                );
+            }
+        }
     }
 }

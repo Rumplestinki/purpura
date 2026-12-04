@@ -417,7 +417,7 @@ impl App {
                 .changed();
             ui.label(
                 widgets::dim(
-                    "Los cambios de retroceso y GPU se aplican al abrir un reproductor nuevo.",
+                    "Los cambios de retroceso se aplican en la siguiente carga y los de GPU al abrir un reproductor nuevo.",
                 )
                 .size(11.0),
             );
@@ -798,8 +798,7 @@ impl App {
             );
         });
         if redetect {
-            self.tools.streamlink = crate::streamlink::find_streamlink(&self.cfg.streamlink_path);
-            self.tools.mpv = crate::streamlink::find_mpv(&self.cfg.mpv_path);
+            self.redetect_tools();
         }
         if changed {
             self.mark_dirty();

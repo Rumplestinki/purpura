@@ -25,7 +25,7 @@ mod widgets;
 
 pub use background::Cmd as DesktopCmd;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -148,6 +148,11 @@ pub enum Event {
     },
     /// Bandeja, notificaciones pulsadas, otra instancia o teclas multimedia.
     Desktop(DesktopCmd),
+    /// Resultado en segundo plano de `mpv --list-options` para `--media-controls`.
+    MpvMediaControls {
+        exe: PathBuf,
+        supported: bool,
+    },
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -179,6 +184,28 @@ pub struct Tools {
     pub streamlink: Option<PathBuf>,
     pub mpv: Option<PathBuf>,
     pub input_conf: Option<PathBuf>,
+    /// `None` mientras no se compruebe en segundo plano si `mpv` admite `--media-controls`.
+    pub mpv_media_controls: Option<bool>,
+}
+
+impl Tools {
+    /// Actualiza la ruta de `mpv` y reinicia el soporte detectado si el ejecutable cambió.
+    pub fn update_mpv_path(&mut self, mpv: Option<PathBuf>) {
+        if self.mpv != mpv {
+            self.mpv = mpv;
+            self.mpv_media_controls = None;
+        }
+    }
+
+    /// Guarda el resultado de la detección si sigue correspondiendo al `mpv` actual.
+    pub fn apply_mpv_media_controls(&mut self, exe: &std::path::Path, supported: bool) -> bool {
+        if self.mpv.as_deref() == Some(exe) {
+            self.mpv_media_controls = Some(supported);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub enum LoginState {
@@ -218,7 +245,10 @@ pub struct ChannelChat {
     pub login: String,
     pub room_id: Option<String>,
     pub lines: VecDeque<chat::ChatLine>,
+    /// Versión que sube al añadir, borrar o retokenizar mensajes (invalida cachés de lista).
+    lines_version: u64,
     pub emotes: EmoteMap,
+    emotes_ver: u64,
     pub is_mod: bool,
     pub slow_secs: Option<u64>,
     pub subs_only: bool,
@@ -239,6 +269,7 @@ pub struct ChannelChat {
     pub jump_bottom: bool,
     /// Emotes de Twitch que la cuenta puede usar aquí y los sets de los que salen.
     pub twitch_emotes: Vec<helix::TwitchEmote>,
+    twitch_emotes_ver: u64,
     pub emote_sets: Vec<String>,
     pub picker: emote_picker::Picker,
     /// Mostrar sólo los mensajes que me mencionan.
@@ -253,7 +284,9 @@ impl ChannelChat {
             login: login.to_string(),
             room_id: None,
             lines: VecDeque::new(),
+            lines_version: 0,
             emotes: EmoteMap::new(),
+            emotes_ver: 0,
             is_mod: false,
             slow_secs: None,
             subs_only: false,
@@ -272,6 +305,7 @@ impl ChannelChat {
             unread_moments: 0,
             jump_bottom: false,
             twitch_emotes: Vec::new(),
+            twitch_emotes_ver: 0,
             emote_sets: Vec::new(),
             picker: emote_picker::Picker::default(),
             only_mentions: false,
@@ -281,6 +315,167 @@ impl ChannelChat {
 }
 
 pub const MAX_CHAT_LINES: usize = 1500;
+/// Intervalo de repintado mientras la ventana está visible con vídeo o avisos activos.
+const ACTIVE_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
+/// Intervalo de reposo para sondeos periódicos y cuando la ventana está oculta en la bandeja.
+const IDLE_REPAINT_INTERVAL: Duration = Duration::from_secs(5);
+/// Espera tras el último cambio antes de escribir `config.json` en disco.
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Tiempo que permanece visible cada aviso flotante en pantalla.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+/// Vigencia de los datos de páginas (`streams`, `channel_pages` y `about`) antes de refrescarlos.
+const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
+/// Tope de entradas por caché de páginas e insignias en memoria de `App`.
+const MAX_APP_CACHE_ENTRIES: usize = 300;
+/// Número de claves que ocupa cada usuario en `avatars` (identificador numérico y login).
+const AVATAR_KEYS_PER_USER: usize = 2;
+/// Margen extra en `avatars` para páginas de exploración, categorías, búsquedas y canales.
+const AVATAR_CACHE_EXTRA_MARGIN: usize = 500;
+/// Tope de URLs de avatares en memoria: cubre todos los canales seguidos (id + login) y margen.
+const MAX_AVATAR_CACHE_ENTRIES: usize =
+    crate::helix::MAX_FOLLOWED_CHANNELS * AVATAR_KEYS_PER_USER + AVATAR_CACHE_EXTRA_MARGIN;
+
+/// Registra el instante y orden de inserción de las entradas de una caché `HashMap`
+/// para comprobar su caducidad (`PAGE_DATA_TTL`) y expulsar las más antiguas al superar el tope.
+#[derive(Debug, Default)]
+struct CacheTracker {
+    entries: HashMap<String, (Instant, u64)>,
+    refreshing: HashSet<String>,
+    seq: u64,
+}
+
+impl CacheTracker {
+    fn record(&mut self, key: impl Into<String>, now: Instant) {
+        let key = key.into();
+        self.refreshing.remove(&key);
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (now, self.seq));
+    }
+
+    fn mark_refreshing(&mut self, key: impl Into<String>) {
+        self.refreshing.insert(key.into());
+    }
+
+    fn clear_refreshing(&mut self, key: &str) {
+        self.refreshing.remove(key);
+    }
+
+    fn is_refreshing(&self, key: &str) -> bool {
+        self.refreshing.contains(key)
+    }
+
+    fn is_stale(&self, key: &str, now: Instant, ttl: Duration) -> bool {
+        self.entries
+            .get(key)
+            .is_none_or(|&(at, _)| now.saturating_duration_since(at) >= ttl)
+    }
+
+    fn evict_excess<V>(
+        &mut self,
+        map: &mut HashMap<String, V>,
+        max: usize,
+        protected: &HashSet<String>,
+    ) -> usize {
+        self.entries.retain(|k, _| map.contains_key(k));
+        let excess = map.len().saturating_sub(max);
+        if excess == 0 {
+            return 0;
+        }
+        let mut candidates: Vec<(Option<(Instant, u64)>, String)> = map
+            .keys()
+            .filter(|k| !protected.contains(k.as_str()))
+            .map(|k| (self.entries.get(k.as_str()).copied(), k.clone()))
+            .collect();
+        candidates.sort_by_key(|(stamp, _)| *stamp);
+        let mut evicted = 0;
+        for (_, key) in candidates.into_iter().take(excess) {
+            map.remove(&key);
+            self.entries.remove(&key);
+            evicted += 1;
+        }
+        evicted
+    }
+}
+
+/// Decide si una entrada de página necesita cargarse o refrescarse por TTL,
+/// evitando duplicar peticiones mientras ya hay un refresco en curso.
+fn should_reload_entry<T>(
+    entry: Option<&Loadable<T>>,
+    tracker: &CacheTracker,
+    key: &str,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    if tracker.is_refreshing(key) {
+        return false;
+    }
+    match entry {
+        Some(Loadable::Loading) => false,
+        Some(Loadable::Ready(_)) => tracker.is_stale(key, now, ttl),
+        Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
+    }
+}
+
+/// Marca una entrada como en carga conservando `Loadable::Ready` previo durante refrescos en segundo plano.
+fn begin_load_entry<T>(
+    map: &mut HashMap<String, Loadable<T>>,
+    tracker: &mut CacheTracker,
+    key: &str,
+) {
+    if !matches!(map.get(key), Some(Loadable::Ready(_))) {
+        map.insert(key.to_string(), Loadable::Loading);
+    }
+    tracker.mark_refreshing(key.to_string());
+}
+
+/// Protege las claves (id y login) de todos los canales seguidos para que sus avatares no desaparezcan.
+fn protect_followed_avatars(followed: &[helix::FollowedChannel], out: &mut HashSet<String>) {
+    for c in followed {
+        out.insert(c.broadcaster_id.clone());
+        out.insert(c.broadcaster_login.to_lowercase());
+    }
+}
+
+/// Protege las claves (id y login) de una lista de directos visibles en pantalla.
+fn protect_stream_avatars(streams: &[helix::Stream], out: &mut HashSet<String>) {
+    for s in streams {
+        out.insert(s.user_id.clone());
+        out.insert(s.user_login.to_lowercase());
+    }
+}
+
+/// Recoge sin duplicados los identificadores de usuarios cuyo avatar aún no está cacheado.
+fn missing_avatar_ids(
+    live: Option<&[helix::Stream]>,
+    channels: Option<&[helix::FollowedChannel]>,
+    known: &HashSet<String>,
+) -> Vec<String> {
+    let mut missing = HashSet::new();
+    if let Some(streams) = live {
+        for s in streams {
+            if !known.contains(&s.user_id) {
+                missing.insert(s.user_id.clone());
+            }
+        }
+    }
+    if let Some(followed) = channels {
+        for ch in followed {
+            if !known.contains(&ch.broadcaster_id) {
+                missing.insert(ch.broadcaster_id.clone());
+            }
+        }
+    }
+    missing.into_iter().collect()
+}
+
+/// Elige el intervalo de repintado según si la ventana está oculta y si hay vídeo o avisos.
+fn repaint_interval(hidden: bool, has_tiles: bool, has_notices: bool) -> Duration {
+    if !hidden && (has_tiles || has_notices) {
+        ACTIVE_REPAINT_INTERVAL
+    } else {
+        IDLE_REPAINT_INTERVAL
+    }
+}
 
 /// Línea informativa local (avisos del sistema o de moderación).
 /// Un panel cambió de ancho porque el usuario arrastró su borde (botón del ratón pulsado),
@@ -318,12 +513,18 @@ pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
 }
 
 impl ChannelChat {
+    /// Incrementa el contador de versión cuando cambian las líneas del chat.
+    pub fn bump_lines(&mut self) {
+        self.lines_version = self.lines_version.wrapping_add(1);
+    }
+
     /// Añade un aviso local a este chat (útil mientras el chat está "prestado" a la vista).
     pub fn local_notice(&mut self, text: &str) {
         self.lines.push_back(make_system_line(&self.login, text));
         while self.lines.len() > MAX_CHAT_LINES {
             self.lines.pop_front();
         }
+        self.bump_lines();
     }
 
     /// Registra un momento detectado en este chat, respetando `enabled`, el contador
@@ -380,8 +581,12 @@ pub struct App {
     pub explore_tab: ExploreTab,
 
     pub followed_live: Vec<helix::Stream>,
+    followed_live_ver: u64,
     pub followed: Vec<helix::FollowedChannel>,
+    followed_ver: u64,
+    offline_count_cache: browse::OfflineCountCache,
     pub avatars: HashMap<String, String>,
+    avatars_cache: CacheTracker,
     /// Distribución calculada en cada fotograma según el tamaño de la ventana.
     layout: layout::Layout,
     followed_polled: Option<Instant>,
@@ -390,10 +595,13 @@ pub struct App {
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
+    streams_cache: CacheTracker,
     pub search: (String, Loadable<Vec<helix::ChannelResult>>),
     pub channel_pages: HashMap<String, Loadable<ChannelPageData>>,
+    channel_pages_cache: CacheTracker,
     /// Sección «Acerca de» de cada canal (biografía, seguidores, horario…).
     pub about: HashMap<String, Loadable<crate::channel_about::ChannelAbout>>,
+    about_cache: CacheTracker,
     pub stream_info: HashMap<String, helix::Stream>,
     stream_info_polled: Option<Instant>,
 
@@ -402,8 +610,13 @@ pub struct App {
 
     pub chats: HashMap<String, ChannelChat>,
     pub global_emotes: EmoteMap,
+    global_emotes_ver: u64,
+    recent_emotes_ver: u64,
+    hidden_words_cache: chat_list::NormalizedWords,
+    combined_chat_cache: chat_list::CombinedLinesCache,
     pub global_badges: BadgeMap,
     pub channel_badges: HashMap<String, BadgeMap>,
+    channel_badges_cache: CacheTracker,
 
     pub tiles: Vec<Tile>,
     pub focused: usize,
@@ -487,6 +700,7 @@ impl App {
             input_conf: crate::mpv::write_input_conf()
                 .map_err(|e| log::warn!("input.conf: {e:#}"))
                 .ok(),
+            mpv_media_controls: None,
         };
         log::info!("streamlink: {:?} | mpv: {:?}", tools.streamlink, tools.mpv);
 
@@ -511,8 +725,12 @@ impl App {
             back_stack: Vec::new(),
             explore_tab: ExploreTab::Categories,
             followed_live: Vec::new(),
+            followed_live_ver: 0,
             followed: Vec::new(),
+            followed_ver: 0,
+            offline_count_cache: browse::OfflineCountCache::default(),
             avatars: HashMap::new(),
+            avatars_cache: CacheTracker::default(),
             layout: layout::Layout::compute(
                 1280.0,
                 760.0,
@@ -530,16 +748,24 @@ impl App {
             followed_error: None,
             top_games: Loadable::Idle,
             streams: HashMap::new(),
+            streams_cache: CacheTracker::default(),
             search: (String::new(), Loadable::Idle),
             channel_pages: HashMap::new(),
+            channel_pages_cache: CacheTracker::default(),
             about: HashMap::new(),
+            about_cache: CacheTracker::default(),
             stream_info: HashMap::new(),
             stream_info_polled: None,
             login_state: LoginState::Idle,
             chats: HashMap::new(),
             global_emotes: EmoteMap::new(),
+            global_emotes_ver: 0,
+            recent_emotes_ver: 0,
+            hidden_words_cache: chat_list::NormalizedWords::default(),
+            combined_chat_cache: chat_list::CombinedLinesCache::default(),
             global_badges: BadgeMap::new(),
             channel_badges: HashMap::new(),
+            channel_badges_cache: CacheTracker::default(),
             tiles: Vec::new(),
             focused: 0,
             next_tile_id: 1,
@@ -597,6 +823,27 @@ impl App {
             crate::mpv::clean_video_cache();
             crate::images::prune_disk_cache();
         });
+        self.probe_mpv_media_controls();
+    }
+
+    /// Comprueba en segundo plano si `mpv` admite `--media-controls`, sin bloquear la interfaz.
+    pub(super) fn probe_mpv_media_controls(&self) {
+        let Some(exe) = self.tools.mpv.clone() else {
+            return;
+        };
+        let b = self.bridge.clone();
+        self.bridge.rt.spawn_blocking(move || {
+            let supported = crate::mpv::supports_media_controls(&exe);
+            b.send(Event::MpvMediaControls { exe, supported });
+        });
+    }
+
+    /// Vuelve a detectar Streamlink y mpv desde Ajustes y relanza la comprobación de mpv.
+    pub(super) fn redetect_tools(&mut self) {
+        self.tools.streamlink = crate::streamlink::find_streamlink(&self.cfg.streamlink_path);
+        self.tools
+            .update_mpv_path(crate::streamlink::find_mpv(&self.cfg.mpv_path));
+        self.probe_mpv_media_controls();
     }
 
     pub fn session(&self) -> Option<Session> {
@@ -642,8 +889,9 @@ impl App {
         !self.back_stack.is_empty()
     }
 
-    /// Carga los datos que necesita la página al entrar en ella.
+    /// Carga los datos que necesita la página al entrar en ella, refrescándolos si superaron `PAGE_DATA_TTL`.
     fn on_page_enter(&mut self) {
+        let now = Instant::now();
         match self.page.clone() {
             Page::Following => {
                 if self.logged_in()
@@ -659,28 +907,181 @@ impl App {
                     if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
                         self.load_top_games();
                     }
-                    if !self.streams.contains_key("top") {
+                    if self.streams_need_reload("top", now) {
                         self.load_streams("top".into(), None);
                     }
                 }
             }
             Page::Category { id, .. } => {
-                if self.logged_in() && !self.streams.contains_key(&id) {
+                if self.logged_in() && self.streams_need_reload(&id, now) {
                     self.load_streams(id.clone(), Some(id));
                 }
             }
             Page::Channel(login) => {
-                if self.logged_in()
-                    && !matches!(
-                        self.channel_pages.get(&login),
-                        Some(Loadable::Ready(_)) | Some(Loadable::Loading)
-                    )
-                {
-                    self.load_channel_page(login);
+                if self.logged_in() {
+                    self.refresh_stale_about(&login, now);
+                    if self.channel_page_needs_reload(&login, now) {
+                        self.load_channel_page(login);
+                    }
                 }
             }
-            Page::Search(_) | Page::Watch | Page::Settings => {}
+            Page::Watch => {
+                if self.logged_in()
+                    && let Some(login) = self.focused_chat_login()
+                {
+                    self.refresh_stale_about(&login, now);
+                }
+            }
+            Page::Search(_) | Page::Settings => {}
         }
+    }
+
+    fn streams_need_reload(&self, key: &str, now: Instant) -> bool {
+        should_reload_entry(
+            self.streams.get(key),
+            &self.streams_cache,
+            key,
+            now,
+            PAGE_DATA_TTL,
+        )
+    }
+
+    fn channel_page_needs_reload(&self, login: &str, now: Instant) -> bool {
+        should_reload_entry(
+            self.channel_pages.get(login),
+            &self.channel_pages_cache,
+            login,
+            now,
+            PAGE_DATA_TTL,
+        )
+    }
+
+    /// Refresca «Acerca de» en segundo plano cuando caducó el TTL, conservando los datos previos.
+    fn refresh_stale_about(&mut self, login: &str, now: Instant) {
+        if !matches!(self.about.get(login), Some(Loadable::Ready(_)))
+            || !should_reload_entry(
+                self.about.get(login),
+                &self.about_cache,
+                login,
+                now,
+                PAGE_DATA_TTL,
+            )
+        {
+            return;
+        }
+        self.about_cache.mark_refreshing(login.to_string());
+        let (b, h, login) = (self.bridge.clone(), self.helix.clone(), login.to_string());
+        self.bridge.spawn(async move {
+            let result = crate::channel_about::fetch(&h, &login)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::About(login, result));
+        });
+    }
+
+    fn protected_avatars(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if let Some(s) = self.session() {
+            protected.insert(s.user_id);
+            protected.insert(s.login.to_lowercase());
+        }
+        protect_stream_avatars(&self.followed_live, &mut protected);
+        protect_followed_avatars(&self.followed, &mut protected);
+        for t in &self.tiles {
+            if let Some(src) = &t.source {
+                protected.insert(src.login().to_lowercase());
+            }
+        }
+        self.protect_page_avatars(&mut protected);
+        protected
+    }
+
+    fn protect_page_avatars(&self, protected: &mut HashSet<String>) {
+        match &self.page {
+            Page::Following | Page::Watch | Page::Settings => {}
+            Page::Explore => {
+                if let Some(Loadable::Ready(list)) = self.streams.get("top") {
+                    protect_stream_avatars(list, protected);
+                }
+            }
+            Page::Category { id, .. } => {
+                if let Some(Loadable::Ready(list)) = self.streams.get(id) {
+                    protect_stream_avatars(list, protected);
+                }
+            }
+            Page::Search(_) => {
+                if let Loadable::Ready(list) = &self.search.1 {
+                    for r in list {
+                        protected.insert(r.id.clone());
+                        protected.insert(r.broadcaster_login.to_lowercase());
+                    }
+                }
+            }
+            Page::Channel(login) => {
+                protected.insert(login.to_lowercase());
+                if let Some(Loadable::Ready(data)) = self.channel_pages.get(login) {
+                    protected.insert(data.user.id.clone());
+                    protected.insert(data.user.login.to_lowercase());
+                }
+            }
+        }
+    }
+
+    fn protected_streams(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        match &self.page {
+            Page::Explore => {
+                protected.insert("top".into());
+            }
+            Page::Category { id, .. } => {
+                protected.insert(id.clone());
+            }
+            _ => {}
+        }
+        protected
+    }
+
+    fn protected_channel_pages(&self) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if let Page::Channel(login) = &self.page {
+            protected.insert(login.clone());
+        }
+        protected
+    }
+
+    fn protected_about(&self) -> HashSet<String> {
+        let mut protected = self.protected_channel_pages();
+        for t in &self.tiles {
+            if let Some(src) = &t.source {
+                protected.insert(src.login().to_lowercase());
+            }
+        }
+        protected
+    }
+
+    fn protected_channel_badges(&self) -> HashSet<String> {
+        let mut protected: HashSet<String> = self.chats.keys().cloned().collect();
+        for t in &self.tiles {
+            if let Some(login) = t.live_login() {
+                protected.insert(login.to_lowercase());
+            }
+        }
+        protected
+    }
+
+    fn insert_avatar(&mut self, key: String, url: String) {
+        let now = Instant::now();
+        self.avatars.insert(key.clone(), url);
+        self.avatars_cache.record(key, now);
+    }
+
+    fn prune_avatars(&mut self) {
+        if self.avatars.len() <= MAX_AVATAR_CACHE_ENTRIES {
+            return;
+        }
+        let protected = self.protected_avatars();
+        self.avatars_cache
+            .evict_excess(&mut self.avatars, MAX_AVATAR_CACHE_ENTRIES, &protected);
     }
 
     // ------------------------------------------------------------ cargas en segundo plano
@@ -698,7 +1099,7 @@ impl App {
             self.followed_channels_polled = Some(Instant::now());
         }
         let (b, h) = (self.bridge.clone(), self.helix.clone());
-        let known: Vec<String> = self.avatars.keys().cloned().collect();
+        let known: HashSet<String> = self.avatars.keys().cloned().collect();
         self.bridge.spawn(async move {
             let live = h.followed_streams().await.map_err(|e| format!("{e:#}"));
             let channels = if need_channels {
@@ -712,17 +1113,7 @@ impl App {
             } else {
                 None
             };
-            // Avatares que aún no conocemos.
-            let mut ids: Vec<String> = Vec::new();
-            if let Ok(l) = &live {
-                ids.extend(l.iter().map(|s| s.user_id.clone()));
-            }
-            if let Some(c) = &channels {
-                ids.extend(c.iter().map(|c| c.broadcaster_id.clone()));
-            }
-            ids.retain(|id| !known.contains(id));
-            ids.sort();
-            ids.dedup();
+            let ids = missing_avatar_ids(live.as_deref().ok(), channels.as_deref(), &known);
             b.send(Event::Followed { live, channels });
             if !ids.is_empty()
                 && let Ok(users) = h.users_by_id(&ids).await
@@ -745,8 +1136,9 @@ impl App {
         }
         // Marcador vacío para no repetir la petición mientras llega la respuesta.
         for id in &ids {
-            self.avatars.insert(id.clone(), String::new());
+            self.insert_avatar(id.clone(), String::new());
         }
+        self.prune_avatars();
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             match h.users_by_id(&ids).await {
@@ -766,7 +1158,7 @@ impl App {
     }
 
     pub fn load_streams(&mut self, key: String, game_id: Option<String>) {
-        self.streams.insert(key.clone(), Loadable::Loading);
+        begin_load_entry(&mut self.streams, &mut self.streams_cache, &key);
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = h
@@ -798,7 +1190,11 @@ impl App {
     }
 
     pub fn load_channel_page(&mut self, login: String) {
-        self.channel_pages.insert(login.clone(), Loadable::Loading);
+        begin_load_entry(
+            &mut self.channel_pages,
+            &mut self.channel_pages_cache,
+            &login,
+        );
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = async {
@@ -945,6 +1341,7 @@ impl App {
         while chat.lines.len() > MAX_CHAT_LINES {
             chat.lines.pop_front();
         }
+        chat.bump_lines();
     }
 
     /// Sale de los chats de canales que ya no se ven.
@@ -1011,7 +1408,9 @@ impl App {
         }
         self.store.set(None);
         self.followed_live.clear();
+        self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
         self.followed.clear();
+        self.followed_ver = self.followed_ver.wrapping_add(1);
         self.alert_state.reset();
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
@@ -1044,6 +1443,14 @@ impl App {
         match ev {
             Event::Auth(a) => self.handle_auth(a),
             Event::Desktop(cmd) => self.handle_desktop(cmd),
+            Event::MpvMediaControls { exe, supported } => {
+                if !self.tools.apply_mpv_media_controls(&exe, supported) {
+                    log::debug!(
+                        "resultado obsoleto de mpv --list-options ignorado ({})",
+                        exe.display()
+                    );
+                }
+            }
             Event::Followed { live, channels } => {
                 match live {
                     Ok(live) => {
@@ -1052,19 +1459,22 @@ impl App {
                         self.followed_live = live;
                         self.followed_live
                             .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
+                        self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
                     }
                     Err(e) => self.followed_error = Some(e),
                 }
                 if let Some(mut c) = channels {
                     c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
                     self.followed = c;
+                    self.followed_ver = self.followed_ver.wrapping_add(1);
                 }
             }
             Event::ChatHistory(login, lines) => self.insert_history(&login, lines),
-            Event::About(login, result) => self.about_loaded(login, result),
+            Event::About(login, result) => self.handle_about_loaded(login, result),
             Event::TwitchEmotes(login, list) => {
                 if let Some(chat) = self.chats.get_mut(&login) {
                     chat.twitch_emotes = list;
+                    chat.twitch_emotes_ver = chat.twitch_emotes_ver.wrapping_add(1);
                 }
             }
             Event::VideoMouse(host, gesture) => {
@@ -1079,8 +1489,8 @@ impl App {
                 info,
             } => {
                 if let Some(u) = &info.user {
-                    self.avatars
-                        .insert(u.login.to_lowercase(), u.profile_image_url.clone());
+                    self.insert_avatar(u.login.to_lowercase(), u.profile_image_url.clone());
+                    self.prune_avatars();
                 }
                 let card = self
                     .chats
@@ -1091,32 +1501,14 @@ impl App {
                     card.apply(info);
                 }
             }
-            Event::Users(users) => {
-                for u in users {
-                    self.avatars
-                        .insert(u.id.clone(), u.profile_image_url.clone());
-                    self.avatars
-                        .insert(u.login.to_lowercase(), u.profile_image_url);
-                }
-            }
+            Event::Users(users) => self.handle_users_loaded(users),
             Event::TopGames(r) => {
                 self.top_games = match r {
                     Ok(g) => Loadable::Ready(g),
                     Err(e) => Loadable::Failed(e),
                 }
             }
-            Event::Streams { key, result } => {
-                if let Ok(list) = &result {
-                    self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
-                }
-                self.streams.insert(
-                    key,
-                    match result {
-                        Ok(s) => Loadable::Ready(s),
-                        Err(e) => Loadable::Failed(e),
-                    },
-                );
-            }
+            Event::Streams { key, result } => self.handle_streams_loaded(key, result),
             Event::Search { query, result } => {
                 if self.search.0 == query {
                     self.search.1 = match result {
@@ -1125,19 +1517,7 @@ impl App {
                     };
                 }
             }
-            Event::ChannelPage { login, result } => {
-                if let Ok(data) = &result {
-                    self.avatars
-                        .insert(login.clone(), data.user.profile_image_url.clone());
-                }
-                self.channel_pages.insert(
-                    login,
-                    match result {
-                        Ok(d) => Loadable::Ready(d),
-                        Err(e) => Loadable::Failed(e),
-                    },
-                );
-            }
+            Event::ChannelPage { login, result } => self.handle_channel_page_loaded(login, result),
             Event::StreamInfo { login, stream } => match stream {
                 Some(s) => {
                     self.stream_info.insert(login, s);
@@ -1146,26 +1526,122 @@ impl App {
                     self.stream_info.remove(&login);
                 }
             },
-            Event::Badges { channel, map } => match channel {
-                Some(c) => {
-                    self.channel_badges.insert(c, map);
-                }
-                None => self.global_badges = map,
-            },
+            Event::Badges { channel, map } => self.handle_badges_loaded(channel, map),
             Event::Emotes { channel, map } => match channel {
                 Some(c) => {
                     if let Some(chat) = self.chats.get_mut(&c) {
                         chat.emotes = map;
+                        chat.emotes_ver = chat.emotes_ver.wrapping_add(1);
                     }
                     self.retokenize(Some(&c));
                 }
                 None => {
                     self.global_emotes = map;
+                    self.global_emotes_ver = self.global_emotes_ver.wrapping_add(1);
                     self.retokenize(None);
                 }
             },
             Event::Chat(ev) => self.handle_chat(ev),
             Event::Player { tile, ev } => self.handle_player(tile, ev),
+        }
+    }
+
+    fn handle_users_loaded(&mut self, users: Vec<helix::User>) {
+        for u in users {
+            self.insert_avatar(u.id, u.profile_image_url.clone());
+            self.insert_avatar(u.login.to_lowercase(), u.profile_image_url);
+        }
+        self.prune_avatars();
+    }
+
+    fn handle_streams_loaded(&mut self, key: String, result: Result<Vec<helix::Stream>, String>) {
+        match result {
+            Ok(list) => {
+                self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
+                self.streams.insert(key.clone(), Loadable::Ready(list));
+                self.streams_cache.record(key, Instant::now());
+            }
+            Err(e) => {
+                self.streams_cache.clear_refreshing(&key);
+                if matches!(self.streams.get(&key), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de directos «{key}» falló: {e}");
+                } else {
+                    self.streams.insert(key, Loadable::Failed(e));
+                }
+            }
+        }
+        let protected = self.protected_streams();
+        self.streams_cache
+            .evict_excess(&mut self.streams, MAX_APP_CACHE_ENTRIES, &protected);
+    }
+
+    fn handle_channel_page_loaded(
+        &mut self,
+        login: String,
+        result: Result<ChannelPageData, String>,
+    ) {
+        match result {
+            Ok(data) => {
+                self.insert_avatar(login.clone(), data.user.profile_image_url.clone());
+                self.prune_avatars();
+                self.channel_pages
+                    .insert(login.clone(), Loadable::Ready(data));
+                self.channel_pages_cache.record(login, Instant::now());
+            }
+            Err(e) => {
+                self.channel_pages_cache.clear_refreshing(&login);
+                if matches!(self.channel_pages.get(&login), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de página del canal «{login}» falló: {e}");
+                } else {
+                    self.channel_pages.insert(login, Loadable::Failed(e));
+                }
+            }
+        }
+        let protected = self.protected_channel_pages();
+        self.channel_pages_cache.evict_excess(
+            &mut self.channel_pages,
+            MAX_APP_CACHE_ENTRIES,
+            &protected,
+        );
+    }
+
+    fn handle_about_loaded(
+        &mut self,
+        login: String,
+        result: Result<crate::channel_about::ChannelAbout, String>,
+    ) {
+        match result {
+            Ok(data) => {
+                self.about_loaded(login.clone(), Ok(data));
+                self.about_cache.record(login, Instant::now());
+            }
+            Err(e) => {
+                self.about_cache.clear_refreshing(&login);
+                if matches!(self.about.get(&login), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de «Acerca de» de «{login}» falló: {e}");
+                } else {
+                    self.about_loaded(login, Err(e));
+                }
+            }
+        }
+        let protected = self.protected_about();
+        self.about_cache
+            .evict_excess(&mut self.about, MAX_APP_CACHE_ENTRIES, &protected);
+    }
+
+    fn handle_badges_loaded(&mut self, channel: Option<String>, map: BadgeMap) {
+        match channel {
+            Some(c) => {
+                self.channel_badges.insert(c.clone(), map);
+                self.channel_badges_cache.record(c, Instant::now());
+                let protected = self.protected_channel_badges();
+                self.channel_badges_cache.evict_excess(
+                    &mut self.channel_badges,
+                    MAX_APP_CACHE_ENTRIES,
+                    &protected,
+                );
+            }
+            None => self.global_badges = map,
         }
     }
 
@@ -1268,6 +1744,7 @@ impl App {
                     for l in chat.lines.iter_mut().filter(|l| l.login == login) {
                         l.deleted = true;
                     }
+                    chat.bump_lines();
                 }
                 let what = match seconds {
                     Some(s) => format!("{login} fue expulsado {s} s."),
@@ -1278,6 +1755,7 @@ impl App {
             ChatEvent::ClearAll { channel } => {
                 if let Some(chat) = self.chats.get_mut(&channel) {
                     chat.lines.clear();
+                    chat.bump_lines();
                 }
                 self.system_line(&channel, "Un moderador limpió el chat.");
             }
@@ -1289,6 +1767,7 @@ impl App {
                     && let Some(l) = chat.lines.iter_mut().find(|l| l.id == message_id)
                 {
                     l.deleted = true;
+                    chat.bump_lines();
                 }
             }
             ChatEvent::RoomState {
@@ -1394,6 +1873,7 @@ impl App {
             }
             if let Some(c) = self.chats.get_mut(&login) {
                 c.lines = lines;
+                c.bump_lines();
             }
         }
     }
@@ -1440,6 +1920,7 @@ impl App {
         while chat.lines.len() > MAX_CHAT_LINES {
             chat.lines.pop_front();
         }
+        chat.bump_lines();
         if let Some(m) = detected {
             self.record_moment(&channel, m);
         }
@@ -1461,7 +1942,25 @@ impl App {
             self.on_session_changed();
         }
 
-        // Consultas periódicas.
+        self.tick_periodic_and_moments();
+
+        // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
+        self.power_tick(ctx);
+        self.reminders_tick();
+        self.player_tick();
+
+        if self.cfg_dirty && self.last_save.elapsed() > CONFIG_SAVE_DEBOUNCE {
+            self.save_config();
+        }
+        self.notices.retain(|(t, _)| t.elapsed() < NOTICE_TTL);
+        ctx.request_repaint_after(repaint_interval(
+            self.hidden,
+            !self.tiles.is_empty(),
+            !self.notices.is_empty(),
+        ));
+    }
+
+    fn tick_periodic_and_moments(&mut self) {
         if self.logged_in() {
             if self
                 .followed_polled
@@ -1488,24 +1987,6 @@ impl App {
         for (channel, m) in detected_moments {
             self.record_moment(&channel, m);
         }
-
-        // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
-        self.power_tick(ctx);
-        self.reminders_tick();
-
-        self.player_tick();
-
-        if self.cfg_dirty && self.last_save.elapsed() > Duration::from_secs(2) {
-            self.save_config();
-        }
-        self.notices
-            .retain(|(t, _)| t.elapsed() < Duration::from_secs(6));
-        // Repintado lento mientras se reproduce (posición, búfer) y para los avisos.
-        if !self.tiles.is_empty() || !self.notices.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
-        // Revisión periódica aunque no pase nada (sondeos, avisos).
-        ctx.request_repaint_after(Duration::from_secs(5));
     }
 
     pub fn save_config(&mut self) {
@@ -1882,5 +2363,288 @@ mod tests {
         chat.record_moment(sample_moment(40), Some(80.0), false);
         assert!(chat.moments.is_empty());
         assert_eq!(chat.unread_moments, 0);
+    }
+
+    #[test]
+    fn tools_media_controls_ignores_stale_path_and_resets_on_change() {
+        let path_a = std::path::PathBuf::from(r"C:\mpv-a\mpv.exe");
+        let path_b = std::path::PathBuf::from(r"C:\mpv-b\mpv.exe");
+        let mut tools = super::Tools {
+            streamlink: None,
+            mpv: Some(path_a.clone()),
+            input_conf: None,
+            mpv_media_controls: None,
+        };
+        assert!(!tools.apply_mpv_media_controls(&path_b, true));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(tools.apply_mpv_media_controls(&path_a, true));
+        assert_eq!(tools.mpv_media_controls, Some(true));
+
+        tools.update_mpv_path(Some(path_a.clone()));
+        assert_eq!(tools.mpv_media_controls, Some(true));
+        tools.update_mpv_path(Some(path_b.clone()));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(!tools.apply_mpv_media_controls(&path_a, false));
+        assert_eq!(tools.mpv_media_controls, None);
+        assert!(tools.apply_mpv_media_controls(&path_b, false));
+        assert_eq!(tools.mpv_media_controls, Some(false));
+    }
+
+    #[test]
+    fn repaint_interval_rests_when_hidden_in_tray() {
+        assert_eq!(
+            super::repaint_interval(true, true, true),
+            super::IDLE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(true, false, false),
+            super::IDLE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, true, false),
+            super::ACTIVE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, false, true),
+            super::ACTIVE_REPAINT_INTERVAL
+        );
+        assert_eq!(
+            super::repaint_interval(false, false, false),
+            super::IDLE_REPAINT_INTERVAL
+        );
+    }
+
+    #[test]
+    fn page_cache_ttl_expires_after_three_minutes() {
+        /// Margen de un segundo antes y después del vencimiento para probar la frontera.
+        const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut tracker = super::CacheTracker::default();
+        assert!(tracker.is_stale("top", t0, super::PAGE_DATA_TTL));
+
+        tracker.record("top", t0);
+        assert!(
+            !tracker.is_stale(
+                "top",
+                t0 + super::PAGE_DATA_TTL - ONE_SECOND,
+                super::PAGE_DATA_TTL
+            ),
+            "antes de PAGE_DATA_TTL los datos siguen vigentes"
+        );
+        assert!(
+            tracker.is_stale("top", t0 + super::PAGE_DATA_TTL, super::PAGE_DATA_TTL),
+            "al alcanzar PAGE_DATA_TTL los datos deben caducar"
+        );
+        assert!(
+            tracker.is_stale(
+                "top",
+                t0 + super::PAGE_DATA_TTL + ONE_SECOND,
+                super::PAGE_DATA_TTL
+            ),
+            "pasado PAGE_DATA_TTL los datos siguen caducados"
+        );
+    }
+
+    #[test]
+    fn cache_eviction_removes_oldest_and_protects_active_keys() {
+        /// Entradas adicionales por encima del tope para forzar expulsión.
+        const EXTRA_ENTRIES: usize = 5;
+        /// Separación temporal artificial entre entradas consecutivas.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut map = std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+        let total = super::MAX_APP_CACHE_ENTRIES + EXTRA_ENTRIES;
+        for i in 0..total {
+            let key = format!("clave_{i}");
+            let at = t0 + STEP * (i as u32);
+            map.insert(key.clone(), i);
+            tracker.record(key, at);
+        }
+
+        let protected =
+            std::collections::HashSet::from(["clave_0".to_string(), "clave_1".to_string()]);
+        let evicted = tracker.evict_excess(&mut map, super::MAX_APP_CACHE_ENTRIES, &protected);
+
+        assert_eq!(evicted, EXTRA_ENTRIES);
+        assert_eq!(map.len(), super::MAX_APP_CACHE_ENTRIES);
+        assert!(
+            map.contains_key("clave_0") && map.contains_key("clave_1"),
+            "las claves protegidas deben conservarse aunque sean las más antiguas"
+        );
+        for i in 2..(2 + EXTRA_ENTRIES) {
+            let key = format!("clave_{i}");
+            assert!(
+                !map.contains_key(&key),
+                "la entrada más antigua no protegida ({key}) debía expulsarse"
+            );
+        }
+        assert!(
+            map.contains_key(&format!("clave_{}", total - 1)),
+            "la entrada más reciente debe conservarse"
+        );
+    }
+
+    fn record_avatar_pair(
+        avatars: &mut std::collections::HashMap<String, String>,
+        tracker: &mut super::CacheTracker,
+        t0: std::time::Instant,
+        tick: &mut u32,
+        id: &str,
+        login: &str,
+    ) {
+        /// Separación temporal artificial entre inserciones de prueba.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+        let url = format!("https://img/{id}.png");
+        avatars.insert(id.to_string(), url.clone());
+        tracker.record(id.to_string(), t0 + STEP * *tick);
+        *tick += 1;
+        avatars.insert(login.to_string(), url);
+        tracker.record(login.to_string(), t0 + STEP * *tick);
+        *tick += 1;
+    }
+
+    fn sample_followed_and_visible(
+        avatars: &mut std::collections::HashMap<String, String>,
+        tracker: &mut super::CacheTracker,
+        t0: std::time::Instant,
+        followed_n: usize,
+        visible_n: usize,
+    ) -> (
+        Vec<crate::helix::FollowedChannel>,
+        Vec<crate::helix::Stream>,
+        u32,
+    ) {
+        let mut tick = 0u32;
+        let followed = (0..followed_n)
+            .map(|i| {
+                let (id, login) = (format!("f_id_{i}"), format!("seguido_{i}"));
+                record_avatar_pair(avatars, tracker, t0, &mut tick, &id, &login);
+                crate::helix::FollowedChannel {
+                    broadcaster_id: id,
+                    broadcaster_login: login.clone(),
+                    broadcaster_name: login,
+                }
+            })
+            .collect();
+        let visible = (0..visible_n)
+            .map(|i| {
+                let (id, login) = (format!("v_id_{i}"), format!("visible_{i}"));
+                record_avatar_pair(avatars, tracker, t0, &mut tick, &id, &login);
+                crate::helix::Stream {
+                    user_id: id,
+                    user_login: login.clone(),
+                    user_name: login,
+                    game_id: String::new(),
+                    game_name: String::new(),
+                    title: String::new(),
+                    viewer_count: 0,
+                    started_at: String::new(),
+                    thumbnail_url: String::new(),
+                }
+            })
+            .collect();
+        (followed, visible, tick)
+    }
+
+    #[test]
+    fn avatar_cache_protects_thousand_followed_and_visible_grid() {
+        /// Número de canales seguidos (2 claves cada uno: identificador y login).
+        const FOLLOWED_COUNT: usize = 1000;
+        /// Rejilla de directos visibles en la página actual.
+        const VISIBLE_STREAMS: usize = 100;
+        /// Entradas sobrantes que deben expulsarse al superar el tope.
+        const EXTRA_UNPROTECTED: usize = 500;
+        /// Separación temporal artificial entre inserciones.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut avatars = std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+        let (followed, visible, mut tick) = sample_followed_and_visible(
+            &mut avatars,
+            &mut tracker,
+            t0,
+            FOLLOWED_COUNT,
+            VISIBLE_STREAMS,
+        );
+        for i in 0..EXTRA_UNPROTECTED {
+            let key = format!("viejo_{i}");
+            avatars.insert(key.clone(), format!("https://img/{key}.png"));
+            tracker.record(key, t0 + STEP * tick);
+            tick += 1;
+        }
+        let mut protected = std::collections::HashSet::new();
+        super::protect_followed_avatars(&followed, &mut protected);
+        super::protect_stream_avatars(&visible, &mut protected);
+
+        let evicted =
+            tracker.evict_excess(&mut avatars, super::MAX_AVATAR_CACHE_ENTRIES, &protected);
+        assert!(evicted > 0, "debe expulsar el exceso no protegido");
+        assert_eq!(avatars.len(), super::MAX_AVATAR_CACHE_ENTRIES);
+        assert!(
+            followed
+                .iter()
+                .all(|c| avatars.contains_key(&c.broadcaster_id)
+                    && avatars.contains_key(&c.broadcaster_login)),
+            "no debe expulsar ningún avatar de un canal seguido"
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|s| avatars.contains_key(&s.user_id) && avatars.contains_key(&s.user_login)),
+            "no debe expulsar ningún avatar visible en pantalla"
+        );
+    }
+
+    #[test]
+    fn background_ttl_refresh_preserves_previous_ready_data() {
+        /// Margen de un segundo pasado `PAGE_DATA_TTL`.
+        const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut map: std::collections::HashMap<String, super::Loadable<Vec<&str>>> =
+            std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+
+        map.insert("top".into(), super::Loadable::Ready(vec!["anterior"]));
+        tracker.record("top", t0);
+
+        let expired_at = t0 + super::PAGE_DATA_TTL + ONE_SECOND;
+        assert!(super::should_reload_entry(
+            map.get("top"),
+            &tracker,
+            "top",
+            expired_at,
+            super::PAGE_DATA_TTL
+        ));
+
+        super::begin_load_entry(&mut map, &mut tracker, "top");
+        assert!(
+            matches!(map.get("top"), Some(super::Loadable::Ready(v)) if v == &vec!["anterior"]),
+            "al refrescar por TTL debe conservar los datos anteriores en vez de mostrar Loading"
+        );
+        assert!(
+            !super::should_reload_entry(
+                map.get("top"),
+                &tracker,
+                "top",
+                expired_at,
+                super::PAGE_DATA_TTL
+            ),
+            "mientras el refresco está en curso no debe lanzar peticiones duplicadas"
+        );
+
+        map.insert("top".into(), super::Loadable::Ready(vec!["nuevo"]));
+        tracker.record("top", expired_at);
+        assert!(!super::should_reload_entry(
+            map.get("top"),
+            &tracker,
+            "top",
+            expired_at + ONE_SECOND,
+            super::PAGE_DATA_TTL
+        ));
     }
 }

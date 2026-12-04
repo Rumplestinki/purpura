@@ -2,6 +2,7 @@
 //! del sistema, notificaciones y el propio .exe (`build.rs`) usan el mismo dibujo.
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 
@@ -13,12 +14,16 @@ pub fn rgba() -> Vec<u8> {
     crate::icon_art::render(SIZE)
 }
 
-pub fn egui_icon() -> eframe::egui::IconData {
-    eframe::egui::IconData {
-        rgba: rgba(),
-        width: SIZE,
-        height: SIZE,
-    }
+/// Devuelve el icono de ventana cacheado en memoria para evitar copiar píxeles en cada fotograma.
+pub fn egui_icon() -> Arc<eframe::egui::IconData> {
+    static ICON: OnceLock<Arc<eframe::egui::IconData>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| {
+        Arc::new(eframe::egui::IconData {
+            rgba: rgba(),
+            width: SIZE,
+            height: SIZE,
+        })
+    }))
 }
 
 /// Guarda el icono como PNG (las notificaciones de Windows lo leen de un archivo).
@@ -61,5 +66,17 @@ mod tests {
         let back = image::open(&path).unwrap().to_rgba8();
         assert_eq!(back.dimensions(), (SIZE, SIZE));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn egui_icon_is_cached_without_cloning_pixels() {
+        let first = egui_icon();
+        let second = egui_icon();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "egui_icon debe devolver el mismo Arc cacheado"
+        );
+        assert_eq!(first.width, SIZE);
+        assert_eq!(first.height, SIZE);
     }
 }

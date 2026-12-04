@@ -67,6 +67,38 @@ pub fn write_input_conf() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// Reserva de caché en disco por minuto de retroceso en el reproductor principal (~1 MiB/s a 1080p60).
+const PRIMARY_BACK_MIB_PER_MIN: u32 = 64;
+/// Tope de caché de retroceso en disco para el reproductor principal (4 GiB).
+const MAX_PRIMARY_BACK_MIB: u32 = 4096;
+/// Búfer de retroceso en RAM para reproductores secundarios del mosaico sin caché en disco.
+const SECONDARY_DEMUXER_BACK_MIB: u32 = 16;
+
+/// Configuración de caché de mpv derivada del papel del reproductor (principal o secundario).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub disk_cache: bool,
+    pub max_back_mib: u32,
+}
+
+/// Decide los parámetros de caché de mpv según si el reproductor usa caché en disco
+/// (principal) o sólo un búfer reducido en RAM (secundario del mosaico).
+pub fn cache_config_for_role(disk_cache: bool, rewind_minutes: u32) -> CacheConfig {
+    if disk_cache {
+        let max_back_mib =
+            (rewind_minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB);
+        CacheConfig {
+            disk_cache: true,
+            max_back_mib,
+        }
+    } else {
+        CacheConfig {
+            disk_cache: false,
+            max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MpvOptions {
     pub exe: PathBuf,
@@ -76,6 +108,8 @@ pub struct MpvOptions {
     pub muted: bool,
     pub hwdec: bool,
     pub rewind_minutes: u32,
+    /// Usar caché de retroceso en disco (`true` en principal; `false` en secundarios del mosaico).
+    pub disk_cache: bool,
     pub input_conf: PathBuf,
     pub log_file: Option<PathBuf>,
     /// Apagar la sesión propia de mpv en el panel de medios de Windows (la app pone la suya).
@@ -226,6 +260,19 @@ impl MpvHandle {
         }
     }
 
+    /// Aplica las propiedades de caché del papel actual justo antes de cargar un flujo.
+    pub fn apply_cache_config(&self, config: &CacheConfig, cache_dir: &std::path::Path) {
+        self.set("demuxer-cache-dir", cache_dir.display().to_string());
+        self.set(
+            "cache-on-disk",
+            if config.disk_cache { "yes" } else { "no" },
+        );
+        self.set(
+            "demuxer-max-back-bytes",
+            format!("{}MiB", config.max_back_mib),
+        );
+    }
+
     /// Carga una URL. `options` son opciones por archivo (p. ej. `start=120`).
     pub fn load(&self, url: &str, options: &[(&str, String)]) {
         let opts: serde_json::Map<String, Value> = options
@@ -265,10 +312,23 @@ impl Drop for Mpv {
     }
 }
 
-fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
+fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
+    let cache = cache_config_for_role(opts.disk_cache, opts.rewind_minutes);
     let cache_dir = crate::paths::video_cache_dir();
-    // ~1 MiB/s a 1080p60: reservamos 64 MiB por minuto de retroceso (en disco, no en RAM).
-    let back_mib = (opts.rewind_minutes.max(1) * 64).min(4096);
+    args.push(format!(
+        "--demuxer-max-back-bytes={}MiB",
+        cache.max_back_mib
+    ));
+    args.push(format!(
+        "--cache-on-disk={}",
+        if cache.disk_cache { "yes" } else { "no" }
+    ));
+    // Siempre apuntamos a `mpv-cache` incluso en secundarios: si se promocionan después
+    // activando `cache-on-disk` por IPC, mpv escribirá en nuestra carpeta y nunca en `~~cache`.
+    args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
+}
+
+fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
     let mut args = vec![
         "--no-config".to_string(),
         format!("--input-ipc-server={pipe}"),
@@ -291,14 +351,12 @@ fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
         "--cache=yes".into(),
         "--demuxer-seekable-cache=yes".into(),
         "--demuxer-max-bytes=48MiB".into(),
-        format!("--demuxer-max-back-bytes={back_mib}MiB"),
-        "--cache-on-disk=yes".into(),
-        format!("--demuxer-cache-dir={}", cache_dir.display()),
         "--volume-max=130".into(),
         format!("--volume={:.0}", opts.volume.clamp(0.0, 130.0)),
         format!("--mute={}", if opts.muted { "yes" } else { "no" }),
         format!("--hwdec={}", if opts.hwdec { "auto-safe" } else { "no" }),
     ];
+    push_cache_args(&mut args, opts);
     match opts.wid {
         Some(wid) => {
             args.push(format!("--wid={wid}"));
@@ -319,18 +377,16 @@ fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
     args
 }
 
+/// Decide si se incluye `--media-controls=no` según el resultado de la detección en segundo plano.
+/// Sólo se pasa cuando se confirmó soporte (`Some(true)`) para no romper versiones antiguas de mpv.
+pub fn use_no_media_controls(supported: Option<bool>) -> bool {
+    matches!(supported, Some(true))
+}
+
 /// ¿Admite este mpv `--media-controls`? (desde 0.40; con un mpv más antiguo pasar la opción
-/// impediría que arrancase). Se consulta una vez por ejecutable con `--list-options`.
+/// impediría que arrancase). Se consulta en segundo plano con `--list-options`.
 pub fn supports_media_controls(exe: &std::path::Path) -> bool {
-    static CACHE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let map = cache.get_or_insert_with(HashMap::new);
-    if let Some(&known) = map.get(exe) {
-        return known;
-    }
-    let found = list_options(exe).is_some_and(|out| lists_option(&out, "--media-controls"));
-    map.insert(exe.to_path_buf(), found);
-    found
+    list_options(exe).is_some_and(|out| lists_option(&out, "--media-controls"))
 }
 
 fn list_options(exe: &std::path::Path) -> Option<String> {
@@ -542,6 +598,7 @@ mod tests {
             muted: false,
             hwdec: true,
             rewind_minutes: 5,
+            disk_cache: true,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
             no_media_controls: true,
@@ -550,8 +607,76 @@ mod tests {
         assert!(args.contains(&"--wid=1234".to_string()));
         assert!(args.contains(&"--demuxer-max-back-bytes=320MiB".to_string()));
         assert!(args.contains(&"--cache-on-disk=yes".to_string()));
+        assert!(args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")));
         assert!(args.contains(&"--media-controls=no".to_string()));
         assert!(args.contains(&"--input-ipc-server=\\\\.\\pipe\\x".to_string()));
+    }
+
+    #[test]
+    fn secondary_tile_disables_disk_cache_and_uses_small_back_buffer() {
+        /// Identificador ficticio de ventana hija para la prueba de argumentos.
+        const TEST_WID: isize = 5678;
+        /// Volumen intermedio de prueba.
+        const TEST_VOLUME: f64 = 50.0;
+        /// Minutos de retroceso configurados que deben ignorarse en secundarios sin caché en disco.
+        const TEST_REWIND_MINUTES: u32 = 10;
+
+        let opts = MpvOptions {
+            exe: PathBuf::from("mpv.exe"),
+            wid: Some(TEST_WID),
+            volume: TEST_VOLUME,
+            muted: true,
+            hwdec: true,
+            rewind_minutes: TEST_REWIND_MINUTES,
+            disk_cache: false,
+            input_conf: PathBuf::from("input.conf"),
+            log_file: None,
+            no_media_controls: false,
+        };
+        let args = build_args(&opts, r"\\.\pipe\sec");
+        assert!(args.contains(&"--cache-on-disk=no".to_string()));
+        assert!(!args.contains(&"--cache-on-disk=yes".to_string()));
+        assert!(
+            args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")),
+            "los secundarios también deben apuntar a mpv-cache para futuras promociones"
+        );
+        assert!(args.contains(&format!(
+            "--demuxer-max-back-bytes={SECONDARY_DEMUXER_BACK_MIB}MiB"
+        )));
+    }
+
+    #[test]
+    fn cache_config_for_role_computes_primary_and_secondary_limits() {
+        /// Minutos de retroceso habituales para el reproductor principal.
+        const REWIND_FIVE_MIN: u32 = 5;
+        /// Minutos exagerados para verificar el tope superior en disco.
+        const REWIND_EXCESSIVE_MIN: u32 = 1000;
+        /// Cero minutos debe acotarse a un mínimo de un minuto en el principal.
+        const REWIND_ZERO_MIN: u32 = 0;
+
+        let primary = cache_config_for_role(true, REWIND_FIVE_MIN);
+        assert_eq!(
+            primary,
+            CacheConfig {
+                disk_cache: true,
+                max_back_mib: REWIND_FIVE_MIN * PRIMARY_BACK_MIB_PER_MIN,
+            }
+        );
+
+        let min_primary = cache_config_for_role(true, REWIND_ZERO_MIN);
+        assert_eq!(min_primary.max_back_mib, PRIMARY_BACK_MIB_PER_MIN);
+
+        let capped = cache_config_for_role(true, REWIND_EXCESSIVE_MIN);
+        assert_eq!(capped.max_back_mib, MAX_PRIMARY_BACK_MIB);
+
+        let secondary = cache_config_for_role(false, REWIND_FIVE_MIN);
+        assert_eq!(
+            secondary,
+            CacheConfig {
+                disk_cache: false,
+                max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
+            }
+        );
     }
 
     #[test]
@@ -591,5 +716,12 @@ mod tests {
         let err = next_pipe_name_with(|_| bail!("fallo simulado de CSPRNG"))
             .expect_err("debe fallar si BCryptGenRandom falla");
         assert!(err.to_string().contains("fallo simulado"));
+    }
+
+    #[test]
+    fn media_controls_option_only_enabled_when_confirmed_supported() {
+        assert!(use_no_media_controls(Some(true)));
+        assert!(!use_no_media_controls(Some(false)));
+        assert!(!use_no_media_controls(None));
     }
 }

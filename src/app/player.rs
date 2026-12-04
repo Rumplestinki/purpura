@@ -15,6 +15,12 @@ use crate::streamlink::{self, ProbeError, StreamOpts};
 use crate::win::{self, PixelRect, RawHwnd};
 
 pub const MAX_TILES: usize = 6;
+/// Tope de posiciones guardadas de vídeos (VOD) en `config.json`.
+const MAX_VOD_POSITIONS: usize = 200;
+/// Índice del reproductor principal al abrir el primer vídeo o directo.
+const PRIMARY_TILE_IDX: usize = 0;
+/// Cantidad de reproductores cuando sólo hay uno abierto.
+const SINGLE_TILE_COUNT: usize = 1;
 /// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
 /// Windows, para que un doble clic sólo cambie la pantalla completa.
 fn click_delay() -> Duration {
@@ -144,7 +150,7 @@ pub enum PlayerEv {
     },
     Direct {
         epoch: u64,
-        result: Result<String, String>,
+        result: Result<streamlink::DirectProbe, ProbeError>,
         start: Option<f64>,
     },
     ClipSaved(Result<PathBuf, String>),
@@ -178,9 +184,47 @@ pub struct Tile {
     /// Recorte aplicado a la ventana del vídeo: (ancho, alto, agujeros); vacío = sin recorte.
     cut: (i32, i32, Vec<PixelRect>),
     log_slot: usize,
+    /// Caché en disco pedida para este tile (se actualiza al lanzar/recargar porque `set_property`
+    /// no espera confirmación de mpv).
+    pub(super) disk_cache: bool,
 }
 
 impl Tile {
+    fn new(
+        id: u64,
+        host: RawHwnd,
+        mpv: Mpv,
+        props: Arc<Mutex<Props>>,
+        log_slot: usize,
+        disk_cache: bool,
+    ) -> Self {
+        Self {
+            id,
+            host,
+            mpv: Some(mpv),
+            props,
+            source: None,
+            epoch: 0,
+            status: TileStatus::Idle,
+            qualities: Vec::new(),
+            battery_prev: None,
+            speed: 1.0,
+            quality: "best".into(),
+            server: None,
+            last_rect: None,
+            hidden: true,
+            placed: false,
+            meta: Meta::default(),
+            last_vod_save: Instant::now(),
+            show_quality: false,
+            listen_prev: None,
+            extra_audio: false,
+            cut: (0, 0, Vec::new()),
+            log_slot,
+            disk_cache,
+        }
+    }
+
     pub fn props(&self) -> Props {
         self.props.lock().map(|p| p.clone()).unwrap_or_default()
     }
@@ -292,7 +336,16 @@ pub fn parse_channel(input: &str) -> Option<String> {
     valid.then_some(s)
 }
 
+/// Decide si el reproductor `idx` debe usar caché de retroceso en disco (papel principal).
+pub(super) fn tile_uses_disk_cache(idx: usize, focused: usize, total: usize) -> bool {
+    total <= 1 || idx == focused
+}
+
 impl App {
+    pub(super) fn tile_wants_disk_cache(&self, idx: usize) -> bool {
+        tile_uses_disk_cache(idx, self.focused, self.tiles.len())
+    }
+
     fn stream_opts(&self) -> StreamOpts {
         StreamOpts {
             low_latency: self.cfg.low_latency,
@@ -300,14 +353,13 @@ impl App {
         }
     }
 
-    fn spawn_mpv(
+    fn build_mpv_options(
         &self,
         host: RawHwnd,
-        id: u64,
-        props: Arc<Mutex<Props>>,
         muted: bool,
         slot: usize,
-    ) -> Result<Mpv, String> {
+        disk_cache: bool,
+    ) -> Result<MpvOptions, String> {
         let exe = self
             .tools
             .mpv
@@ -318,21 +370,35 @@ impl App {
             .input_conf
             .clone()
             .ok_or("No se pudo preparar la configuración de mpv.")?;
-        let no_media_controls = self.media.is_some() && crate::mpv::supports_media_controls(&exe);
-        let opts = MpvOptions {
+        let no_media_controls = self.media.is_some()
+            && crate::mpv::use_no_media_controls(self.tools.mpv_media_controls);
+        Ok(MpvOptions {
             exe,
             wid: Some(host),
             volume: self.cfg.volume,
             muted,
             hwdec: self.cfg.hwdec,
             rewind_minutes: self.cfg.rewind_minutes,
+            disk_cache,
             input_conf,
             // El registro de mpv es muy detallado: sólo se activa para diagnosticar problemas.
             log_file: std::env::var_os("PURPURA_MPV_LOG")
                 .map(|_| crate::paths::logs_dir().join(format!("mpv-{slot}.log"))),
             // Con nuestra sesión de medios activa, la de mpv sobraría (saldrían dos).
             no_media_controls,
-        };
+        })
+    }
+
+    fn spawn_mpv(
+        &self,
+        host: RawHwnd,
+        id: u64,
+        props: Arc<Mutex<Props>>,
+        muted: bool,
+        slot: usize,
+        disk_cache: bool,
+    ) -> Result<Mpv, String> {
+        let opts = self.build_mpv_options(host, muted, slot, disk_cache)?;
         let bridge = self.bridge.clone();
         let repaint = self.bridge.clone();
         Mpv::spawn(&self.bridge.rt, &opts, move |ev| match ev {
@@ -353,7 +419,7 @@ impl App {
         .map_err(|e| format!("{e:#}"))
     }
 
-    fn create_tile(&mut self, muted: bool) -> Result<usize, String> {
+    fn create_tile(&mut self, muted: bool, disk_cache: bool) -> Result<usize, String> {
         if self.tiles.len() >= MAX_TILES {
             return Err(format!(
                 "El mosaico admite como máximo {MAX_TILES} directos."
@@ -372,37 +438,15 @@ impl App {
             vid_on: true,
             ..Default::default()
         }));
-        let mpv = match self.spawn_mpv(host, id, props.clone(), muted, slot) {
+        let mpv = match self.spawn_mpv(host, id, props.clone(), muted, slot, disk_cache) {
             Ok(m) => m,
             Err(e) => {
                 win::destroy(host);
                 return Err(e);
             }
         };
-        self.tiles.push(Tile {
-            id,
-            host,
-            mpv: Some(mpv),
-            props,
-            source: None,
-            epoch: 0,
-            status: TileStatus::Idle,
-            qualities: Vec::new(),
-            battery_prev: None,
-            speed: 1.0,
-            quality: "best".into(),
-            server: None,
-            last_rect: None,
-            hidden: true,
-            placed: false,
-            meta: Meta::default(),
-            last_vod_save: Instant::now(),
-            show_quality: false,
-            listen_prev: None,
-            extra_audio: false,
-            cut: (0, 0, Vec::new()),
-            log_slot: slot,
-        });
+        self.tiles
+            .push(Tile::new(id, host, mpv, props, slot, disk_cache));
         Ok(self.tiles.len() - 1)
     }
 
@@ -414,7 +458,9 @@ impl App {
         if !self.tiles.is_empty() {
             return Some(self.focused.min(self.tiles.len() - 1));
         }
-        match self.create_tile(false) {
+        let disk_cache =
+            tile_uses_disk_cache(PRIMARY_TILE_IDX, PRIMARY_TILE_IDX, SINGLE_TILE_COUNT);
+        match self.create_tile(false, disk_cache) {
             Ok(i) => {
                 self.focused = i;
                 Some(i)
@@ -476,7 +522,9 @@ impl App {
         }
         // Si se veía uno solo en grande, se vuelve al mosaico para ver el nuevo.
         self.solo = None;
-        match self.create_tile(true) {
+        let next_idx = self.tiles.len();
+        let disk_cache = tile_uses_disk_cache(next_idx, self.focused, next_idx + 1);
+        match self.create_tile(true, disk_cache) {
             Ok(idx) => {
                 self.ensure_chat(&login);
                 self.cfg.remember_channel(&login);
@@ -559,31 +607,57 @@ impl App {
             }
             return;
         };
-        let opts = self.stream_opts();
-        // mpv pudo cerrarse: se vuelve a lanzar.
+        if !self.ensure_tile_mpv(idx) {
+            return;
+        }
+        let (tile_id, epoch) = self.reset_tile_for_source(idx, source.clone(), quality.clone());
+        let light = self.cfg.light_mosaic && idx != self.focused && self.tiles.len() > 1;
+        self.spawn_source_tasks(SourceLaunch {
+            sl,
+            tile_id,
+            epoch,
+            source,
+            quality,
+            start,
+            light,
+        });
+    }
+
+    fn ensure_tile_mpv(&mut self, idx: usize) -> bool {
         let respawn = self.tiles[idx].mpv.as_mut().is_none_or(|m| !m.is_running());
-        if respawn {
-            let t = &self.tiles[idx];
-            let (host, id, props, muted, slot) = (
-                t.host,
-                t.id,
-                t.props.clone(),
-                idx != self.focused && !t.extra_audio,
-                t.log_slot,
-            );
-            match self.spawn_mpv(host, id, props, muted, slot) {
-                Ok(m) => self.tiles[idx].mpv = Some(m),
-                Err(e) => {
-                    self.tiles[idx].status = TileStatus::Error(e);
-                    return;
-                }
+        if !respawn {
+            return true;
+        }
+        let t = &self.tiles[idx];
+        let (host, id, props, muted, slot) = (
+            t.host,
+            t.id,
+            t.props.clone(),
+            idx != self.focused && !t.extra_audio,
+            t.log_slot,
+        );
+        let disk_cache = self.tile_wants_disk_cache(idx);
+        match self.spawn_mpv(host, id, props, muted, slot, disk_cache) {
+            Ok(m) => {
+                self.tiles[idx].mpv = Some(m);
+                self.tiles[idx].disk_cache = disk_cache;
+                true
+            }
+            Err(e) => {
+                self.tiles[idx].status = TileStatus::Error(e);
+                false
             }
         }
+    }
+
+    fn reset_tile_for_source(&mut self, idx: usize, source: Source, quality: String) -> (u64, u64) {
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
-        let epoch = tile.epoch;
-        if let Some(mut s) = tile.server.take() {
-            let _ = s.start_kill();
+        if let Some(mut s) = tile.server.take()
+            && let Err(e) = s.start_kill()
+        {
+            log::debug!("no se pudo detener el proceso anterior de streamlink: {e}");
         }
         if let Some(m) = tile.mpv() {
             m.stop();
@@ -594,7 +668,7 @@ impl App {
             p.duration = None;
             p.video = None;
         }
-        tile.source = Some(source.clone());
+        tile.source = Some(source);
         tile.status = TileStatus::Starting;
         if tile.speed != 1.0 {
             tile.speed = 1.0;
@@ -602,85 +676,100 @@ impl App {
                 m.set("speed", 1.0);
             }
         }
-        tile.quality = quality.clone();
+        apply_source_role_state(
+            &mut tile.quality,
+            &mut tile.disk_cache,
+            quality,
+            want_disk_cache,
+        );
         tile.show_quality = false;
         tile.meta = Meta::default();
-        let tile_id = tile.id;
-        let b = self.bridge.clone();
-        let send = move |ev: PlayerEv| b.send(Event::Player { tile: tile_id, ev });
+        (tile.id, tile.epoch)
+    }
 
-        let light = self.cfg.light_mosaic && idx != self.focused && self.tiles.len() > 1;
+    fn spawn_source_tasks(&self, launch: SourceLaunch) {
+        let SourceLaunch {
+            sl,
+            tile_id,
+            epoch,
+            source,
+            quality,
+            start,
+            light,
+        } = launch;
         match source {
-            Source::Live { login } if light => {
-                // Directo secundario del mosaico: URL HLS directa, sin proceso de Streamlink.
+            Source::Live { login } if !light => {
                 let url = streamlink::channel_url(&login);
-                let (sl2, opts2, url2, send2) =
-                    (sl.clone(), opts.clone(), url.clone(), send.clone());
-                self.bridge.spawn(async move {
-                    let result = streamlink::probe(&sl2, &url2, &opts2).await;
-                    send2(PlayerEv::Probed { epoch, result });
-                });
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.bridge.spawn(async move {
-                    let result = streamlink::stream_url(&sl, &url, &fallbacks, &opts)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    send(PlayerEv::Direct {
-                        epoch,
-                        result,
-                        start: None,
-                    });
-                });
+                self.spawn_live_server_tasks(sl, tile_id, epoch, url, fallbacks);
             }
             Source::Live { login } => {
                 let url = streamlink::channel_url(&login);
-                let (sl2, opts2, url2, send2) =
-                    (sl.clone(), opts.clone(), url.clone(), send.clone());
-                self.bridge.spawn(async move {
-                    let result = streamlink::probe(&sl2, &url2, &opts2).await;
-                    send2(PlayerEv::Probed { epoch, result });
-                });
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.bridge.spawn(async move {
-                    let result = streamlink::start_live_server(&sl, &url, &fallbacks, &opts)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    send(PlayerEv::Server { epoch, result });
-                });
+                self.spawn_direct_task(sl, tile_id, epoch, url, fallbacks, None);
             }
             Source::Vod { id, .. } => {
                 let url = streamlink::vod_url(&id);
-                let (sl2, opts2, url2, send2) =
-                    (sl.clone(), opts.clone(), url.clone(), send.clone());
-                self.bridge.spawn(async move {
-                    let result = streamlink::probe(&sl2, &url2, &opts2).await;
-                    send2(PlayerEv::Probed { epoch, result });
-                });
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.bridge.spawn(async move {
-                    let result = streamlink::stream_url(&sl, &url, &fallbacks, &opts)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    send(PlayerEv::Direct {
-                        epoch,
-                        result,
-                        start,
-                    });
-                });
+                self.spawn_direct_task(sl, tile_id, epoch, url, fallbacks, start);
             }
             Source::Clip { url, .. } => {
-                self.bridge.spawn(async move {
-                    let result = streamlink::stream_url(&sl, &url, "best", &opts)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    send(PlayerEv::Direct {
-                        epoch,
-                        result,
-                        start: None,
-                    });
-                });
+                self.spawn_direct_task(sl, tile_id, epoch, url, "best".into(), None);
             }
         }
+    }
+
+    fn spawn_live_server_tasks(
+        &self,
+        sl: PathBuf,
+        tile_id: u64,
+        epoch: u64,
+        url: String,
+        fallbacks: String,
+    ) {
+        let opts = self.stream_opts();
+        let (b1, sl2, opts2, url2) = (self.bridge.clone(), sl.clone(), opts.clone(), url.clone());
+        self.bridge.spawn(async move {
+            let result = streamlink::probe(&sl2, &url2, &opts2).await;
+            b1.send(Event::Player {
+                tile: tile_id,
+                ev: PlayerEv::Probed { epoch, result },
+            });
+        });
+        let b2 = self.bridge.clone();
+        self.bridge.spawn(async move {
+            let result = streamlink::start_live_server(&sl, &url, &fallbacks, &opts)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b2.send(Event::Player {
+                tile: tile_id,
+                ev: PlayerEv::Server { epoch, result },
+            });
+        });
+    }
+
+    fn spawn_direct_task(
+        &self,
+        sl: PathBuf,
+        tile_id: u64,
+        epoch: u64,
+        url: String,
+        quality: String,
+        start: Option<f64>,
+    ) {
+        let opts = self.stream_opts();
+        let b = self.bridge.clone();
+        self.bridge.spawn(async move {
+            let result = streamlink::probe_direct(&sl, &url, &quality, &opts).await;
+            b.send(Event::Player {
+                tile: tile_id,
+                ev: PlayerEv::Direct {
+                    epoch,
+                    result,
+                    start,
+                },
+            });
+        });
     }
 
     /// Cambio de calidad elegido a mano: se respeta aunque se vaya con batería.
@@ -799,87 +888,13 @@ impl App {
             return;
         };
         match ev {
-            PlayerEv::Probed { epoch, result } => {
-                let tile = &mut self.tiles[idx];
-                if tile.epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(p) => {
-                        tile.qualities = p.qualities;
-                        tile.meta = Meta {
-                            title: p.title,
-                            category: p.category,
-                            author: p.author,
-                        };
-                    }
-                    Err(ProbeError::Offline) => {
-                        if matches!(tile.source, Some(Source::Live { .. })) {
-                            tile.status = TileStatus::Offline;
-                            if let Some(mut s) = tile.server.take() {
-                                let _ = s.start_kill();
-                            }
-                            if let Some(m) = tile.mpv() {
-                                m.stop();
-                            }
-                        }
-                    }
-                    Err(ProbeError::Failed(e)) => log::warn!("probe: {e}"),
-                }
-            }
-            PlayerEv::Server { epoch, result } => {
-                let tile = &mut self.tiles[idx];
-                if tile.epoch != epoch || tile.status == TileStatus::Offline {
-                    return; // el servidor sobrante se mata al soltarlo
-                }
-                match result {
-                    Ok(server) => {
-                        if let Some(m) = tile.mpv() {
-                            m.load(&server.url, &[]);
-                        }
-                        tile.server = Some(server.child);
-                    }
-                    Err(e) => {
-                        tile.status = if e.contains("No playable streams")
-                            || e.contains("could not be found")
-                        {
-                            TileStatus::Offline
-                        } else {
-                            TileStatus::Error(e)
-                        };
-                    }
-                }
-            }
+            PlayerEv::Probed { epoch, result } => self.handle_probed(idx, epoch, result),
+            PlayerEv::Server { epoch, result } => self.handle_server(idx, epoch, result),
             PlayerEv::Direct {
                 epoch,
                 result,
                 start,
-            } => {
-                let tile = &mut self.tiles[idx];
-                if tile.epoch != epoch {
-                    return;
-                }
-                match result {
-                    Ok(url) => {
-                        let opts: Vec<(&str, String)> = start
-                            .filter(|s| *s > 5.0)
-                            .map(|s| vec![("start", format!("{s:.1}"))])
-                            .unwrap_or_default();
-                        if let Some(m) = tile.mpv() {
-                            m.load(&url, &opts);
-                        }
-                    }
-                    Err(e) => {
-                        tile.status = if e.contains("No playable streams")
-                            || e.contains("could not be found")
-                        {
-                            TileStatus::Offline
-                        } else {
-                            TileStatus::Error(e)
-                        };
-                    }
-                }
-            }
+            } => self.handle_direct(idx, epoch, result, start),
             PlayerEv::ClipSaved(result) => match result {
                 Ok(path) => {
                     if let Some(m) = self.tiles[idx].mpv() {
@@ -890,6 +905,94 @@ impl App {
                 Err(e) => self.notice(format!("No se pudo guardar el clip: {e}")),
             },
             PlayerEv::Mpv(ev) => self.handle_mpv(idx, ev),
+        }
+    }
+
+    fn handle_probed(
+        &mut self,
+        idx: usize,
+        epoch: u64,
+        result: Result<streamlink::Probe, ProbeError>,
+    ) {
+        let tile = &mut self.tiles[idx];
+        if tile.epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(p) => apply_probe_meta(tile, p),
+            Err(ProbeError::Offline) => mark_live_offline(tile),
+            Err(ProbeError::Failed(e)) => log::warn!("probe: {e}"),
+        }
+    }
+
+    fn handle_server(
+        &mut self,
+        idx: usize,
+        epoch: u64,
+        result: Result<streamlink::LiveServer, String>,
+    ) {
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
+        let rewind_minutes = self.cfg.rewind_minutes;
+        let tile = &mut self.tiles[idx];
+        if tile.epoch != epoch || tile.status == TileStatus::Offline {
+            return; // el servidor sobrante se mata al soltarlo
+        }
+        match result {
+            Ok(server) => {
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
+                if let Some(m) = tile.mpv() {
+                    m.load(&server.url, &[]);
+                }
+                tile.server = Some(server.child);
+            }
+            Err(e) => {
+                tile.status =
+                    if e.contains("No playable streams") || e.contains("could not be found") {
+                        TileStatus::Offline
+                    } else {
+                        TileStatus::Error(e)
+                    };
+            }
+        }
+    }
+
+    fn handle_direct(
+        &mut self,
+        idx: usize,
+        epoch: u64,
+        result: Result<streamlink::DirectProbe, ProbeError>,
+        start: Option<f64>,
+    ) {
+        /// Umbral mínimo en segundos para reanudar un vídeo desde la posición guardada.
+        const MIN_RESUME_SECS: f64 = 5.0;
+        let want_disk_cache = self.tile_wants_disk_cache(idx);
+        let rewind_minutes = self.cfg.rewind_minutes;
+        let tile = &mut self.tiles[idx];
+        if tile.epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(direct) => {
+                if should_store_direct_meta(tile.source.as_ref()) {
+                    apply_probe_meta(tile, direct.probe);
+                }
+                let opts: Vec<(&str, String)> = start
+                    .filter(|s| *s > MIN_RESUME_SECS)
+                    .map(|s| vec![("start", format!("{s:.1}"))])
+                    .unwrap_or_default();
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
+                if let Some(m) = tile.mpv() {
+                    m.load(&direct.url, &opts);
+                }
+            }
+            Err(err) => {
+                let status = direct_error_status(tile.source.as_ref(), err);
+                if status == TileStatus::Offline {
+                    mark_live_offline(tile);
+                } else {
+                    tile.status = status;
+                }
+            }
         }
     }
 
@@ -985,15 +1088,16 @@ impl App {
         if let (Some(pos), Some(dur)) = (p.time_pos, p.duration) {
             let id = id.clone();
             if pos > 30.0 && pos < dur - 30.0 {
-                self.cfg.vod_positions.insert(id, pos);
+                self.cfg.vod_positions.insert(id.clone(), pos);
             } else {
                 self.cfg.vod_positions.remove(&id);
             }
-            if self.cfg.vod_positions.len() > 200 {
-                let first = self.cfg.vod_positions.keys().next().cloned();
-                if let Some(k) = first {
-                    self.cfg.vod_positions.remove(&k);
-                }
+            while self.cfg.vod_positions.len() > MAX_VOD_POSITIONS {
+                let Some(victim) = self.cfg.vod_positions.keys().find(|k| *k != &id).cloned()
+                else {
+                    break;
+                };
+                self.cfg.vod_positions.remove(&victim);
             }
             self.mark_dirty();
         }
@@ -1137,7 +1241,13 @@ impl App {
             self.cfg.volume = v;
         }
         if let Some(l) = login {
-            self.cfg.channel_volumes.insert(l, v);
+            let open: Vec<String> = self
+                .tiles
+                .iter()
+                .filter_map(|tile| tile.live_login().map(str::to_string))
+                .collect();
+            let open_refs: Vec<&str> = open.iter().map(String::as_str).collect();
+            self.cfg.set_channel_volume(l, v, &open_refs);
         }
         self.mark_dirty();
     }
@@ -1775,6 +1885,93 @@ impl App {
     }
 }
 
+struct SourceLaunch {
+    sl: PathBuf,
+    tile_id: u64,
+    epoch: u64,
+    source: Source,
+    quality: String,
+    start: Option<f64>,
+    light: bool,
+}
+
+/// Actualiza de inmediato la calidad y caché en disco pedidas al iniciar una carga,
+/// evitando que una segunda pasada inmediata de `apply_roles` lance otro Streamlink.
+fn apply_source_role_state(
+    tile_quality: &mut String,
+    tile_disk_cache: &mut bool,
+    quality: String,
+    want_disk_cache: bool,
+) {
+    *tile_quality = quality;
+    *tile_disk_cache = want_disk_cache;
+}
+
+/// En clips no se guardan calidades para no ofrecer un selector sin efecto que pise `preferred_quality`.
+fn should_store_direct_meta(source: Option<&Source>) -> bool {
+    !matches!(source, Some(Source::Clip { .. }))
+}
+
+/// Traduce un fallo de `probe_direct` al estado del reproductor según el tipo de fuente,
+/// evitando mensajes de «no está en directo» para vídeos grabados o clips.
+fn direct_error_status(source: Option<&Source>, err: ProbeError) -> TileStatus {
+    match source {
+        Some(Source::Live { .. }) => match err {
+            ProbeError::Offline => TileStatus::Offline,
+            ProbeError::Failed(e)
+                if e.contains("No playable streams") || e.contains("could not be found") =>
+            {
+                TileStatus::Offline
+            }
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        Some(Source::Vod { .. }) => match err {
+            ProbeError::Offline => TileStatus::Error(
+                "Este vídeo no está disponible o no tiene flujos reproducibles.".into(),
+            ),
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        Some(Source::Clip { .. }) => match err {
+            ProbeError::Offline => TileStatus::Error(
+                "Este clip no está disponible o no tiene flujos reproducibles.".into(),
+            ),
+            ProbeError::Failed(e) => TileStatus::Error(e),
+        },
+        None => TileStatus::Error(err.to_string()),
+    }
+}
+
+fn apply_tile_cache_before_load(tile: &mut Tile, want_disk_cache: bool, rewind_minutes: u32) {
+    let cache = crate::mpv::cache_config_for_role(want_disk_cache, rewind_minutes);
+    if let Some(m) = tile.mpv() {
+        m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
+    }
+    tile.disk_cache = cache.disk_cache;
+}
+
+fn apply_probe_meta(tile: &mut Tile, p: streamlink::Probe) {
+    tile.qualities = p.qualities;
+    tile.meta = Meta {
+        title: p.title,
+        category: p.category,
+        author: p.author,
+    };
+}
+
+fn mark_live_offline(tile: &mut Tile) {
+    if matches!(tile.source, Some(Source::Live { .. })) {
+        tile.status = TileStatus::Offline;
+        if let Some(mut s) = tile.server.take()
+            && let Err(e) = s.start_kill()
+        {
+            log::debug!("no se pudo detener streamlink al marcar canal desconectado: {e}");
+        }
+        if let Some(m) = tile.mpv() {
+            m.stop();
+        }
+    }
+}
+
 fn status_text(t: &Tile) -> String {
     match &t.status {
         TileStatus::Starting | TileStatus::Idle => "Conectando…".into(),
@@ -1830,5 +2027,132 @@ mod tests {
             &json!({"seekable-ranges":[{"start":1.0,"end":9.0}]}),
         );
         assert_eq!(p.cache, Some((1.0, 9.0)));
+    }
+
+    #[test]
+    fn tile_disk_cache_role_follows_focus_and_single_tile() {
+        /// Índice del primer reproductor del mosaico.
+        const FIRST_IDX: usize = 0;
+        /// Índice de un reproductor secundario del mosaico.
+        const SECOND_IDX: usize = 1;
+        /// Reproducción de un único directo.
+        const SINGLE_TILE: usize = 1;
+        /// Mosaico con varios directos activos.
+        const MULTI_TILES: usize = 3;
+
+        assert!(tile_uses_disk_cache(FIRST_IDX, FIRST_IDX, SINGLE_TILE));
+        assert!(tile_uses_disk_cache(FIRST_IDX, FIRST_IDX, MULTI_TILES));
+        assert!(tile_uses_disk_cache(SECOND_IDX, SECOND_IDX, MULTI_TILES));
+        assert!(!tile_uses_disk_cache(SECOND_IDX, FIRST_IDX, MULTI_TILES));
+        assert!(!tile_uses_disk_cache(FIRST_IDX, SECOND_IDX, MULTI_TILES));
+    }
+
+    #[test]
+    fn direct_error_status_never_says_offline_for_vod_or_clip() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "Resumen".into(),
+        };
+        let clip = Source::Clip {
+            url: "https://clips.twitch.tv/Ejemplo".into(),
+            login: "ibai".into(),
+            title: "Jugada".into(),
+        };
+
+        assert_eq!(
+            direct_error_status(Some(&live), ProbeError::Offline),
+            TileStatus::Offline
+        );
+        assert_eq!(
+            direct_error_status(
+                Some(&live),
+                ProbeError::Failed("No playable streams found".into())
+            ),
+            TileStatus::Offline
+        );
+
+        for src in [&vod, &clip] {
+            match direct_error_status(Some(src), ProbeError::Offline) {
+                TileStatus::Error(msg) => {
+                    assert!(
+                        !msg.to_lowercase().contains("en directo"),
+                        "un VOD o clip no debe decir 'en directo': {msg}"
+                    );
+                }
+                other => panic!("estado inesperado para VOD/clip: {other:?}"),
+            }
+            assert!(matches!(
+                direct_error_status(
+                    Some(src),
+                    ProbeError::Failed("No playable streams found".into())
+                ),
+                TileStatus::Error(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn direct_probe_meta_keeps_clip_qualities_empty() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "Resumen".into(),
+        };
+        let clip = Source::Clip {
+            url: "https://clips.twitch.tv/Ejemplo".into(),
+            login: "ibai".into(),
+            title: "Jugada".into(),
+        };
+        assert!(should_store_direct_meta(Some(&live)));
+        assert!(should_store_direct_meta(Some(&vod)));
+        assert!(!should_store_direct_meta(Some(&clip)));
+    }
+
+    #[test]
+    fn consecutive_role_passes_after_promotion_trigger_only_one_reload() {
+        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_roles`.
+        const EXPECTED_RELOADS: usize = 1;
+
+        for (initial_quality, preferred, secondary, expected_quality) in [
+            ("best", "best", "best", "best"),
+            ("audio_only", "best", "480p", "audio_only"),
+            ("480p", "best", "480p", "best"),
+        ] {
+            let mut quality = initial_quality.to_string();
+            let mut disk_cache = false;
+            let want_disk_cache = true;
+            let mut reloads = 0usize;
+
+            for _ in 0..2 {
+                if let Some(next_q) = super::super::mosaic::role_reload_quality(
+                    &quality,
+                    true,
+                    preferred,
+                    secondary,
+                    disk_cache,
+                    want_disk_cache,
+                ) {
+                    apply_source_role_state(&mut quality, &mut disk_cache, next_q, want_disk_cache);
+                    reloads += 1;
+                }
+            }
+
+            assert_eq!(
+                reloads, EXPECTED_RELOADS,
+                "dos pasadas seguidas tras promocionar ({initial_quality}) deben lanzar un solo Streamlink"
+            );
+            assert_eq!(quality, expected_quality);
+            assert!(
+                disk_cache,
+                "la caché pedida debe quedar fijada al iniciar la recarga"
+            );
+        }
     }
 }

@@ -2,14 +2,18 @@
 //! ignorados, sólo menciones), densidad de las líneas, chat combinado del mosaico (los
 //! mensajes de todos los directos, ordenados por hora) y chat en ventana aparte.
 
+use std::sync::Arc;
+
 use eframe::egui;
 
 use super::chat_view::LineAction;
 use super::{App, ChannelChat, widgets};
-use crate::chat::{ChatLine, contains_any_ci};
+use crate::chat::ChatLine;
 
 /// Mensajes que se dibujan como máximo (los demás se conservan para los momentos y el historial).
 const VISIBLE_LINES: usize = 220;
+/// Margen en puntos desde el fondo del chat para considerar que el usuario pausó el desplazamiento.
+const PAUSED_SCROLL_MARGIN: f32 = 40.0;
 /// Alto aproximado de una línea de chat, para saber si está a la vista antes de dibujarla.
 /// Generoso a propósito: un mensaje largo que empieza por encima del borde puede tener
 /// emotes a la vista.
@@ -24,6 +28,177 @@ pub fn density_spacing(density: u8) -> (f32, i8) {
         0 => (0.0, 0),
         2 => (5.0, 3),
         _ => (1.0, 1),
+    }
+}
+
+/// Pre-normaliza a minúsculas y sin espacios las palabras ocultas del filtro.
+pub fn normalize_hidden_words(words: &[String]) -> Vec<String> {
+    words
+        .iter()
+        .map(|w| w.trim().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Comprueba si `text` contiene alguna palabra ya normalizada a minúsculas.
+fn contains_any_normalized(text: &str, normalized_words: &[String]) -> bool {
+    if normalized_words.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    normalized_words.iter().any(|w| lower.contains(w.as_str()))
+}
+
+/// Caché de palabras ocultas normalizadas: sólo se recalcula cuando cambia la lista original.
+#[derive(Debug, Default)]
+pub(super) struct NormalizedWords {
+    source: Vec<String>,
+    normalized: Vec<String>,
+}
+
+impl NormalizedWords {
+    pub(super) fn get(&mut self, words: &[String]) -> &[String] {
+        if self.source.as_slice() != words {
+            self.source = words.to_vec();
+            self.normalized = normalize_hidden_words(words);
+        }
+        &self.normalized
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatLinesStamp {
+    login: String,
+    version: u64,
+    len: usize,
+    front_id: Option<String>,
+    back_id: Option<String>,
+}
+
+impl ChatLinesStamp {
+    fn of(chat: &ChannelChat) -> Self {
+        Self {
+            login: chat.login.clone(),
+            version: chat.lines_version,
+            len: chat.lines.len(),
+            front_id: chat.lines.front().map(|l| l.id.clone()),
+            back_id: chat.lines.back().map(|l| l.id.clone()),
+        }
+    }
+
+    fn matches(&self, chat: &ChannelChat) -> bool {
+        self.login == chat.login
+            && self.version == chat.lines_version
+            && self.len == chat.lines.len()
+            && self.front_id.as_deref() == chat.lines.front().map(|l| l.id.as_str())
+            && self.back_id.as_deref() == chat.lines.back().map(|l| l.id.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CombinedCacheKey {
+    me: String,
+    only_mentions: bool,
+    hide_bots: bool,
+    bots: Vec<String>,
+    hidden_words: Vec<String>,
+    ignored: Vec<String>,
+    stamps: Vec<ChatLinesStamp>,
+}
+
+impl CombinedCacheKey {
+    fn of(filter: &LineFilter<'_>, chat: &ChannelChat, others: &[ChannelChat]) -> Self {
+        let stamps = std::iter::once(chat)
+            .chain(others.iter())
+            .map(ChatLinesStamp::of)
+            .collect();
+        Self {
+            me: filter.me.to_string(),
+            only_mentions: filter.only_mentions,
+            hide_bots: filter.hide_bots,
+            bots: filter.bots.to_vec(),
+            hidden_words: filter.hidden_words.to_vec(),
+            ignored: filter.ignored.to_vec(),
+            stamps,
+        }
+    }
+
+    fn matches(&self, filter: &LineFilter<'_>, chat: &ChannelChat, others: &[ChannelChat]) -> bool {
+        self.me == filter.me
+            && self.only_mentions == filter.only_mentions
+            && self.hide_bots == filter.hide_bots
+            && self.bots.as_slice() == filter.bots
+            && self.hidden_words.as_slice() == filter.hidden_words
+            && self.ignored.as_slice() == filter.ignored
+            && self.stamps.len() == others.len() + 1
+            && std::iter::once(chat)
+                .chain(others.iter())
+                .zip(&self.stamps)
+                .all(|(c, stamp)| stamp.matches(c))
+    }
+}
+
+/// Caché de índices `(canal, línea)` ya filtrados y ordenados para evitar reordenar cada fotograma.
+#[derive(Debug, Default)]
+pub(super) struct CombinedLinesCache {
+    key: Option<CombinedCacheKey>,
+    entries: Arc<[(usize, usize)]>,
+    rebuilds: usize,
+}
+
+impl CombinedLinesCache {
+    pub(super) fn get_or_build(
+        &mut self,
+        filter: &LineFilter<'_>,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+    ) -> Arc<[(usize, usize)]> {
+        if self
+            .key
+            .as_ref()
+            .is_some_and(|k| k.matches(filter, chat, others))
+        {
+            return Arc::clone(&self.entries);
+        }
+        let mut entries = build_filtered_indices(filter, chat, others);
+        if !others.is_empty() {
+            // Cada chat ya va en orden; la ordenación estable respeta el orden de llegada.
+            entries.sort_by_key(|&(src, idx)| line_at(chat, others, src, idx).map(|l| l.time));
+        }
+        let shared: Arc<[(usize, usize)]> = entries.into();
+        self.key = Some(CombinedCacheKey::of(filter, chat, others));
+        self.entries = Arc::clone(&shared);
+        self.rebuilds += 1;
+        shared
+    }
+}
+
+fn build_filtered_indices(
+    filter: &LineFilter<'_>,
+    chat: &ChannelChat,
+    others: &[ChannelChat],
+) -> Vec<(usize, usize)> {
+    let mut entries = Vec::new();
+    for (src, c) in std::iter::once(chat).chain(others.iter()).enumerate() {
+        for (idx, line) in c.lines.iter().enumerate() {
+            if filter.shows(line) {
+                entries.push((src, idx));
+            }
+        }
+    }
+    entries
+}
+
+fn line_at<'a>(
+    chat: &'a ChannelChat,
+    others: &'a [ChannelChat],
+    src: usize,
+    idx: usize,
+) -> Option<&'a ChatLine> {
+    if src == 0 {
+        chat.lines.get(idx)
+    } else {
+        others.get(src - 1).and_then(|c| c.lines.get(idx))
     }
 }
 
@@ -46,7 +221,7 @@ impl LineFilter<'_> {
         if self.hide_bots && self.bots.iter().any(|b| b.eq_ignore_ascii_case(login)) {
             return false;
         }
-        if !self.hidden_words.is_empty() && contains_any_ci(&line.text, self.hidden_words) {
+        if contains_any_normalized(&line.text, self.hidden_words) {
             return false;
         }
         // Sólo menciones: lo que me nombra, lo que escribo yo y los avisos de la app.
@@ -119,69 +294,86 @@ impl App {
         jump: bool,
     ) -> (Vec<LineAction>, Option<egui::Rect>) {
         let me = self.session().map(|s| s.login).unwrap_or_default();
-        let filter = LineFilter {
-            me: &me,
-            only_mentions: chat.only_mentions,
-            hide_bots: self.cfg.hide_bots,
-            bots: &self.cfg.bot_names,
-            hidden_words: &self.cfg.hidden_words,
-            ignored: &self.cfg.ignored_users,
-        };
+        let entries = self.cached_visible_entries(chat, others, &me);
         let combined = !others.is_empty();
-        let mut lines: Vec<&ChatLine> = chat
-            .lines
-            .iter()
-            .chain(others.iter().flat_map(|c| c.lines.iter()))
-            .filter(|l| filter.shows(l))
-            .collect();
-        if combined {
-            // Cada chat ya va en orden; la ordenación estable respeta el orden de llegada.
-            lines.sort_by_key(|l| l.time);
-        }
-        let skip = lines.len().saturating_sub(VISIBLE_LINES);
-        let font = self.cfg.chat_font_size;
-        let (gap, margin) = density_spacing(self.cfg.chat_density);
-        let mut actions = Vec::new();
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("chat_scroll", chat.login.as_str(), combined))
             .max_height(list_h);
         if jump {
             area = area.vertical_scroll_offset(f32::MAX / 4.0);
         }
+        let mut actions = Vec::new();
         let out = area
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = gap;
-                if lines.is_empty() {
-                    empty_list(ui, chat);
-                }
-                let mut prev_historical = false;
-                for line in &lines[skip..] {
-                    if prev_historical && !line.historical {
-                        super::chat_view::history_divider(ui);
-                    }
-                    prev_historical = line.historical;
-                    // Los emotes animados de líneas fuera de la vista no piden repintados.
-                    let probe = egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        egui::vec2(ui.available_width(), LINE_PROBE_H),
-                    );
-                    self.images.still = !ui.is_rect_visible(probe);
-                    // Las acciones de moderación sólo valen para el canal en el que se escribe.
-                    let own_channel = line.channel == chat.login;
-                    let tag = combined.then_some(line.channel.as_str());
-                    let a = self.draw_line(ui, line, font, chat.is_mod && own_channel, margin, tag);
-                    if !matches!(a, LineAction::None) {
-                        actions.push(a);
-                    }
-                }
-                self.images.still = false;
+                self.render_chat_rows(ui, chat, others, &entries, combined, &mut actions);
             });
         let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        let paused = out.state.clamped_offset().y < max_offset - 40.0;
+        let paused = out.state.clamped_offset().y < max_offset - PAUSED_SCROLL_MARGIN;
         (actions, paused.then_some(out.inner_rect))
+    }
+
+    fn cached_visible_entries(
+        &mut self,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        me: &str,
+    ) -> Arc<[(usize, usize)]> {
+        let hidden_words = self.hidden_words_cache.get(&self.cfg.hidden_words);
+        let filter = LineFilter {
+            me,
+            only_mentions: chat.only_mentions,
+            hide_bots: self.cfg.hide_bots,
+            bots: &self.cfg.bot_names,
+            hidden_words,
+            ignored: &self.cfg.ignored_users,
+        };
+        self.combined_chat_cache.get_or_build(&filter, chat, others)
+    }
+
+    fn render_chat_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        entries: &[(usize, usize)],
+        combined: bool,
+        actions: &mut Vec<LineAction>,
+    ) {
+        let font = self.cfg.chat_font_size;
+        let (gap, margin) = density_spacing(self.cfg.chat_density);
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = gap;
+        if entries.is_empty() {
+            empty_list(ui, chat);
+            return;
+        }
+        let skip = entries.len().saturating_sub(VISIBLE_LINES);
+        let mut prev_historical = false;
+        for &(src, idx) in &entries[skip..] {
+            let Some(line) = line_at(chat, others, src, idx) else {
+                continue;
+            };
+            if prev_historical && !line.historical {
+                super::chat_view::history_divider(ui);
+            }
+            prev_historical = line.historical;
+            // Los emotes animados de líneas fuera de la vista no piden repintados.
+            let probe = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), LINE_PROBE_H),
+            );
+            self.images.still = !ui.is_rect_visible(probe);
+            // Las acciones de moderación sólo valen para el canal en el que se escribe.
+            let own_channel = line.channel == chat.login;
+            let tag = combined.then_some(line.channel.as_str());
+            let a = self.draw_line(ui, line, font, chat.is_mod && own_channel, margin, tag);
+            if !matches!(a, LineAction::None) {
+                actions.push(a);
+            }
+        }
+        self.images.still = false;
     }
 
     /// Opciones a la derecha de las pestañas del chat.
@@ -359,5 +551,81 @@ mod tests {
         let (g2, m2) = density_spacing(2);
         assert!(g0 < g1 && g1 < g2 && m0 < m1 && m1 < m2);
         assert_eq!(density_spacing(9), density_spacing(1));
+    }
+
+    #[test]
+    fn normalized_hidden_words_handle_case_and_accents() {
+        let raw = vec![
+            "  SpOiLeR ".to_string(),
+            "ÁRBOL".to_string(),
+            "cañón".to_string(),
+            "   ".to_string(),
+        ];
+        let normalized = normalize_hidden_words(&raw);
+        let f = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &normalized,
+            ignored: &[],
+        };
+        assert!(!f.shows(&line("ana", "gran SPOILER aquí", false)));
+        assert!(!f.shows(&line("ana", "bajo el árbol", false)));
+        assert!(!f.shows(&line("ana", "menudo CAÑÓN", false)));
+        assert!(
+            f.shows(&line("ana", "bajo el arbol sin tilde", false)),
+            "los acentos deben conservar el comportamiento exacto actual"
+        );
+    }
+
+    #[test]
+    fn combined_cache_does_not_rebuild_without_changes() {
+        let mut chat_a = crate::app::ChannelChat::new("canal_a", 1.0);
+        let mut chat_b = crate::app::ChannelChat::new("canal_b", 1.0);
+        let now = chrono::Local::now();
+        let mut l1 = line("ana", "primero", false);
+        l1.id = "id-1".into();
+        l1.time = now;
+        let mut l2 = line("luis", "segundo", false);
+        l2.id = "id-2".into();
+        l2.time = now + chrono::Duration::seconds(1);
+        chat_a.lines.push_back(l2);
+        chat_a.bump_lines();
+        chat_b.lines.push_back(l1);
+        chat_b.bump_lines();
+
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        let others = [chat_b];
+        let mut cache = CombinedLinesCache::default();
+
+        let first = cache.get_or_build(&filter, &chat_a, &others);
+        let second = cache.get_or_build(&filter, &chat_a, &others);
+        assert_eq!(
+            cache.rebuilds, 1,
+            "sin cambios no debe reordenar ni reconstruir"
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(&*first, &[(1, 0), (0, 0)]);
+
+        let mut l3 = line("eva", "tercero", false);
+        l3.id = "id-3".into();
+        l3.time = now + chrono::Duration::seconds(2);
+        chat_a.lines.push_back(l3);
+        chat_a.bump_lines();
+
+        let third = cache.get_or_build(&filter, &chat_a, &others);
+        assert_eq!(
+            cache.rebuilds, 2,
+            "al llegar una línea nueva debe reconstruir"
+        );
+        assert_eq!(&*third, &[(1, 0), (0, 0), (0, 1)]);
     }
 }

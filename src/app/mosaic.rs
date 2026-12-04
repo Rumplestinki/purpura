@@ -183,6 +183,23 @@ pub(super) fn role_quality(
     (current != want).then(|| want.to_string())
 }
 
+/// Decide si un directo debe recargarse al cambiar de papel y con qué calidad.
+/// Recarga si cambia la calidad del papel, o si pasa a principal teniendo la caché en disco
+/// desactivada (p. ej. misma calidad o `audio_only`) para activar el retroceso en disco.
+pub(super) fn role_reload_quality(
+    current_quality: &str,
+    wants_high_quality: bool,
+    preferred: &str,
+    secondary: &str,
+    current_disk_cache: bool,
+    want_disk_cache: bool,
+) -> Option<String> {
+    if let Some(next) = role_quality(current_quality, wants_high_quality, preferred, secondary) {
+        return Some(next);
+    }
+    (want_disk_cache && !current_disk_cache).then(|| current_quality.to_string())
+}
+
 /// Qué se pulsó en la cabecera o el estado de un reproductor del mosaico.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TileAction {
@@ -274,11 +291,13 @@ impl App {
             return;
         };
         let current = t.battery_prev.clone().unwrap_or_else(|| t.quality.clone());
-        let want = role_quality(
+        let want = role_reload_quality(
             &current,
             self.wants_high_quality(idx),
             &self.cfg.preferred_quality,
             &self.cfg.secondary_quality,
+            t.disk_cache,
+            self.tile_wants_disk_cache(idx),
         );
         if let Some(q) = want {
             self.start_capped(idx, source, q, None);
@@ -841,6 +860,35 @@ mod tests {
         // Ya está en la que toca, o en modo escucha: no se recarga.
         assert_eq!(role_quality("480p", false, "best", "480p"), None);
         assert_eq!(role_quality("audio_only", true, "best", "480p"), None);
+    }
+
+    #[test]
+    fn role_reload_forces_reload_only_when_promoted_without_disk_cache() {
+        // Misma calidad pero promovido desde secundario sin caché en disco: recarga para activar retroceso.
+        assert_eq!(
+            role_reload_quality("best", true, "best", "best", false, true),
+            Some("best".into())
+        );
+        // Modo escucha promovido a principal sin caché en disco: recarga conservando audio_only.
+        assert_eq!(
+            role_reload_quality("audio_only", true, "best", "480p", false, true),
+            Some("audio_only".into())
+        );
+        // Misma calidad y misma caché en disco: no recarga.
+        assert_eq!(
+            role_reload_quality("best", true, "best", "best", true, true),
+            None
+        );
+        // Degradado con misma calidad: no fuerza recarga innecesaria.
+        assert_eq!(
+            role_reload_quality("best", false, "best", "best", true, false),
+            None
+        );
+        // Cambio normal de calidad: recarga con la nueva calidad.
+        assert_eq!(
+            role_reload_quality("480p", true, "best", "480p", false, true),
+            Some("best".into())
+        );
     }
 
     #[test]
