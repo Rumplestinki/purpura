@@ -53,7 +53,7 @@ pub struct Config {
     /// Mosaico ligero: los directos secundarios van por HLS directo a mpv (sin un proceso de
     /// Streamlink por directo). Ahorra ~50 MB por directo a cambio de algo más de retraso.
     pub light_mosaic: bool,
-    /// Al minimizar o tapar la ventana, desactivar la decodificación de vídeo (sigue el audio).
+    /// Al minimizar la ventana, desactivar la decodificación de vídeo (sigue el audio).
     pub audio_only_when_minimized: bool,
     pub volume: f64,
     pub channel_volumes: HashMap<String, f64>,
