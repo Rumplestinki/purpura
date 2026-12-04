@@ -246,9 +246,9 @@ pub struct ChannelChat {
     pub room_id: Option<String>,
     pub lines: VecDeque<chat::ChatLine>,
     /// Versión que sube al añadir, borrar o retokenizar mensajes (invalida cachés de lista).
-    pub lines_version: u64,
+    lines_version: u64,
     pub emotes: EmoteMap,
-    pub emotes_ver: u64,
+    emotes_ver: u64,
     pub is_mod: bool,
     pub slow_secs: Option<u64>,
     pub subs_only: bool,
@@ -269,7 +269,7 @@ pub struct ChannelChat {
     pub jump_bottom: bool,
     /// Emotes de Twitch que la cuenta puede usar aquí y los sets de los que salen.
     pub twitch_emotes: Vec<helix::TwitchEmote>,
-    pub twitch_emotes_ver: u64,
+    twitch_emotes_ver: u64,
     pub emote_sets: Vec<String>,
     pub picker: emote_picker::Picker,
     /// Mostrar sólo los mensajes que me mencionan.
@@ -335,17 +335,28 @@ const MAX_AVATAR_CACHE_ENTRIES: usize = 2500;
 #[derive(Debug, Default)]
 struct CacheTracker {
     entries: HashMap<String, (Instant, u64)>,
+    refreshing: HashSet<String>,
     seq: u64,
 }
 
 impl CacheTracker {
     fn record(&mut self, key: impl Into<String>, now: Instant) {
+        let key = key.into();
+        self.refreshing.remove(&key);
         self.seq = self.seq.wrapping_add(1);
-        self.entries.insert(key.into(), (now, self.seq));
+        self.entries.insert(key, (now, self.seq));
     }
 
-    fn remove(&mut self, key: &str) {
-        self.entries.remove(key);
+    fn mark_refreshing(&mut self, key: impl Into<String>) {
+        self.refreshing.insert(key.into());
+    }
+
+    fn clear_refreshing(&mut self, key: &str) {
+        self.refreshing.remove(key);
+    }
+
+    fn is_refreshing(&self, key: &str) -> bool {
+        self.refreshing.contains(key)
     }
 
     fn is_stale(&self, key: &str, now: Instant, ttl: Duration) -> bool {
@@ -379,6 +390,37 @@ impl CacheTracker {
         }
         evicted
     }
+}
+
+/// Decide si una entrada de página necesita cargarse o refrescarse por TTL,
+/// evitando duplicar peticiones mientras ya hay un refresco en curso.
+fn should_reload_entry<T>(
+    entry: Option<&Loadable<T>>,
+    tracker: &CacheTracker,
+    key: &str,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    if tracker.is_refreshing(key) {
+        return false;
+    }
+    match entry {
+        Some(Loadable::Loading) => false,
+        Some(Loadable::Ready(_)) => tracker.is_stale(key, now, ttl),
+        Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
+    }
+}
+
+/// Marca una entrada como en carga conservando `Loadable::Ready` previo durante refrescos en segundo plano.
+fn begin_load_entry<T>(
+    map: &mut HashMap<String, Loadable<T>>,
+    tracker: &mut CacheTracker,
+    key: &str,
+) {
+    if !matches!(map.get(key), Some(Loadable::Ready(_))) {
+        map.insert(key.to_string(), Loadable::Loading);
+    }
+    tracker.mark_refreshing(key.to_string());
 }
 
 /// Protege las claves (id y login) de todos los canales seguidos para que sus avatares no desaparezcan.
@@ -534,7 +576,10 @@ pub struct App {
     pub explore_tab: ExploreTab,
 
     pub followed_live: Vec<helix::Stream>,
+    followed_live_ver: u64,
     pub followed: Vec<helix::FollowedChannel>,
+    followed_ver: u64,
+    offline_count_cache: browse::OfflineCountCache,
     pub avatars: HashMap<String, String>,
     avatars_cache: CacheTracker,
     /// Distribución calculada en cada fotograma según el tamaño de la ventana.
@@ -560,10 +605,10 @@ pub struct App {
 
     pub chats: HashMap<String, ChannelChat>,
     pub global_emotes: EmoteMap,
-    pub global_emotes_ver: u64,
-    pub recent_emotes_ver: u64,
-    pub hidden_words_cache: chat_list::NormalizedWords,
-    pub combined_chat_cache: chat_list::CombinedLinesCache,
+    global_emotes_ver: u64,
+    recent_emotes_ver: u64,
+    hidden_words_cache: chat_list::NormalizedWords,
+    combined_chat_cache: chat_list::CombinedLinesCache,
     pub global_badges: BadgeMap,
     pub channel_badges: HashMap<String, BadgeMap>,
     channel_badges_cache: CacheTracker,
@@ -675,7 +720,10 @@ impl App {
             back_stack: Vec::new(),
             explore_tab: ExploreTab::Categories,
             followed_live: Vec::new(),
+            followed_live_ver: 0,
             followed: Vec::new(),
+            followed_ver: 0,
+            offline_count_cache: browse::OfflineCountCache::default(),
             avatars: HashMap::new(),
             avatars_cache: CacheTracker::default(),
             layout: layout::Layout::compute(
@@ -866,7 +914,7 @@ impl App {
             }
             Page::Channel(login) => {
                 if self.logged_in() {
-                    self.invalidate_stale_about(&login, now);
+                    self.refresh_stale_about(&login, now);
                     if self.channel_page_needs_reload(&login, now) {
                         self.load_channel_page(login);
                     }
@@ -876,7 +924,7 @@ impl App {
                 if self.logged_in()
                     && let Some(login) = self.focused_chat_login()
                 {
-                    self.invalidate_stale_about(&login, now);
+                    self.refresh_stale_about(&login, now);
                 }
             }
             Page::Search(_) | Page::Settings => {}
@@ -884,30 +932,46 @@ impl App {
     }
 
     fn streams_need_reload(&self, key: &str, now: Instant) -> bool {
-        match self.streams.get(key) {
-            Some(Loadable::Loading) => false,
-            Some(Loadable::Ready(_)) => self.streams_cache.is_stale(key, now, PAGE_DATA_TTL),
-            Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
-        }
+        should_reload_entry(
+            self.streams.get(key),
+            &self.streams_cache,
+            key,
+            now,
+            PAGE_DATA_TTL,
+        )
     }
 
     fn channel_page_needs_reload(&self, login: &str, now: Instant) -> bool {
-        match self.channel_pages.get(login) {
-            Some(Loadable::Loading) => false,
-            Some(Loadable::Ready(_)) => {
-                self.channel_pages_cache.is_stale(login, now, PAGE_DATA_TTL)
-            }
-            Some(Loadable::Failed(_)) | Some(Loadable::Idle) | None => true,
-        }
+        should_reload_entry(
+            self.channel_pages.get(login),
+            &self.channel_pages_cache,
+            login,
+            now,
+            PAGE_DATA_TTL,
+        )
     }
 
-    fn invalidate_stale_about(&mut self, login: &str, now: Instant) {
-        if matches!(self.about.get(login), Some(Loadable::Ready(_)))
-            && self.about_cache.is_stale(login, now, PAGE_DATA_TTL)
+    /// Refresca «Acerca de» en segundo plano cuando caducó el TTL, conservando los datos previos.
+    fn refresh_stale_about(&mut self, login: &str, now: Instant) {
+        if !matches!(self.about.get(login), Some(Loadable::Ready(_)))
+            || !should_reload_entry(
+                self.about.get(login),
+                &self.about_cache,
+                login,
+                now,
+                PAGE_DATA_TTL,
+            )
         {
-            self.about.remove(login);
-            self.about_cache.remove(login);
+            return;
         }
+        self.about_cache.mark_refreshing(login.to_string());
+        let (b, h, login) = (self.bridge.clone(), self.helix.clone(), login.to_string());
+        self.bridge.spawn(async move {
+            let result = crate::channel_about::fetch(&h, &login)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::About(login, result));
+        });
     }
 
     fn protected_avatars(&self) -> HashSet<String> {
@@ -1086,8 +1150,7 @@ impl App {
     }
 
     pub fn load_streams(&mut self, key: String, game_id: Option<String>) {
-        self.streams.insert(key.clone(), Loadable::Loading);
-        self.streams_cache.record(key.clone(), Instant::now());
+        begin_load_entry(&mut self.streams, &mut self.streams_cache, &key);
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = h
@@ -1119,9 +1182,11 @@ impl App {
     }
 
     pub fn load_channel_page(&mut self, login: String) {
-        self.channel_pages.insert(login.clone(), Loadable::Loading);
-        self.channel_pages_cache
-            .record(login.clone(), Instant::now());
+        begin_load_entry(
+            &mut self.channel_pages,
+            &mut self.channel_pages_cache,
+            &login,
+        );
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = async {
@@ -1335,7 +1400,9 @@ impl App {
         }
         self.store.set(None);
         self.followed_live.clear();
+        self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
         self.followed.clear();
+        self.followed_ver = self.followed_ver.wrapping_add(1);
         self.alert_state.reset();
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
@@ -1384,12 +1451,14 @@ impl App {
                         self.followed_live = live;
                         self.followed_live
                             .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
+                        self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
                     }
                     Err(e) => self.followed_error = Some(e),
                 }
                 if let Some(mut c) = channels {
                     c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
                     self.followed = c;
+                    self.followed_ver = self.followed_ver.wrapping_add(1);
                 }
             }
             Event::ChatHistory(login, lines) => self.insert_history(&login, lines),
@@ -1478,17 +1547,21 @@ impl App {
     }
 
     fn handle_streams_loaded(&mut self, key: String, result: Result<Vec<helix::Stream>, String>) {
-        if let Ok(list) = &result {
-            self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
+        match result {
+            Ok(list) => {
+                self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
+                self.streams.insert(key.clone(), Loadable::Ready(list));
+                self.streams_cache.record(key, Instant::now());
+            }
+            Err(e) => {
+                self.streams_cache.clear_refreshing(&key);
+                if matches!(self.streams.get(&key), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de directos «{key}» falló: {e}");
+                } else {
+                    self.streams.insert(key, Loadable::Failed(e));
+                }
+            }
         }
-        self.streams.insert(
-            key.clone(),
-            match result {
-                Ok(s) => Loadable::Ready(s),
-                Err(e) => Loadable::Failed(e),
-            },
-        );
-        self.streams_cache.record(key, Instant::now());
         let protected = self.protected_streams();
         self.streams_cache
             .evict_excess(&mut self.streams, MAX_APP_CACHE_ENTRIES, &protected);
@@ -1499,18 +1572,23 @@ impl App {
         login: String,
         result: Result<ChannelPageData, String>,
     ) {
-        if let Ok(data) = &result {
-            self.insert_avatar(login.clone(), data.user.profile_image_url.clone());
-            self.prune_avatars();
+        match result {
+            Ok(data) => {
+                self.insert_avatar(login.clone(), data.user.profile_image_url.clone());
+                self.prune_avatars();
+                self.channel_pages
+                    .insert(login.clone(), Loadable::Ready(data));
+                self.channel_pages_cache.record(login, Instant::now());
+            }
+            Err(e) => {
+                self.channel_pages_cache.clear_refreshing(&login);
+                if matches!(self.channel_pages.get(&login), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de página del canal «{login}» falló: {e}");
+                } else {
+                    self.channel_pages.insert(login, Loadable::Failed(e));
+                }
+            }
         }
-        self.channel_pages.insert(
-            login.clone(),
-            match result {
-                Ok(d) => Loadable::Ready(d),
-                Err(e) => Loadable::Failed(e),
-            },
-        );
-        self.channel_pages_cache.record(login, Instant::now());
         let protected = self.protected_channel_pages();
         self.channel_pages_cache.evict_excess(
             &mut self.channel_pages,
@@ -1524,8 +1602,20 @@ impl App {
         login: String,
         result: Result<crate::channel_about::ChannelAbout, String>,
     ) {
-        self.about_loaded(login.clone(), result);
-        self.about_cache.record(login, Instant::now());
+        match result {
+            Ok(data) => {
+                self.about_loaded(login.clone(), Ok(data));
+                self.about_cache.record(login, Instant::now());
+            }
+            Err(e) => {
+                self.about_cache.clear_refreshing(&login);
+                if matches!(self.about.get(&login), Some(Loadable::Ready(_))) {
+                    log::warn!("refresco de «Acerca de» de «{login}» falló: {e}");
+                } else {
+                    self.about_loaded(login, Err(e));
+                }
+            }
+        }
         let protected = self.protected_about();
         self.about_cache
             .evict_excess(&mut self.about, MAX_APP_CACHE_ENTRIES, &protected);
@@ -2491,5 +2581,54 @@ mod tests {
                 .all(|s| avatars.contains_key(&s.user_id) && avatars.contains_key(&s.user_login)),
             "no debe expulsar ningún avatar visible en pantalla"
         );
+    }
+
+    #[test]
+    fn background_ttl_refresh_preserves_previous_ready_data() {
+        /// Margen de un segundo pasado `PAGE_DATA_TTL`.
+        const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let t0 = std::time::Instant::now();
+        let mut map: std::collections::HashMap<String, super::Loadable<Vec<&str>>> =
+            std::collections::HashMap::new();
+        let mut tracker = super::CacheTracker::default();
+
+        map.insert("top".into(), super::Loadable::Ready(vec!["anterior"]));
+        tracker.record("top", t0);
+
+        let expired_at = t0 + super::PAGE_DATA_TTL + ONE_SECOND;
+        assert!(super::should_reload_entry(
+            map.get("top"),
+            &tracker,
+            "top",
+            expired_at,
+            super::PAGE_DATA_TTL
+        ));
+
+        super::begin_load_entry(&mut map, &mut tracker, "top");
+        assert!(
+            matches!(map.get("top"), Some(super::Loadable::Ready(v)) if v == &vec!["anterior"]),
+            "al refrescar por TTL debe conservar los datos anteriores en vez de mostrar Loading"
+        );
+        assert!(
+            !super::should_reload_entry(
+                map.get("top"),
+                &tracker,
+                "top",
+                expired_at,
+                super::PAGE_DATA_TTL
+            ),
+            "mientras el refresco está en curso no debe lanzar peticiones duplicadas"
+        );
+
+        map.insert("top".into(), super::Loadable::Ready(vec!["nuevo"]));
+        tracker.record("top", expired_at);
+        assert!(!super::should_reload_entry(
+            map.get("top"),
+            &tracker,
+            "top",
+            expired_at + ONE_SECOND,
+            super::PAGE_DATA_TTL
+        ));
     }
 }

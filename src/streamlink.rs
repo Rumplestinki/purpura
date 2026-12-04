@@ -18,6 +18,8 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tiempo máximo de espera a que Streamlink abra el servidor HTTP local.
 const LIVE_SERVER_TIMEOUT: Duration = Duration::from_secs(25);
+/// Número máximo de líneas finales de `stderr` incluidas al diagnosticar un fallo de Streamlink.
+const MAX_STDERR_TAIL_LINES: usize = 3;
 
 fn env_path(var: &str, rest: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(|v| PathBuf::from(v).join(rest))
@@ -281,6 +283,47 @@ pub struct DirectProbe {
     pub url: String,
 }
 
+/// Analiza `stdout` y `stderr` de `streamlink --json`, usando las últimas líneas de `stderr`
+/// cuando `stdout` está vacío o no contiene JSON válido.
+pub fn parse_direct_output(
+    stdout: &str,
+    stderr: &str,
+    quality: &str,
+) -> Result<DirectProbe, ProbeError> {
+    if stdout.trim().is_empty() {
+        return Err(stderr_probe_error(stderr, "streamlink no devolvió datos"));
+    }
+    match parse_direct_probe(stdout, quality) {
+        Ok(direct) => Ok(direct),
+        Err(ProbeError::Failed(msg)) if msg.starts_with("salida de streamlink inesperada:") => {
+            Err(stderr_probe_error(stderr, &msg))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn stderr_probe_error(stderr: &str, fallback: &str) -> ProbeError {
+    if stderr.contains("No playable streams") || stderr.contains("offline") {
+        return ProbeError::Offline;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines
+        .iter()
+        .skip(lines.len().saturating_sub(MAX_STDERR_TAIL_LINES))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if tail.is_empty() {
+        ProbeError::Failed(fallback.to_string())
+    } else {
+        ProbeError::Failed(format!("streamlink falló: {tail}"))
+    }
+}
+
 /// Parsea la salida de `streamlink --json` y selecciona la URL directa para `quality`.
 pub fn parse_direct_probe(json: &str, quality: &str) -> Result<DirectProbe, ProbeError> {
     let parsed: ProbeJson = serde_json::from_str(json)
@@ -441,7 +484,11 @@ pub async fn probe_direct(
         .await
         .map_err(|_| ProbeError::Failed("streamlink tardó demasiado en responder".into()))?
         .map_err(|e| ProbeError::Failed(format!("no se pudo ejecutar streamlink: {e}")))?;
-    parse_direct_probe(&String::from_utf8_lossy(&out.stdout), quality)
+    parse_direct_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        quality,
+    )
 }
 
 /// Consulta calidades y metadatos (título, categoría) de un directo, vídeo o clip.
@@ -952,6 +999,33 @@ mod tests {
             err_empty.to_string().contains("flujos"),
             "error esperado en español: {err_empty}"
         );
+    }
+
+    #[test]
+    fn direct_output_uses_stderr_when_stdout_is_empty_or_invalid_json() {
+        let stderr = "linea previa\nerror: No se pudo conectar con Twitch\n";
+        let err_empty = parse_direct_output("", stderr, "best")
+            .expect_err("stdout vacío debe fallar con detalle de stderr");
+        let msg = err_empty.to_string();
+        assert!(
+            msg.contains("No se pudo conectar con Twitch"),
+            "el error debe incluir las últimas líneas de stderr: {msg}"
+        );
+        assert!(
+            !msg.contains("EOF while parsing"),
+            "no debe mostrar el error crudo de EOF: {msg}"
+        );
+
+        let err_bad = parse_direct_output("no-es-json", "detalle util de stderr\n", "best")
+            .expect_err("JSON inválido debe incluir stderr");
+        assert!(
+            err_bad.to_string().contains("detalle util de stderr"),
+            "el error debe incluir stderr ante JSON inválido: {err_bad}"
+        );
+
+        let err_offline = parse_direct_output("", "error: No playable streams found\n", "best")
+            .expect_err("stderr de canal offline debe detectarse");
+        assert!(matches!(err_offline, ProbeError::Offline));
     }
 
     #[test]

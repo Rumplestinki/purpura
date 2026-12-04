@@ -11,6 +11,41 @@ use super::{App, ExploreTab, Loadable, Page, style};
 /// Si el usuario estrecha la barra lateral por debajo de esto, se reduce a avatares.
 const COLLAPSE_BELOW: f32 = 170.0;
 
+/// Caché del recuento exacto de canales seguidos desconectados, invalidada por versión.
+#[derive(Debug, Default)]
+pub(super) struct OfflineCountCache {
+    followed_ver: u64,
+    live_ver: u64,
+    initialized: bool,
+    count: usize,
+    rebuilds: usize,
+}
+
+impl OfflineCountCache {
+    pub(super) fn count(
+        &mut self,
+        followed_ver: u64,
+        live_ver: u64,
+        followed: &[helix::FollowedChannel],
+        live: &[helix::Stream],
+    ) -> usize {
+        if self.initialized && self.followed_ver == followed_ver && self.live_ver == live_ver {
+            return self.count;
+        }
+        let live_logins: HashSet<String> =
+            live.iter().map(|s| s.user_login.to_lowercase()).collect();
+        self.count = followed
+            .iter()
+            .filter(|c| !live_logins.contains(&c.broadcaster_login.to_lowercase()))
+            .count();
+        self.followed_ver = followed_ver;
+        self.live_ver = live_ver;
+        self.initialized = true;
+        self.rebuilds += 1;
+        self.count
+    }
+}
+
 #[derive(Default)]
 struct SideListActions {
     open: Option<String>,
@@ -293,7 +328,12 @@ impl App {
     }
 
     fn draw_side_offline(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
-        let offline_count = self.followed.len().saturating_sub(self.followed_live.len());
+        let offline_count = self.offline_count_cache.count(
+            self.followed_ver,
+            self.followed_live_ver,
+            &self.followed,
+            &self.followed_live,
+        );
         egui::CollapsingHeader::new(widgets::overline(format!(
             "DESCONECTADOS · {offline_count}"
         )))
@@ -1054,4 +1094,78 @@ fn truncated(
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     painter.layout_job(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn followed_channel(login: &str) -> helix::FollowedChannel {
+        helix::FollowedChannel {
+            broadcaster_id: format!("id-{login}"),
+            broadcaster_login: login.into(),
+            broadcaster_name: login.into(),
+        }
+    }
+
+    fn live_stream(login: &str) -> helix::Stream {
+        helix::Stream {
+            user_id: format!("id-{login}"),
+            user_login: login.into(),
+            user_name: login.into(),
+            game_id: String::new(),
+            game_name: String::new(),
+            title: String::new(),
+            viewer_count: 0,
+            started_at: String::new(),
+            thumbnail_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn offline_count_cache_is_exact_and_rebuilds_only_on_version_change() {
+        /// Versión inicial de las listas seguidas y en directo.
+        const VER_UNO: u64 = 1;
+        /// Versión tras llegar una actualización en directo.
+        const VER_DOS: u64 = 2;
+        /// Canales seguidos desconectados esperados inicialmente (`beta` y `gamma`).
+        const EXPECTED_OFFLINE_FIRST: usize = 2;
+        /// Canales seguidos desconectados tras ponerse `beta` en directo (`gamma`).
+        const EXPECTED_OFFLINE_SECOND: usize = 1;
+        /// Reconstrucciones antes y después de cambiar versión.
+        const ONE_REBUILD: usize = 1;
+        const TWO_REBUILDS: usize = 2;
+
+        let followed = vec![
+            followed_channel("alfa"),
+            followed_channel("beta"),
+            followed_channel("gamma"),
+        ];
+        // Incluye un directo cuyo login no aparece aún en `followed`: una resta simple fallaría.
+        let mut live = vec![live_stream("ALFA"), live_stream("nuevo_seguido")];
+        let mut cache = OfflineCountCache::default();
+
+        assert_eq!(
+            cache.count(VER_UNO, VER_UNO, &followed, &live),
+            EXPECTED_OFFLINE_FIRST
+        );
+        assert_eq!(
+            cache.count(VER_UNO, VER_UNO, &followed, &live),
+            EXPECTED_OFFLINE_FIRST
+        );
+        assert_eq!(
+            cache.rebuilds, ONE_REBUILD,
+            "sin cambios de versión no debe recalcular"
+        );
+
+        live.push(live_stream("beta"));
+        assert_eq!(
+            cache.count(VER_UNO, VER_DOS, &followed, &live),
+            EXPECTED_OFFLINE_SECOND
+        );
+        assert_eq!(
+            cache.rebuilds, TWO_REBUILDS,
+            "al cambiar la versión de directos debe recalcular"
+        );
+    }
 }

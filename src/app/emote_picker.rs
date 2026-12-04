@@ -2,7 +2,6 @@
 //! Twitch de la cuenta, los del canal (7TV, BTTV, FFZ), los globales y los recientes.
 //! Al pulsar uno se añade al mensaje; no se envía nada hasta que el usuario pulsa Intro.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Sense};
@@ -36,6 +35,38 @@ pub struct Picker {
     query: String,
     tab: Option<Tab>,
     cache: PickerCache,
+    search_cache: SearchCache,
+}
+
+#[derive(Debug, Default)]
+struct SearchCache {
+    query: String,
+    key: Option<PickerCacheKey>,
+    items: Arc<[Item]>,
+    rebuilds: usize,
+}
+
+impl SearchCache {
+    fn get_or_build(&mut self, query: &str, key: &PickerCacheKey, lists: &Lists) -> Arc<[Item]> {
+        let normalized = query.trim().to_lowercase();
+        if self.key.as_ref() == Some(key) && self.query == normalized {
+            return Arc::clone(&self.items);
+        }
+        let filtered: Arc<[Item]> = filter_items(
+            lists
+                .twitch
+                .iter()
+                .chain(&lists.channel)
+                .chain(&lists.global),
+            &normalized,
+        )
+        .into();
+        self.query = normalized;
+        self.key = Some(key.clone());
+        self.items = Arc::clone(&filtered);
+        self.rebuilds += 1;
+        filtered
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +124,7 @@ impl App {
         let width = anchor.width().min(MAX_W);
         let height = (anchor.top() - panel.top() - 8.0).clamp(MIN_H, MAX_H);
         let pos = egui::pos2(anchor.right() - width, anchor.top() - height - 6.0);
-        let lists = self.picker_lists(chat);
+        let (cache_key, lists) = self.picker_lists(chat);
         let mut picked: Option<String> = None;
         let area = egui::Area::new(egui::Id::unique(("emote_picker", chat.login.as_str())))
             .order(egui::Order::Foreground)
@@ -108,7 +139,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(width - 20.0);
                         ui.set_height(height - 20.0);
-                        picked = self.picker_contents(ui, &mut chat.picker, &lists);
+                        picked = self.picker_contents(ui, &mut chat.picker, &cache_key, &lists);
                     });
             });
         if let Some(code) = picked {
@@ -148,7 +179,7 @@ impl App {
         self.mark_dirty();
     }
 
-    fn picker_lists(&self, chat: &mut ChannelChat) -> Arc<Lists> {
+    fn picker_lists(&self, chat: &mut ChannelChat) -> (PickerCacheKey, Arc<Lists>) {
         let key = PickerCacheKey {
             room_id: chat.room_id.clone(),
             twitch_ver: chat.twitch_emotes_ver,
@@ -161,9 +192,10 @@ impl App {
         let channel_src = &chat.emotes;
         let global_src = &self.global_emotes;
         let recent_src = &self.cfg.recent_emotes;
-        chat.picker.cache.get_or_build(key, || {
+        let lists = chat.picker.cache.get_or_build(key.clone(), || {
             build_lists(twitch_src, room, channel_src, global_src, recent_src)
-        })
+        });
+        (key, lists)
     }
 
     /// Buscador, pestañas y rejilla. Devuelve el emote pulsado.
@@ -171,6 +203,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         picker: &mut Picker,
+        cache_key: &PickerCacheKey,
         lists: &Lists,
     ) -> Option<String> {
         let tab = *picker.tab.get_or_insert(if lists.twitch.is_empty() {
@@ -185,13 +218,21 @@ impl App {
         if !searching {
             draw_picker_tabs(ui, picker, tab, lists);
         }
-        let items = visible_items(lists, tab, searching, &picker.query);
+        let filtered = searching.then(|| {
+            picker
+                .search_cache
+                .get_or_build(&picker.query, cache_key, lists)
+        });
+        let items: &[Item] = match &filtered {
+            Some(found) => found,
+            None => tab_items(lists, tab),
+        };
         if items.is_empty() {
             ui.add_space(12.0);
             ui.label(widgets::dim(empty_text(tab, searching)).size(12.5));
             return None;
         }
-        self.emote_grid(ui, &items)
+        self.emote_grid(ui, items)
     }
 
     /// Rejilla virtualizada: sólo se dibujan (y descargan y animan) las filas visibles.
@@ -306,24 +347,13 @@ fn draw_picker_tabs(ui: &mut egui::Ui, picker: &mut Picker, tab: Tab, lists: &Li
     ui.add_space(4.0);
 }
 
-fn visible_items<'a>(lists: &'a Lists, tab: Tab, searching: bool, query: &str) -> Cow<'a, [Item]> {
-    if searching {
-        return Cow::Owned(filter_items(
-            lists
-                .twitch
-                .iter()
-                .chain(&lists.channel)
-                .chain(&lists.global),
-            query,
-        ));
-    }
-    let slice = match tab {
+fn tab_items(lists: &Lists, tab: Tab) -> &[Item] {
+    match tab {
         Tab::Twitch => &lists.twitch,
         Tab::Channel => &lists.channel,
         Tab::Global => &lists.global,
         Tab::Recent => &lists.recent,
-    };
-    Cow::Borrowed(slice)
+    }
 }
 
 fn empty_text(tab: Tab, searching: bool) -> &'static str {
@@ -547,5 +577,55 @@ mod tests {
             "un cambio en recent_emotes debe reconstruir las listas"
         );
         assert!(third.recent.is_empty());
+    }
+
+    #[test]
+    fn search_cache_reuses_filtered_results_until_query_or_version_changes() {
+        /// Versión inicial de emotes para la prueba de caché de búsqueda.
+        const VER_UNO: u64 = 1;
+        /// Versión tras actualizar emotes.
+        const VER_DOS: u64 = 2;
+        /// Reconstrucciones esperadas antes de un cambio.
+        const REBUILDS_INICIAL: usize = 1;
+        /// Reconstrucciones esperadas tras cambiar la consulta.
+        const REBUILDS_TRAS_CONSULTA: usize = 2;
+        /// Reconstrucciones esperadas tras cambiar la versión.
+        const REBUILDS_TRAS_VERSION: usize = 3;
+
+        let lists = Lists {
+            twitch: vec![item("Kappa"), item("PepeLaugh")],
+            channel: vec![item("pepeD")],
+            global: vec![item("catJAM")],
+            recent: Vec::new(),
+        };
+        let key_v1 = PickerCacheKey {
+            room_id: Some("123".into()),
+            twitch_ver: VER_UNO,
+            channel_ver: VER_UNO,
+            global_ver: VER_UNO,
+            recent_ver: VER_UNO,
+        };
+        let mut cache = SearchCache::default();
+
+        let r1 = cache.get_or_build("  Pe ", &key_v1, &lists);
+        let r2 = cache.get_or_build("pe", &key_v1, &lists);
+        assert_eq!(cache.rebuilds, REBUILDS_INICIAL);
+        assert!(Arc::ptr_eq(&r1, &r2));
+        assert_eq!(
+            r1.iter().map(|i| i.code.as_str()).collect::<Vec<_>>(),
+            vec!["pepeD", "PepeLaugh"]
+        );
+
+        let r3 = cache.get_or_build("kap", &key_v1, &lists);
+        assert_eq!(cache.rebuilds, REBUILDS_TRAS_CONSULTA);
+        assert_eq!(
+            r3.iter().map(|i| i.code.as_str()).collect::<Vec<_>>(),
+            vec!["Kappa"]
+        );
+
+        let mut key_v2 = key_v1;
+        key_v2.channel_ver = VER_DOS;
+        let _r4 = cache.get_or_build("kap", &key_v2, &lists);
+        assert_eq!(cache.rebuilds, REBUILDS_TRAS_VERSION);
     }
 }

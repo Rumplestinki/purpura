@@ -51,13 +51,13 @@ fn contains_any_normalized(text: &str, normalized_words: &[String]) -> bool {
 
 /// Caché de palabras ocultas normalizadas: sólo se recalcula cuando cambia la lista original.
 #[derive(Debug, Default)]
-pub struct NormalizedWords {
+pub(super) struct NormalizedWords {
     source: Vec<String>,
     normalized: Vec<String>,
 }
 
 impl NormalizedWords {
-    pub fn get(&mut self, words: &[String]) -> &[String] {
+    pub(super) fn get(&mut self, words: &[String]) -> &[String] {
         if self.source.as_slice() != words {
             self.source = words.to_vec();
             self.normalized = normalize_hidden_words(words);
@@ -140,14 +140,14 @@ impl CombinedCacheKey {
 
 /// Caché de índices `(canal, línea)` ya filtrados y ordenados para evitar reordenar cada fotograma.
 #[derive(Debug, Default)]
-pub struct CombinedLinesCache {
+pub(super) struct CombinedLinesCache {
     key: Option<CombinedCacheKey>,
     entries: Arc<[(usize, usize)]>,
-    pub rebuilds: usize,
+    rebuilds: usize,
 }
 
 impl CombinedLinesCache {
-    pub fn get_or_build(
+    pub(super) fn get_or_build(
         &mut self,
         filter: &LineFilter<'_>,
         chat: &ChannelChat,
