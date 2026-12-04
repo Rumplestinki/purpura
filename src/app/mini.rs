@@ -111,14 +111,34 @@ impl App {
         let w = ui.available_width();
         let (rect, resp) =
             ui.allocate_exact_size(egui::vec2(w, (w * 9.0 / 16.0).round()), Sense::click());
+        let audio_only =
+            mini_is_audio_only(&self.tiles[idx].status, Self::shows_video(&self.tiles[idx]));
         ui.painter().rect_filled(rect, 4, egui::Color32::BLACK);
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "…",
-            egui::FontId::proportional(14.0),
-            style::TEXT_DIM,
-        );
+        if audio_only {
+            let center = rect.center();
+            ui.painter().text(
+                egui::pos2(center.x, center.y + 6.0),
+                egui::Align2::CENTER_BOTTOM,
+                "🎧",
+                egui::FontId::proportional(32.0),
+                style::TEXT,
+            );
+            ui.painter().text(
+                egui::pos2(center.x, center.y + 12.0),
+                egui::Align2::CENTER_TOP,
+                "Sólo audio",
+                egui::FontId::proportional(14.0),
+                style::TEXT_DIM,
+            );
+        } else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "…",
+                egui::FontId::proportional(14.0),
+                style::TEXT_DIM,
+            );
+        }
         self.mini_rect = Some(rect);
         if resp.clicked() || drag.double_clicked() {
             back = true;
@@ -211,6 +231,18 @@ fn mini_shows_tile(status: &TileStatus) -> bool {
     }
 }
 
+/// Decide si el mini reproductor debe mostrar el indicador de sólo audio en vez del vídeo.
+fn mini_is_audio_only(status: &TileStatus, shows_video: bool) -> bool {
+    match status {
+        TileStatus::Playing => !shows_video,
+        TileStatus::Idle
+        | TileStatus::Starting
+        | TileStatus::Offline
+        | TileStatus::Ended
+        | TileStatus::Error(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +255,31 @@ mod tests {
         assert!(!mini_shows_tile(&TileStatus::Offline));
         assert!(!mini_shows_tile(&TileStatus::Ended));
         assert!(!mini_shows_tile(&TileStatus::Error("fallo de red".into())));
+    }
+
+    #[test]
+    fn mini_is_audio_only_only_when_playing_without_video() {
+        let cases = [
+            (TileStatus::Idle, false, false),
+            (TileStatus::Idle, true, false),
+            (TileStatus::Starting, false, false),
+            (TileStatus::Starting, true, false),
+            (TileStatus::Playing, false, true),
+            (TileStatus::Playing, true, false),
+            (TileStatus::Offline, false, false),
+            (TileStatus::Offline, true, false),
+            (TileStatus::Ended, false, false),
+            (TileStatus::Ended, true, false),
+            (TileStatus::Error("fallo de red".into()), false, false),
+            (TileStatus::Error("fallo de red".into()), true, false),
+        ];
+        for (status, shows_video, want) in cases {
+            assert_eq!(
+                mini_is_audio_only(&status, shows_video),
+                want,
+                "status={status:?}, shows_video={shows_video}"
+            );
+        }
     }
 
     #[test]
