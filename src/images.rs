@@ -17,6 +17,10 @@ use image::{AnimationDecoder, ImageFormat, RgbaImage};
 /// el tiempo transcurrido, así que limitarlo no cambia la velocidad, sólo salta fotogramas.
 const MIN_FRAME_MS: u32 = 33;
 
+/// Tamaño máximo aceptado al descargar una imagen remota (8 MB). Suficiente para emotes
+/// animados grandes y miniaturas en alta calidad, evitando respuestas abusivas o infinitas.
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImgKind {
     Emote,
@@ -156,17 +160,37 @@ pub fn disk_path(url: &str) -> PathBuf {
 
 async fn fetch(http: &reqwest::Client, url: &str, kind: ImgKind) -> anyhow::Result<Vec<u8>> {
     let path = disk_path(url);
+    fetch_to(http, url, kind, &path, MAX_IMAGE_BYTES).await
+}
+
+async fn fetch_to(
+    http: &reqwest::Client,
+    url: &str,
+    kind: ImgKind,
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
     if kind.persistent()
-        && let Ok(bytes) = tokio::fs::read(&path).await
+        && let Ok(bytes) = tokio::fs::read(path).await
     {
         return Ok(bytes);
     }
-    let resp = http.get(url).send().await?.error_for_status()?;
-    let bytes = resp.bytes().await?.to_vec();
-    if kind.persistent() {
-        let _ = tokio::fs::write(&path, &bytes).await;
+    let mut resp = http.get(url).send().await?.error_for_status()?;
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        anyhow::bail!("imagen demasiado grande según Content-Length (> {max_bytes} B)");
     }
-    Ok(bytes)
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            buf.len().saturating_add(chunk.len()) <= max_bytes,
+            "descarga de imagen supera el límite de {max_bytes} B"
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    if kind.persistent() {
+        let _ = tokio::fs::write(path, &buf).await;
+    }
+    Ok(buf)
 }
 
 impl ImageCache {
@@ -371,5 +395,92 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"no soy una imagen", (10, 10), true).is_err());
+    }
+
+    async fn spawn_raw_http_server(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let _ = sock.write_all(&response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/img")
+    }
+
+    fn temp_cache_file(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("purpura-img-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("item.img");
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_oversized_content_length_without_writing_disk() {
+        let body = vec![b'a'; 2048];
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let url = spawn_raw_http_server(resp).await;
+        let path = temp_cache_file("cl-over");
+        let http = reqwest::Client::new();
+
+        let err = fetch_to(&http, &url, ImgKind::Emote, &path, 1024).await;
+        assert!(err.is_err(), "debe rechazar Content-Length > límite");
+        assert!(!path.exists(), "no debe escribir en disco al rechazarse");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_oversized_chunked_stream_without_writing_disk() {
+        let chunk = vec![b'b'; 512];
+        let mut resp =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..3 {
+            resp.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            resp.extend_from_slice(&chunk);
+            resp.extend_from_slice(b"\r\n");
+        }
+        resp.extend_from_slice(b"0\r\n\r\n");
+        let url = spawn_raw_http_server(resp).await;
+        let path = temp_cache_file("chunk-over");
+        let http = reqwest::Client::new();
+
+        let err = fetch_to(&http, &url, ImgKind::Emote, &path, 1024).await;
+        assert!(err.is_err(), "debe cortar descarga en streaming > límite");
+        assert!(!path.exists(), "no debe escribir en disco al cortarse");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_response_at_exact_limit_and_writes_disk() {
+        let body = vec![b'c'; 1024];
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let url = spawn_raw_http_server(resp).await;
+        let path = temp_cache_file("exact-ok");
+        let http = reqwest::Client::new();
+
+        let got = fetch_to(&http, &url, ImgKind::Emote, &path, 1024)
+            .await
+            .expect("exact limit must succeed");
+        assert_eq!(got, body);
+        assert_eq!(std::fs::read(&path).expect("written to disk"), body);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }
