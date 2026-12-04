@@ -2479,6 +2479,25 @@ mod tests {
         );
     }
 
+    fn record_avatar_pair(
+        avatars: &mut std::collections::HashMap<String, String>,
+        tracker: &mut super::CacheTracker,
+        t0: std::time::Instant,
+        tick: &mut u32,
+        id: &str,
+        login: &str,
+    ) {
+        /// Separación temporal artificial entre inserciones de prueba.
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+        let url = format!("https://img/{id}.png");
+        avatars.insert(id.to_string(), url.clone());
+        tracker.record(id.to_string(), t0 + STEP * *tick);
+        *tick += 1;
+        avatars.insert(login.to_string(), url);
+        tracker.record(login.to_string(), t0 + STEP * *tick);
+        *tick += 1;
+    }
+
     fn sample_followed_and_visible(
         avatars: &mut std::collections::HashMap<String, String>,
         tracker: &mut super::CacheTracker,
@@ -2490,22 +2509,11 @@ mod tests {
         Vec<crate::helix::Stream>,
         u32,
     ) {
-        /// Separación temporal artificial entre inserciones de prueba.
-        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
         let mut tick = 0u32;
-        let mut record_pair = |id: &str, login: &str| {
-            let url = format!("https://img/{id}.png");
-            avatars.insert(id.to_string(), url.clone());
-            tracker.record(id.to_string(), t0 + STEP * tick);
-            tick += 1;
-            avatars.insert(login.to_string(), url);
-            tracker.record(login.to_string(), t0 + STEP * tick);
-            tick += 1;
-        };
         let followed = (0..followed_n)
             .map(|i| {
                 let (id, login) = (format!("f_id_{i}"), format!("seguido_{i}"));
-                record_pair(&id, &login);
+                record_avatar_pair(avatars, tracker, t0, &mut tick, &id, &login);
                 crate::helix::FollowedChannel {
                     broadcaster_id: id,
                     broadcaster_login: login.clone(),
@@ -2516,7 +2524,7 @@ mod tests {
         let visible = (0..visible_n)
             .map(|i| {
                 let (id, login) = (format!("v_id_{i}"), format!("visible_{i}"));
-                record_pair(&id, &login);
+                record_avatar_pair(avatars, tracker, t0, &mut tick, &id, &login);
                 crate::helix::Stream {
                     user_id: id,
                     user_login: login.clone(),
