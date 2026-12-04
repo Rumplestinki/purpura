@@ -970,7 +970,7 @@ impl App {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let rewind_minutes = self.cfg.rewind_minutes;
         let tile = &mut self.tiles[idx];
-        if tile.epoch != epoch {
+        if should_ignore_direct_result(tile.epoch, epoch, tile.source.as_ref(), &tile.status) {
             return;
         }
         match result {
@@ -1909,6 +1909,17 @@ fn apply_source_role_state(
     *tile_disk_cache = want_disk_cache;
 }
 
+/// Descarta un resultado `Direct` obsoleto o que sobrescribiría un directo ya marcado como desconectado.
+fn should_ignore_direct_result(
+    tile_epoch: u64,
+    ev_epoch: u64,
+    source: Option<&Source>,
+    status: &TileStatus,
+) -> bool {
+    tile_epoch != ev_epoch
+        || (matches!(source, Some(Source::Live { .. })) && *status == TileStatus::Offline)
+}
+
 /// En clips no se guardan calidades para no ofrecer un selector sin efecto que pise `preferred_quality`.
 fn should_store_direct_meta(source: Option<&Source>) -> bool {
     !matches!(source, Some(Source::Clip { .. }))
@@ -2115,6 +2126,50 @@ mod tests {
         assert!(should_store_direct_meta(Some(&live)));
         assert!(should_store_direct_meta(Some(&vod)));
         assert!(!should_store_direct_meta(Some(&clip)));
+    }
+
+    #[test]
+    fn direct_result_does_not_overwrite_offline_live_tile() {
+        /// Época compartida entre el reproductor y el evento recibido.
+        const SAME_EPOCH: u64 = 3;
+        /// Época anterior que siempre debe descartarse.
+        const STALE_EPOCH: u64 = 2;
+
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "Resumen".into(),
+        };
+
+        assert!(
+            should_ignore_direct_result(
+                SAME_EPOCH,
+                STALE_EPOCH,
+                Some(&live),
+                &TileStatus::Starting
+            ),
+            "una época obsoleta siempre debe descartarse"
+        );
+        assert!(
+            should_ignore_direct_result(SAME_EPOCH, SAME_EPOCH, Some(&live), &TileStatus::Offline),
+            "un resultado Direct no debe pisar un directo ya marcado Offline"
+        );
+        assert!(
+            !should_ignore_direct_result(
+                SAME_EPOCH,
+                SAME_EPOCH,
+                Some(&live),
+                &TileStatus::Starting
+            ),
+            "un directo arrancando debe aceptar su resultado Direct"
+        );
+        assert!(
+            !should_ignore_direct_result(SAME_EPOCH, SAME_EPOCH, Some(&vod), &TileStatus::Offline),
+            "la protección de Offline sólo aplica a directos"
+        );
     }
 
     #[test]
