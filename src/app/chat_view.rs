@@ -397,12 +397,8 @@ impl App {
                                 .link(RichText::new(url).size(font))
                                 .on_hover_text("Abrir en el navegador")
                                 .clicked()
+                                && let Some(target) = crate::chat::link_target(url)
                             {
-                                let target = if url.starts_with("www.") {
-                                    format!("https://{url}")
-                                } else {
-                                    url.clone()
-                                };
                                 let _ = open::that(target);
                             }
                         }
