@@ -542,13 +542,13 @@ impl App {
                 Some(b) => (true, b.to_string()),
                 None => (false, text),
             };
-            let own_emotes: std::collections::HashMap<String, String> = chat
-                .twitch_emotes
-                .iter()
-                .map(|e| (e.name.clone(), e.id.clone()))
-                .collect();
-            let twitch_emotes = crate::chat::own_twitch_emotes(&body, &own_emotes);
-            let mut line = ChatLine {
+            let (twitch_emotes, tokens) = tokenize_own_message(
+                &body,
+                &chat.twitch_emotes,
+                &chat.emotes,
+                &self.global_emotes,
+            );
+            let line = ChatLine {
                 id: format!(
                     "own-{}",
                     chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
@@ -570,17 +570,12 @@ impl App {
                 time: chrono::Local::now(),
                 reply_to: reply.map(|(_, name)| (name, String::new())),
                 bits: None,
-                tokens: Vec::new(),
+                tokens,
                 deleted: false,
                 mention: false,
                 highlight: false,
                 historical: false,
             };
-            let global = &self.global_emotes;
-            let channel = &chat.emotes;
-            line.tokens = crate::chat::tokenize(&line.text, &[], |w| {
-                channel.get(w).or_else(|| global.get(w))
-            });
             chat.lines.push_back(line);
             while chat.lines.len() > super::MAX_CHAT_LINES {
                 chat.lines.pop_front();
@@ -801,6 +796,24 @@ pub(super) fn history_divider(ui: &mut egui::Ui) {
     ui.add_space(4.0);
 }
 
+/// Resuelve los emotes propios de Twitch y tokeniza el mensaje enviado localmente.
+fn tokenize_own_message(
+    body: &str,
+    twitch_emotes: &[crate::helix::TwitchEmote],
+    channel_emotes: &crate::emotes::EmoteMap,
+    global_emotes: &crate::emotes::EmoteMap,
+) -> (Vec<(usize, usize, String)>, Vec<Token>) {
+    let own_emotes: std::collections::HashMap<String, String> = twitch_emotes
+        .iter()
+        .map(|e| (e.name.clone(), e.id.clone()))
+        .collect();
+    let ranges = crate::chat::own_twitch_emotes(body, &own_emotes);
+    let tokens = crate::chat::tokenize(body, &ranges, |w| {
+        channel_emotes.get(w).or_else(|| global_emotes.get(w))
+    });
+    (ranges, tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,5 +825,30 @@ mod tests {
         assert_eq!(minutes_text(60), "1 h");
         assert_eq!(minutes_text(90), "90 min");
         assert_eq!(minutes_text(10), "10 min");
+    }
+
+    #[test]
+    fn own_twitch_emotes_produce_emote_tokens() {
+        let twitch_emotes = vec![crate::helix::TwitchEmote {
+            id: "25".into(),
+            name: "Kappa".into(),
+            emote_type: "globals".into(),
+            owner_id: "0".into(),
+        }];
+        let empty = crate::emotes::EmoteMap::new();
+        let (ranges, tokens) =
+            tokenize_own_message("hola Kappa jaja", &twitch_emotes, &empty, &empty);
+        assert_eq!(ranges, vec![(5, 10, "25".into())]);
+        assert!(
+            tokens.iter().any(|t| matches!(
+                t,
+                Token::Emote {
+                    code,
+                    source: "Twitch",
+                    ..
+                } if code == "Kappa"
+            )),
+            "se esperaba Token::Emote para Kappa, obtenido: {tokens:?}"
+        );
     }
 }
