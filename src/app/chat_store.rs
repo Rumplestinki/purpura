@@ -25,6 +25,8 @@ pub struct ChannelChat {
     /// Acción de moderación esperando confirmación (banear, advertir, limpiar).
     pub(super) pending: Option<moderation::Pending>,
     pub moments: Vec<MomentEntry>,
+    /// Cuándo se registró el último momento (no depende del tope de 60): tiñe la pestaña.
+    pub last_moment_at: Option<Instant>,
     pub detector: crate::moments::MomentDetector,
     pub joined_at: Instant,
     pub input: String,
@@ -64,6 +66,7 @@ impl ChannelChat {
             moments: Vec::new(),
             detector: crate::moments::MomentDetector::new(sensitivity),
             joined_at: Instant::now(),
+            last_moment_at: None,
             input: String::new(),
             reply_to: None,
             user_card: None,
@@ -144,6 +147,7 @@ impl ChannelChat {
             player_pos: live_pos.map(|p| p - ago),
             moment: m,
         });
+        self.last_moment_at = Some(Instant::now());
         if self.tab != ChatTab::Moments {
             self.unread_moments += 1;
         }
@@ -489,5 +493,20 @@ mod tests {
         chat.record_moment(sample_moment(40), Some(80.0), false);
         assert!(chat.moments.is_empty());
         assert_eq!(chat.unread_moments, 0);
+        assert_eq!(chat.last_moment_at, None);
+    }
+
+    #[test]
+    fn record_moment_stamps_last_moment_even_past_the_60_cap() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        assert_eq!(chat.last_moment_at, None);
+        for n in 1..=60 {
+            chat.record_moment(sample_moment(n), None, true);
+        }
+        let at_cap = chat.last_moment_at.expect("marca tras registrar");
+        chat.record_moment(sample_moment(61), None, true);
+        let past_cap = chat.last_moment_at.expect("marca tras el tope");
+        assert_eq!(chat.moments.len(), 60);
+        assert!(past_cap >= at_cap);
     }
 }

@@ -227,6 +227,8 @@ pub struct App {
     pub tools: Tools,
 
     pub page: Page,
+    /// Sube con cada cambio de página (navegar o volver): marca el fundido de `draw_page`.
+    pub(super) page_epoch: u64,
     back_stack: Vec<Page>,
     pub explore_tab: ExploreTab,
 
@@ -382,6 +384,7 @@ impl App {
             main_hwnd: None,
             tools,
             page: Page::Following,
+            page_epoch: 0,
             back_stack: Vec::new(),
             explore_tab: ExploreTab::Categories,
             followed_live: Vec::new(),
@@ -538,6 +541,7 @@ impl App {
     pub fn navigate(&mut self, page: Page) {
         if self.page != page {
             let prev = std::mem::replace(&mut self.page, page);
+            self.page_epoch = self.page_epoch.wrapping_add(1);
             self.back_stack.push(prev);
             if self.back_stack.len() > 30 {
                 self.back_stack.remove(0);
@@ -549,6 +553,7 @@ impl App {
     pub fn go_back(&mut self) {
         if let Some(prev) = self.back_stack.pop() {
             self.page = prev;
+            self.page_epoch = self.page_epoch.wrapping_add(1);
             self.on_page_enter();
         }
     }

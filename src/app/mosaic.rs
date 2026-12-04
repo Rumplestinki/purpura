@@ -507,7 +507,7 @@ impl App {
         }
         let focus_tip = "Dar a este directo el sonido, el chat y tu calidad preferida";
         if !narrow {
-            let r = widgets::avatar(ui, &mut self.images, &info.avatar, &info.login, 20.0);
+            let r = widgets::avatar_no_fade(ui, &mut self.images, &info.avatar, &info.login, 20.0);
             if !focused && r.on_hover_text(focus_tip).clicked() {
                 *action = Some((i, TileAction::Focus));
             }

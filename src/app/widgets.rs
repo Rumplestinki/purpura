@@ -5,6 +5,39 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Vec2};
 use super::style;
 use crate::images::{ImageCache, ImgKind};
 
+/// Fundido de una imagen recién cargada sobre su recuadro o inicial de espera.
+const IMG_FADE_SECS: f32 = 0.15;
+
+/// Pinta `tex` en `rect` y devuelve su opacidad. El fundido va por URL (no por el `Id` del
+/// widget): mientras no hay textura sólo se pinta `placeholder` y el fundido vuelve a 0 al
+/// instante; cuando llega, la textura se funde encima en `dur`. Una imagen que ya estaba en
+/// caché la primera vez que se pide sale opaca, sin animar ni repintar.
+fn paint_fading(
+    ui: &egui::Ui,
+    tex: Option<egui::TextureId>,
+    url: &str,
+    rect: egui::Rect,
+    radius: CornerRadius,
+    dur: f32,
+    placeholder: impl FnOnce(&egui::Painter),
+) -> f32 {
+    let id = egui::Id::unique(("img_fade", url));
+    let Some(tex) = tex else {
+        ui.ctx().animate_bool_with_time(id, false, 0.0);
+        placeholder(ui.painter());
+        return 0.0;
+    };
+    let t = ui.ctx().animate_bool_with_time(id, true, dur);
+    if t < 1.0 {
+        placeholder(ui.painter());
+    }
+    egui::Image::from_texture((tex, rect.size()))
+        .corner_radius(radius)
+        .tint(Color32::WHITE.gamma_multiply(t))
+        .paint_at(ui, rect);
+    t
+}
+
 /// Dibuja una imagen ajustada al tamaño pedido (o un recuadro mientras carga).
 pub fn image(
     ui: &mut egui::Ui,
@@ -18,17 +51,19 @@ pub fn image(
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    match images.get(url, kind) {
-        Some((tex, _)) => {
-            egui::Image::from_texture((tex, size))
-                .corner_radius(CornerRadius::same(rounding))
-                .paint_at(ui, rect);
-        }
-        None => {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(rounding), style::panel_hi());
-        }
-    }
+    let radius = CornerRadius::same(rounding);
+    let tex = images.get(url, kind).map(|(tex, _)| tex);
+    paint_fading(
+        ui,
+        tex,
+        url,
+        rect,
+        radius,
+        style::motion(IMG_FADE_SECS),
+        |p| {
+            p.rect_filled(rect, radius, style::panel_hi());
+        },
+    );
     resp
 }
 
@@ -40,9 +75,32 @@ pub fn avatar(
     name: &str,
     size: f32,
 ) -> egui::Response {
+    avatar_with(ui, images, url, name, size, true)
+}
+
+/// Como [`avatar`], pero la imagen aparece sin fundido (cabeceras del mosaico: ninguna
+/// animación por directo).
+pub fn avatar_no_fade(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+) -> egui::Response {
+    avatar_with(ui, images, url, name, size, false)
+}
+
+fn avatar_with(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+    fade: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_avatar(ui, images, rect, url, name);
+        paint_avatar_with(ui, images, rect, url, name, fade);
     }
     resp
 }
@@ -55,28 +113,60 @@ pub fn paint_avatar(
     url: &str,
     name: &str,
 ) {
-    let size = rect.width();
-    if let Some((tex, _)) = images.get(url, ImgKind::Avatar) {
-        egui::Image::from_texture((tex, rect.size()))
-            .corner_radius(CornerRadius::same((size / 2.0) as u8))
-            .paint_at(ui, rect);
+    paint_avatar_with(ui, images, rect, url, name, true);
+}
+
+fn paint_avatar_with(
+    ui: &egui::Ui,
+    images: &mut ImageCache,
+    rect: egui::Rect,
+    url: &str,
+    name: &str,
+    fade: bool,
+) {
+    // `get` antes de mirar la visibilidad: como hasta ahora, la barra lateral pide (y mantiene
+    // en caché) también los avatares fuera de la vista; sólo se salta el fundido y el pintado.
+    let tex = images.get(url, ImgKind::Avatar).map(|(tex, _)| tex);
+    if !ui.is_rect_visible(rect) {
         return;
     }
-    let color = style::name_color(name);
-    ui.painter()
-        .circle_filled(rect.center(), size / 2.0, color.gamma_multiply(0.45));
-    let initial = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        style::bold_font(size * 0.45),
-        Color32::WHITE,
-    );
+    let size = rect.width();
+    let radius = CornerRadius::same((size / 2.0) as u8);
+    let initial = |p: &egui::Painter| {
+        let color = style::name_color(name);
+        p.circle_filled(rect.center(), size / 2.0, color.gamma_multiply(0.45));
+        let initial = name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default();
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            style::bold_font(size * 0.45),
+            Color32::WHITE,
+        );
+    };
+    match (tex, fade) {
+        (Some(tex), false) => {
+            egui::Image::from_texture((tex, rect.size()))
+                .corner_radius(radius)
+                .paint_at(ui, rect);
+        }
+        (None, false) => initial(ui.painter()),
+        (tex, true) => {
+            paint_fading(
+                ui,
+                tex,
+                url,
+                rect,
+                radius,
+                style::motion(IMG_FADE_SECS),
+                initial,
+            );
+        }
+    }
 }
 
 /// Imagen con su tamaño natural escalado a una altura (emotes, insignias).
@@ -161,8 +251,126 @@ pub fn ghost_button(text: impl Into<String>, size: f32) -> egui::Button<'static>
         .min_size(egui::vec2(30.0, 28.0))
 }
 
-/// Pestaña de navegación: texto con subrayado de acento cuando está activa.
-pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egui::Response {
+/// Duración de la transición del subrayado deslizante entre pestañas (180 ms).
+const TAB_UNDERLINE_SECS: f32 = 0.18;
+
+/// Regla pura que decide la duración de la animación del subrayado de un grupo de pestañas:
+/// - `None` si no hay ninguna pestaña seleccionada en este fotograma (no pinta ni repinta);
+/// - `Some(0.0)` si no había selección previa o el movimiento está apagado (salto inmediato);
+/// - `Some(TAB_UNDERLINE_SECS)` al pasar de una pestaña seleccionada a otra con movimiento activo.
+fn tab_underline_duration(
+    had_prev_selection: bool,
+    has_selection: bool,
+    motion_enabled: bool,
+) -> Option<f32> {
+    if !has_selection {
+        return None;
+    }
+    if !had_prev_selection {
+        return Some(0.0);
+    }
+    Some(style::motion_duration(motion_enabled, TAB_UNDERLINE_SECS))
+}
+
+/// Cuenta como selección previa sólo la del pase inmediatamente anterior: si la fila no se
+/// dibujó (barra superior oculta en pantalla completa, picker cerrado…), el subrayado aparece
+/// en su sitio en vez de deslizarse desde una posición vieja.
+fn tab_had_prev_selection(prev: Option<(u64, bool)>, pass_nr: u64) -> bool {
+    prev.is_some_and(|(seen_pass, had_sel)| had_sel && seen_pass.saturating_add(1) == pass_nr)
+}
+
+/// Tramo del subrayado, en x relativa al borde izquierdo de la primera pestaña de la fila.
+#[derive(Clone, Copy)]
+struct TabUnderline {
+    left: f32,
+    right: f32,
+    y: f32,
+}
+
+/// Agrupa una fila de pestañas para pintar un único subrayado de acento deslizante tras la fila.
+pub struct TabGroup {
+    id: egui::Id,
+    /// Borde izquierdo de la primera pestaña: se anima relativo a él, así mover o
+    /// redimensionar la fila entera (panel del chat, logotipo) no desliza el subrayado.
+    origin: f32,
+    selected: Option<TabUnderline>,
+}
+
+impl TabGroup {
+    pub fn new(id: egui::Id) -> Self {
+        Self {
+            id,
+            origin: f32::NAN,
+            selected: None,
+        }
+    }
+
+    fn register(&mut self, rect: egui::Rect, pad_x: f32, selected: bool) {
+        if self.origin.is_nan() {
+            self.origin = rect.left();
+        }
+        if selected {
+            self.selected = Some(TabUnderline {
+                left: rect.left() + pad_x / 2.0 - self.origin,
+                right: rect.right() - pad_x / 2.0 - self.origin,
+                y: rect.bottom() - 1.5,
+            });
+        }
+    }
+
+    /// Dibuja el subrayado deslizante tras haber pintado todas las pestañas de la fila.
+    pub fn finish(self, ui: &egui::Ui) {
+        self.finish_with_motion(ui, style::motion_enabled());
+    }
+
+    fn finish_with_motion(self, ui: &egui::Ui, motion_enabled: bool) {
+        let ctx = ui.ctx();
+        let state_id = self.id.with("has_sel");
+        let pass_nr = ctx.cumulative_pass_nr();
+        let prev = ctx.data(|d| d.get_temp::<(u64, bool)>(state_id));
+        let has_sel = self.selected.is_some();
+        ctx.data_mut(|d| d.insert_temp(state_id, (pass_nr, has_sel)));
+        let had_prev = tab_had_prev_selection(prev, pass_nr);
+        let (Some(dur), Some(u)) = (
+            tab_underline_duration(had_prev, has_sel, motion_enabled),
+            self.selected,
+        ) else {
+            return;
+        };
+        let left = ctx.animate_value_with_time(self.id.with("left"), u.left, dur);
+        let right = ctx.animate_value_with_time(self.id.with("right"), u.right, dur);
+        ui.painter().line_segment(
+            [
+                egui::pos2(self.origin + left, u.y),
+                egui::pos2(self.origin + right, u.y),
+            ],
+            egui::Stroke::new(2.5, style::accent()),
+        );
+    }
+}
+
+/// Pestaña de navegación; registra su tramo horizontal en `group` cuando está activa
+/// para que `TabGroup::finish` pinte el subrayado deslizante tras la fila.
+pub fn nav_tab(
+    ui: &mut egui::Ui,
+    group: &mut TabGroup,
+    label: &str,
+    selected: bool,
+    size: f32,
+) -> egui::Response {
+    nav_tab_tinted(ui, group, label, selected, size, 0.0)
+}
+
+/// Como [`nav_tab`], con el texto teñido hacia el color de acento en proporción `tint`
+/// (0 = color normal, 1 = acento), p. ej. el pulso de «Momentos (n)».
+pub fn nav_tab_tinted(
+    ui: &mut egui::Ui,
+    group: &mut TabGroup,
+    label: &str,
+    selected: bool,
+    size: f32,
+    tint: f32,
+) -> egui::Response {
     let font = style::bold_font(size);
     let galley = ui
         .painter()
@@ -174,23 +382,19 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egu
         selected || resp.hovered(),
         style::motion(0.1),
     );
-    let color = if selected {
+    let base = if selected {
         style::TEXT
     } else {
         lerp_color(style::TEXT_DIM, style::TEXT, t)
     };
+    let color = if tint > 0.0 {
+        lerp_color(base, style::accent(), tint.min(1.0))
+    } else {
+        base
+    };
     let pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(pos, galley, color);
-    if selected {
-        let y = rect.bottom() - 1.5;
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + pad.x / 2.0, y),
-                egui::pos2(rect.right() - pad.x / 2.0, y),
-            ],
-            egui::Stroke::new(2.5, style::accent()),
-        );
-    }
+    group.register(rect, pad.x, selected);
     resp
 }
 
@@ -480,24 +684,26 @@ fn paint_lifted_thumb(
         painter.rect_filled(rect, radius, style::accent().gamma_multiply(t));
     }
     let thumb = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
-    match images.get(d.thumb, d.kind) {
-        Some((tex, _)) => {
-            egui::Image::from_texture((tex, thumb.size()))
-                .corner_radius(radius)
-                .paint_at(ui, thumb);
-        }
-        None => {
-            // Cargando, o sin miniatura (p. ej. un VOD que aún se está emitiendo).
-            painter.rect_filled(thumb, radius, style::panel_hi());
-            painter.text(
+    let tex = images.get(d.thumb, d.kind).map(|(tex, _)| tex);
+    // Cargando, o sin miniatura (p. ej. un VOD que aún se está emitiendo): recuadro con «▶».
+    paint_fading(
+        ui,
+        tex,
+        d.thumb,
+        thumb,
+        radius,
+        style::motion(IMG_FADE_SECS),
+        |p| {
+            p.rect_filled(thumb, radius, style::panel_hi());
+            p.text(
                 thumb.center(),
                 egui::Align2::CENTER_CENTER,
                 "▶",
                 egui::FontId::proportional(28.0),
                 style::TEXT_FAINT,
             );
-        }
-    }
+        },
+    );
     if let Some(frac) = d.progress {
         let bar = egui::Rect::from_min_max(
             egui::pos2(thumb.left(), thumb.bottom() - 4.0),
@@ -598,16 +804,18 @@ pub fn box_art(
                     .rect_filled(rect, radius, style::accent().gamma_multiply(t));
             }
             let art = rect.translate(egui::vec2(LIFT * t, -LIFT * t));
-            match images.get(url, ImgKind::BoxArt) {
-                Some((tex, _)) => {
-                    egui::Image::from_texture((tex, art.size()))
-                        .corner_radius(radius)
-                        .paint_at(ui, art);
-                }
-                None => {
-                    ui.painter().rect_filled(art, radius, style::panel_hi());
-                }
-            }
+            let tex = images.get(url, ImgKind::BoxArt).map(|(tex, _)| tex);
+            paint_fading(
+                ui,
+                tex,
+                url,
+                art,
+                radius,
+                style::motion(IMG_FADE_SECS),
+                |p| {
+                    p.rect_filled(art, radius, style::panel_hi());
+                },
+            );
         }
         ui.add_space(2.0);
         let color = if t > 0.5 {
@@ -847,6 +1055,272 @@ mod tests {
             delay,
             Duration::MAX,
             "con duración 0 no debe programar repintados extra"
+        );
+    }
+
+    #[test]
+    fn tab_underline_duration_decides_none_snap_or_slide() {
+        assert_eq!(tab_underline_duration(false, false, true), None);
+        assert_eq!(tab_underline_duration(true, false, true), None);
+        assert_eq!(tab_underline_duration(false, false, false), None);
+        assert_eq!(tab_underline_duration(true, false, false), None);
+        assert_eq!(tab_underline_duration(false, true, true), Some(0.0));
+        assert_eq!(tab_underline_duration(false, true, false), Some(0.0));
+        assert_eq!(
+            tab_underline_duration(true, true, true),
+            Some(TAB_UNDERLINE_SECS)
+        );
+        assert_eq!(tab_underline_duration(true, true, false), Some(0.0));
+    }
+
+    #[test]
+    fn tab_group_slides_between_tabs_snaps_after_none_and_stops_repainting() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let group_id = egui::Id::unique("test_tab_group_slide");
+        let a = TabUnderline {
+            left: 10.0,
+            right: 60.0,
+            y: 30.0,
+        };
+        let b = TabUnderline {
+            left: 80.0,
+            right: 150.0,
+            y: 30.0,
+        };
+
+        let run_at = |time: f64, origin: f32, sel: Option<TabUnderline>, motion: bool| {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut g = TabGroup::new(group_id);
+                g.origin = origin;
+                g.selected = sel;
+                g.finish_with_motion(ui, motion);
+            });
+            out.textures_delta.clear();
+            let line = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => Some((points[0].x, points[1].x)),
+                _ => None,
+            });
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("viewport raíz")
+                .repaint_delay;
+            (line, delay)
+        };
+        let run =
+            |time: f64, sel: Option<TabUnderline>, motion: bool| run_at(time, 0.0, sel, motion);
+
+        // Calentamiento inicial sin selección para estabilizar egui.
+        let _ = run(0.0, None, true);
+        let _ = run(0.05, None, true);
+
+        // Primera selección desde «sin selección»: aparece al instante sin deslizarse ni repintar.
+        let (line, delay) = run(0.1, Some(a), true);
+        assert_eq!(line, Some((10.0, 60.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Cambio de pestaña A -> B con movimiento: arranca la interpolación y pide repintado.
+        let (line, delay) = run(0.5, Some(b), true);
+        assert!(line.is_some());
+        assert!(
+            delay < Duration::MAX,
+            "debe repintar durante el deslizamiento"
+        );
+
+        // A mitad de los 180 ms (90 ms): debe estar entre A y B.
+        let (line, _) = run(0.59, Some(b), true);
+        let (l, r) = line.expect("subrayado visible a mitad de la transición");
+        assert!(
+            l > 10.0 && l < 80.0,
+            "left intermedio esperado, obtenido {l}"
+        );
+        assert!(
+            r > 60.0 && r < 150.0,
+            "right intermedio esperado, obtenido {r}"
+        );
+
+        // Pasados los 180 ms: llega a B. egui da dos repintados por cada `request_repaint()`,
+        // así que el fotograma siguiente ya no programa ninguno.
+        let (line, _) = run(0.75, Some(b), true);
+        assert_eq!(line, Some((80.0, 150.0)));
+        let (line, delay) = run(0.76, Some(b), true);
+        assert_eq!(line, Some((80.0, 150.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Sin selección (p. ej. navegar a Ajustes): no pinta subrayado ni repinta.
+        let (line, delay) = run(1.0, None, true);
+        assert_eq!(line, None);
+        assert_eq!(delay, Duration::MAX);
+
+        // Volver a A tras «sin selección»: salta directamente a A sin deslizarse desde B.
+        let (line, delay) = run(1.2, Some(a), true);
+        assert_eq!(line, Some((10.0, 60.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Con movimiento apagado: cambiar a B salta al instante sin repintar.
+        let (line, delay) = run(1.5, Some(b), false);
+        assert_eq!(line, Some((80.0, 150.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // La fila entera se mueve (panel redimensionado) con la misma pestaña: sigue a la
+        // fila sin deslizarse ni repintar.
+        let (line, delay) = run_at(1.8, 200.0, Some(b), true);
+        assert_eq!(line, Some((280.0, 350.0)));
+        assert_eq!(delay, Duration::MAX);
+
+        // Un pase sin dibujar la fila (barra superior oculta en pantalla completa) y vuelta con
+        // otra pestaña: aparece en su sitio, sin deslizarse desde B.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        out.textures_delta.clear();
+        let (line, delay) = run_at(2.2, 200.0, Some(a), true);
+        assert_eq!(line, Some((210.0, 260.0)));
+        assert_eq!(delay, Duration::MAX);
+    }
+
+    #[test]
+    fn tab_prev_selection_only_counts_the_immediately_previous_pass() {
+        assert!(!tab_had_prev_selection(None, 5));
+        assert!(!tab_had_prev_selection(Some((4, false)), 5));
+        assert!(tab_had_prev_selection(Some((4, true)), 5));
+        assert!(!tab_had_prev_selection(Some((3, true)), 5));
+        assert!(!tab_had_prev_selection(Some((5, true)), 5));
+        assert!(!tab_had_prev_selection(Some((u64::MAX, true)), 0));
+    }
+
+    /// Un fotograma sin ventana pintando `tex` para `url`: opacidad y espera de repintado.
+    fn fade_frame(
+        ctx: &egui::Context,
+        time: f64,
+        url: &str,
+        tex: Option<egui::TextureId>,
+        dur: f32,
+    ) -> (f32, std::time::Duration) {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut t = -1.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+            t = paint_fading(ui, tex, url, rect, CornerRadius::ZERO, dur, |p| {
+                p.rect_filled(rect, 0, style::panel_hi());
+            });
+        });
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        (t, delay)
+    }
+
+    fn test_texture(ctx: &egui::Context) -> egui::TextureHandle {
+        ctx.load_texture(
+            "img_fade_test",
+            egui::ColorImage::filled([1, 1], Color32::WHITE),
+            egui::TextureOptions::default(),
+        )
+    }
+
+    #[test]
+    fn cached_image_appears_opaque_without_scheduling_repaints() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        // Calentamiento: un `Context` nuevo repinta sus primeros fotogramas por sí mismo.
+        fade_frame(&ctx, 0.0, "warmup", None, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.05, "warmup", None, IMG_FADE_SECS);
+
+        // La primera vez que se pide ya está en caché: opaca y sin repintados.
+        let cached = Some(tex.id());
+        let url = "https://img.test/cached.png";
+        assert_eq!(
+            fade_frame(&ctx, 0.5, url, cached, IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+        assert_eq!(
+            fade_frame(&ctx, 0.6, url, cached, IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+    }
+
+    #[test]
+    fn freshly_loaded_image_repaints_for_at_most_150_ms_then_stops() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        let url = "https://img.test/fresh.png";
+        // Mientras carga: sólo el recuadro, opacidad 0 y ningún repintado.
+        fade_frame(&ctx, 0.0, url, None, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.05, url, None, IMG_FADE_SECS);
+        assert_eq!(
+            fade_frame(&ctx, 0.5, url, None, IMG_FADE_SECS),
+            (0.0, Duration::MAX)
+        );
+
+        // Llega la imagen y se pinta a 60 fps hasta que deja de pedir repintados.
+        let start = 1.0;
+        let dt = 1.0 / 60.0;
+        let mut last = 0.0;
+        let mut repainting_until = None;
+        for frame in 0..60 {
+            let time = start + frame as f64 * dt;
+            let (t, delay) = fade_frame(&ctx, time, url, Some(tex.id()), IMG_FADE_SECS);
+            assert!(t >= last, "el fundido no debe retroceder ({last} → {t})");
+            last = t;
+            if delay == Duration::MAX {
+                repainting_until = Some(time - start);
+                break;
+            }
+        }
+        let stopped_after = repainting_until.expect("debe dejar de repintar");
+        assert_eq!(last, 1.0);
+        // 150 ms de fundido más el fotograma de cortesía que egui añade a cada petición.
+        assert!(
+            stopped_after <= f64::from(IMG_FADE_SECS) + 2.0 * dt + 1e-9,
+            "repintó durante {stopped_after} s"
+        );
+        assert_eq!(
+            fade_frame(&ctx, 3.0, url, Some(tex.id()), IMG_FADE_SECS),
+            (1.0, Duration::MAX)
+        );
+
+        // Si se expulsa de la caché y vuelve a cargar, se funde otra vez.
+        fade_frame(&ctx, 4.0, url, None, IMG_FADE_SECS);
+        let (t, delay) = fade_frame(&ctx, 4.5, url, Some(tex.id()), IMG_FADE_SECS);
+        assert!(t < 1.0);
+        assert_eq!(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn freshly_loaded_image_is_instant_without_motion() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let tex = test_texture(&ctx);
+        let url = "https://img.test/no-motion.png";
+        let dur = style::motion_duration(false, IMG_FADE_SECS);
+        fade_frame(&ctx, 0.0, url, None, dur);
+        fade_frame(&ctx, 0.05, url, None, dur);
+        assert_eq!(fade_frame(&ctx, 0.5, url, None, dur), (0.0, Duration::MAX));
+        assert_eq!(
+            fade_frame(&ctx, 1.0, url, Some(tex.id()), dur),
+            (1.0, Duration::MAX)
         );
     }
 }

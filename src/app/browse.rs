@@ -30,12 +30,16 @@ impl App {
                         ui.label(widgets::heading("Purpura", 18.0));
                     }
                     ui.add_space(if self.layout.wordmark { 14.0 } else { 6.0 });
+                    let mut nav_tabs = widgets::TabGroup::new(egui::Id::unique("top_nav_tabs"));
                     let pages = [("Siguiendo", Page::Following), ("Explorar", Page::Explore)];
                     for (label, page) in pages {
-                        if widgets::nav_tab(ui, label, self.page == page, 15.0).clicked() {
+                        if widgets::nav_tab(ui, &mut nav_tabs, label, self.page == page, 15.0)
+                            .clicked()
+                        {
                             self.navigate(page);
                         }
                     }
+                    nav_tabs.finish(ui);
                     ui.add_space(if self.layout.wordmark { 14.0 } else { 6.0 });
                     let room = ui.available_width() - self.top_bar_right_width() - 12.0;
                     let search = widgets::search_field(
@@ -353,12 +357,15 @@ impl App {
             self.login_required(ui, "explorar categorías y directos populares");
             return;
         }
+        let mut explore_tabs = widgets::TabGroup::new(egui::Id::unique("explore_tabs"));
         ui.horizontal(|ui| {
             for (label, tab) in [
                 ("Categorías", ExploreTab::Categories),
                 ("Directos populares", ExploreTab::Streams),
             ] {
-                if widgets::nav_tab(ui, label, self.explore_tab == tab, 15.0).clicked() {
+                if widgets::nav_tab(ui, &mut explore_tabs, label, self.explore_tab == tab, 15.0)
+                    .clicked()
+                {
                     self.explore_tab = tab;
                 }
             }
@@ -371,6 +378,7 @@ impl App {
                 self.load_streams("top".into(), None);
             }
         });
+        explore_tabs.finish(ui);
         ui.add_space(10.0);
         match self.explore_tab {
             ExploreTab::Categories => {
