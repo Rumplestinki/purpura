@@ -17,17 +17,22 @@ use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, RgbaImage}
 /// el tiempo transcurrido, así que limitarlo no cambia la velocidad, sólo salta fotogramas.
 const MIN_FRAME_MS: u32 = 33;
 
-/// Tamaño máximo aceptado al descargar una imagen remota (8 MB). Suficiente para emotes
+/// Tamaño máximo aceptado al descargar una imagen remota (8 MiB). Suficiente para emotes
 /// animados grandes y miniaturas en alta calidad, evitando respuestas abusivas o infinitas.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Dimensión máxima (ancho o alto, en píxeles) permitida al decodificar una imagen. Cubre
-/// sobradamente miniaturas 1080p/4K, avatares y emotes, y bloquea bombas de dimensiones.
-const MAX_DECODE_DIM: u32 = 4096;
+/// Bytes por píxel en las texturas RGBA8 sin premultiplicar que sube egui.
+const BYTES_PER_RGBA_PIXEL: usize = 4;
 
-/// Memoria máxima que el decodificador puede reservar por imagen (64 MiB), equivalente a un
-/// fotograma RGBA de 4096×4096, para frenar bombas de descompresión.
-const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Dimensión máxima (ancho o alto, en píxeles) permitida al decodificar una imagen (2048 px).
+/// Lo más grande que se muestra en la interfaz es 440×250 y los emotes 4x de 7TV miden 128 px
+/// de alto, así que 2048 px sobra y frena bombas de dimensiones.
+const MAX_DECODE_DIM: u32 = 2048;
+
+/// Memoria máxima que el decodificador puede reservar por imagen (32 MiB): cubre el lienzo y
+/// un fotograma de trabajo RGBA a 2048×2048, de forma coherente entre GIF y WebP.
+const MAX_DECODE_ALLOC: u64 =
+    (MAX_DECODE_DIM as u64) * (MAX_DECODE_DIM as u64) * (BYTES_PER_RGBA_PIXEL as u64) * 2;
 
 /// Límite de fotogramas decodificados por animación (~8 s a 30 fps) para acotar RAM y GPU.
 const MAX_ANIM_FRAMES: usize = 240;
@@ -39,32 +44,46 @@ const DEFAULT_FRAME_DELAY_MS: u32 = 100;
 /// iguales o menores se normalizan a `DEFAULT_FRAME_DELAY_MS` como hacen los navegadores.
 const MIN_HEADER_DELAY_MS: u32 = 10;
 
-/// Bytes por píxel en las texturas RGBA8 sin premultiplicar que sube egui.
-const BYTES_PER_RGBA_PIXEL: usize = 4;
-
-/// Tiempo mínimo (60 s) antes de reintentar una URL cuya descarga o decodificación falló;
+/// Espera inicial (60 s) antes de reintentar una URL cuya descarga o decodificación falló;
 /// evita martillear recursos caídos y permite recuperación automática tras cortes breves.
 const FAILED_RETRY: Duration = Duration::from_secs(60);
 
+/// Espera máxima (30 min) para el retroceso exponencial de URLs fallidas; evita reintentar
+/// indefinidamente cada 60 s emotes 404, corruptos o mayores de 8 MiB y permite purgar
+/// entradas fallidas inactivas pasado este plazo.
+const FAILED_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
 /// Presupuesto máximo de memoria RGBA estimada en texturas cargadas (96 MiB =
 /// `ancho * alto * 4 * fotogramas`). Acota la RAM/VRAM en sesiones largas expulsando las
-/// entradas menos recientes sin tocar nunca las usadas en el fotograma actual.
+/// entradas menos recientes sin tocar nunca las usadas en el pintado actual.
 const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 
+/// Porcentaje objetivo del presupuesto al que baja la expulsión LRU (85 %) tras superar
+/// `MAX_TEXTURE_BYTES`; evita ordenar y expulsar de una en una en cada fotograma al operar
+/// pegado al límite.
+const LRU_TARGET_PERCENT: usize = 85;
+
 /// Máximo de texturas subidas a la GPU por fotograma (16) para evitar tirones de interfaz
-/// cuando llegan muchos emotes o fotogramas animados simultáneamente.
+/// cuando llegan muchos emotes o fotogramas animados simultáneamente. La primera imagen
+/// pendiente de cada fotograma se sube siempre entera aunque tenga más de
+/// `MAX_UPLOADS_PER_FRAME` fotogramas, para evitar que una animación grande se quede atascada.
 const MAX_UPLOADS_PER_FRAME: usize = 16;
 
-/// Intervalo entre barridos periódicos de entradas caducadas por inactividad (30 s).
+/// Intervalo entre barridos periódicos de entradas caducadas por inactividad (30 s): lo bastante
+/// frecuente para limpiar miniaturas efímeras de 60 s sin recorrer el mapa en cada fotograma.
 const EVICT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Tiempo de inactividad tras el cual se liberan de RAM imágenes persistentes (10 min).
+/// Tiempo de inactividad tras el cual se liberan de RAM imágenes persistentes (10 min):
+/// mantiene emotes y avatares del directo actual sin retener indefinidamente los de canales
+/// ya cerrados.
 const PERSISTENT_IDLE_TTL: Duration = Duration::from_secs(600);
 
-/// Tiempo de inactividad tras el cual se liberan miniaturas efímeras de directos (60 s).
+/// Tiempo de inactividad tras el cual se liberan miniaturas efímeras de directos (60 s):
+/// cambian con frecuencia, así que conviene soltarlas pronto al salir de pantalla.
 const EPHEMERAL_IDLE_TTL: Duration = Duration::from_secs(60);
 
-/// Límite de descargas de imágenes en vuelo simultáneas (12).
+/// Límite de descargas de imágenes en vuelo simultáneas (12): permite rellenar rápido una
+/// pantalla con emotes y miniaturas sin saturar conexiones ni ancho de banda con los CDN.
 const MAX_CONCURRENT_FETCHES: usize = 12;
 
 /// Valor inicial (offset basis) estándar de FNV-1a de 64 bits; produce nombres de caché en
@@ -74,7 +93,9 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// Primo estándar del algoritmo FNV-1a de 64 bits.
 const FNV_PRIME: u64 = 0x100000001b3;
 
-/// Antigüedad máxima (30 días) de los archivos en la caché en disco antes de ser purgados.
+/// Antigüedad máxima (30 días) de los archivos en la caché en disco antes de ser purgados:
+/// conserva emotes y avatares habituales entre sesiones y limpia automáticamente archivos
+/// viejos o huérfanos sin que la carpeta crezca sin límite.
 const DISK_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Contador monotónico para nombres de archivo `.tmp` únicos en escrituras atómicas.
@@ -104,6 +125,15 @@ impl ImgKind {
     fn persistent(self) -> bool {
         !matches!(self, ImgKind::Thumbnail)
     }
+
+    /// Tiempo máximo sin uso antes de liberar la textura de RAM según su tipo.
+    fn idle_ttl(self) -> Duration {
+        if self.persistent() {
+            PERSISTENT_IDLE_TTL
+        } else {
+            EPHEMERAL_IDLE_TTL
+        }
+    }
 }
 
 pub struct Frame {
@@ -123,63 +153,79 @@ fn decode_limits() -> image::Limits {
     limits
 }
 
+fn check_webp_dimensions((w, h): (u32, u32)) -> anyhow::Result<()> {
+    let needed = u64::from(w)
+        .saturating_mul(u64::from(h))
+        .saturating_mul(BYTES_PER_RGBA_PIXEL as u64)
+        .saturating_mul(2);
+    anyhow::ensure!(
+        w <= MAX_DECODE_DIM && h <= MAX_DECODE_DIM && needed <= MAX_DECODE_ALLOC,
+        "imagen WebP excede los límites de decodificación ({w}×{h}, {needed} B)"
+    );
+    Ok(())
+}
+
+fn decode_anim_frames(
+    frames: image::Frames<'_>,
+    max: (u32, u32),
+    animated: bool,
+) -> anyhow::Result<Vec<Frame>> {
+    let mut out = Vec::new();
+    for f in frames.take(if animated { MAX_ANIM_FRAMES } else { 1 }) {
+        let f = f?;
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
+        // Reducimos cada fotograma al vuelo antes de guardarlo para no retener
+        // cientos de fotogramas a resolución completa en memoria.
+        let image = fit(f.into_buffer(), max);
+        out.push(Frame {
+            delay_ms: if ms <= MIN_HEADER_DELAY_MS {
+                DEFAULT_FRAME_DELAY_MS
+            } else {
+                ms
+            },
+            image,
+        });
+    }
+    Ok(out)
+}
+
+fn static_frame(img: image::DynamicImage, max: (u32, u32)) -> Vec<Frame> {
+    vec![Frame {
+        image: fit(img.into_rgba8(), max),
+        delay_ms: 0,
+    }]
+}
+
 /// Decodifica PNG/JPEG/GIF/WebP (animados incluidos) y reduce el tamaño si hace falta.
 pub fn decode(bytes: &[u8], max: (u32, u32), animated: bool) -> anyhow::Result<Decoded> {
     let format = image::guess_format(bytes).context("formato de imagen desconocido")?;
     let limits = decode_limits();
-    let mut frames: Vec<Frame> = Vec::new();
-    let anim_frames = |frames: image::Frames| -> anyhow::Result<Vec<Frame>> {
-        let mut out = Vec::new();
-        for f in frames.take(if animated { MAX_ANIM_FRAMES } else { 1 }) {
-            let f = f?;
-            let (num, den) = f.delay().numer_denom_ms();
-            let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
-            // Reducimos cada fotograma al vuelo antes de guardarlo para no retener
-            // cientos de fotogramas a resolución completa en memoria.
-            let image = fit(f.into_buffer(), max);
-            out.push(Frame {
-                delay_ms: if ms <= MIN_HEADER_DELAY_MS {
-                    DEFAULT_FRAME_DELAY_MS
-                } else {
-                    ms
-                },
-                image,
-            });
-        }
-        Ok(out)
-    };
-    match format {
+    let frames = match format {
         ImageFormat::Gif => {
             let mut dec = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
             dec.set_limits(limits)?;
-            frames = anim_frames(dec.into_frames())?;
+            decode_anim_frames(dec.into_frames(), max, animated)?
         }
         ImageFormat::WebP => {
             let mut dec = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+            check_webp_dimensions(dec.dimensions())?;
             dec.set_limits(limits)?;
             if dec.has_animation() {
                 // Como los navegadores: se ignora el color de fondo del archivo (a menudo negro
                 // opaco) y se compone sobre transparente.
                 dec.set_background_color(image::Rgba([0, 0, 0, 0]))?;
-                frames = anim_frames(dec.into_frames())?;
+                decode_anim_frames(dec.into_frames(), max, animated)?
             } else {
-                let img = image::DynamicImage::from_decoder(dec)?;
-                frames.push(Frame {
-                    image: fit(img.to_rgba8(), max),
-                    delay_ms: 0,
-                });
+                static_frame(image::DynamicImage::from_decoder(dec)?, max)
             }
         }
         _ => {
             let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
             reader.limits(limits);
-            let img = reader.decode()?;
-            frames.push(Frame {
-                image: fit(img.to_rgba8(), max),
-                delay_ms: 0,
-            });
+            static_frame(reader.decode()?, max)
         }
-    }
+    };
     anyhow::ensure!(!frames.is_empty(), "imagen sin fotogramas");
     Ok(Decoded { frames })
 }
@@ -196,9 +242,38 @@ fn fit(img: RgbaImage, (max_w, max_h): (u32, u32)) -> RgbaImage {
 }
 
 enum Entry {
-    Loading,
-    Failed(Instant),
+    Loading { prev_attempts: u32 },
+    Failed { at: Instant, attempts: u32 },
     Ready(Loaded),
+}
+
+impl Entry {
+    /// Espera exponencial tras un fallo: `FAILED_RETRY * 2^(attempts - 1)` con tope en
+    /// `FAILED_RETRY_MAX` (60 s, 120 s, 240 s, 480 s, 960 s, 1800 s…).
+    fn retry_delay(attempts: u32) -> Duration {
+        let exp = attempts.saturating_sub(1).min(30);
+        let factor = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
+        FAILED_RETRY.saturating_mul(factor).min(FAILED_RETRY_MAX)
+    }
+
+    /// Indica si una entrada fallida ya cumplió su tiempo de espera para reintentarse.
+    fn can_retry(&self, now: Instant) -> bool {
+        match self {
+            Entry::Failed { at, attempts } => {
+                now.saturating_duration_since(*at) >= Self::retry_delay(*attempts)
+            }
+            Entry::Loading { .. } | Entry::Ready(_) => false,
+        }
+    }
+
+    /// Indica si una entrada fallida lleva inactiva más allá del tope máximo y puede purgarse
+    /// sin perder el historial de reintentos de URLs aún visibles.
+    fn is_stale_failure(&self, now: Instant) -> bool {
+        match self {
+            Entry::Failed { at, .. } => now.saturating_duration_since(*at) >= FAILED_RETRY_MAX,
+            Entry::Loading { .. } | Entry::Ready(_) => false,
+        }
+    }
 }
 
 struct Loaded {
@@ -207,14 +282,23 @@ struct Loaded {
     size: egui::Vec2,
     bytes: usize,
     last_used: Instant,
-    last_frame: u64,
-    persistent: bool,
+    last_paint_seq: u64,
+    kind: ImgKind,
 }
 
-struct PendingUpload {
+struct ImageItem<T> {
     url: String,
     kind: ImgKind,
-    decoded: Decoded,
+    payload: T,
+}
+
+type FetchedImage = ImageItem<Result<Decoded, String>>;
+type PendingUpload = ImageItem<Decoded>;
+
+struct EvictCandidate {
+    last_used: Instant,
+    last_paint_seq: u64,
+    key: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -230,16 +314,15 @@ fn frame_rgba_bytes(w: u32, h: u32) -> usize {
         .saturating_mul(BYTES_PER_RGBA_PIXEL)
 }
 
-type Msg = (String, ImgKind, Result<Decoded, String>);
-
 pub struct ImageCache {
     http: reqwest::Client,
     rt: tokio::runtime::Handle,
     ctx: egui::Context,
-    tx: Sender<Msg>,
-    rx: Receiver<Msg>,
+    tx: Sender<FetchedImage>,
+    rx: Receiver<FetchedImage>,
     pending: VecDeque<PendingUpload>,
     entries: HashMap<String, Entry>,
+    texture_bytes: usize,
     limit: Arc<tokio::sync::Semaphore>,
     pub animate: bool,
     /// Dibujar el primer fotograma sin pedir repintados (imágenes fuera de la vista). No
@@ -247,7 +330,7 @@ pub struct ImageCache {
     pub still: bool,
     started: Instant,
     last_evict: Instant,
-    frame_seq: u64,
+    paint_seq: u64,
     max_texture_bytes: usize,
 }
 
@@ -270,7 +353,22 @@ async fn download_bounded(
     url: &str,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
+    download_bounded_inner(http, url, max_bytes, true).await
+}
+
+async fn download_bounded_inner(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    require_https: bool,
+) -> anyhow::Result<Vec<u8>> {
     let mut resp = http.get(url).send().await?.error_for_status()?;
+    if require_https && resp.url().scheme() != "https" {
+        anyhow::bail!(
+            "se rechazó respuesta sin HTTPS tras posibles redirecciones: {}",
+            resp.url()
+        );
+    }
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         anyhow::bail!("imagen demasiado grande según Content-Length (> {max_bytes} B)");
     }
@@ -285,16 +383,25 @@ async fn download_bounded(
     Ok(buf)
 }
 
+async fn remove_disk_cache_file(path: &Path) {
+    if let Err(err) = tokio::fs::remove_file(path).await {
+        log::debug!(
+            "no se pudo borrar el archivo de caché {}: {err}",
+            path.display()
+        );
+    }
+}
+
 async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     if let Err(err) = tokio::fs::write(&tmp, bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        remove_disk_cache_file(&tmp).await;
         return Err(err.into());
     }
     if let Err(err) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        remove_disk_cache_file(&tmp).await;
         return Err(err.into());
     }
     Ok(())
@@ -307,7 +414,7 @@ async fn fetch_and_decode(
     animated: bool,
 ) -> anyhow::Result<Decoded> {
     let path = disk_path(url);
-    fetch_and_decode_to(http, url, kind, &path, MAX_IMAGE_BYTES, animated).await
+    fetch_and_decode_to(http, url, kind, &path, MAX_IMAGE_BYTES, animated, true).await
 }
 
 async fn fetch_and_decode_to(
@@ -317,12 +424,20 @@ async fn fetch_and_decode_to(
     path: &Path,
     max_bytes: usize,
     animated: bool,
+    require_https: bool,
 ) -> anyhow::Result<Decoded> {
     let max_size = kind.max_size();
     if kind.persistent()
-        && let Ok(disk_bytes) = tokio::fs::read(path).await
+        && let Ok(meta) = tokio::fs::metadata(path).await
     {
-        if disk_bytes.len() <= max_bytes {
+        if meta.len() > max_bytes as u64 {
+            log::debug!(
+                "caché en disco supera el límite ({} B > {max_bytes} B) en {}, se elimina sin leer",
+                meta.len(),
+                path.display()
+            );
+            remove_disk_cache_file(path).await;
+        } else if let Ok(disk_bytes) = tokio::fs::read(path).await {
             let decoded =
                 tokio::task::spawn_blocking(move || decode(&disk_bytes, max_size, animated))
                     .await
@@ -334,13 +449,17 @@ async fn fetch_and_decode_to(
                         "caché en disco corrupta {}, se elimina y reintenta: {err}",
                         path.display()
                     );
+                    remove_disk_cache_file(path).await;
                 }
             }
         }
-        let _ = tokio::fs::remove_file(path).await;
     }
 
-    let bytes = download_bounded(http, url, max_bytes).await?;
+    let bytes = if require_https {
+        download_bounded(http, url, max_bytes).await?
+    } else {
+        download_bounded_inner(http, url, max_bytes, false).await?
+    };
     let (bytes, decoded) = tokio::task::spawn_blocking(move || {
         let res = decode(&bytes, max_size, animated);
         (bytes, res)
@@ -376,13 +495,31 @@ impl ImageCache {
             rx,
             pending: VecDeque::new(),
             entries: HashMap::new(),
+            texture_bytes: 0,
             limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             animate: true,
             still: false,
             started: now,
             last_evict: now,
-            frame_seq: 1,
+            paint_seq: 1,
             max_texture_bytes: MAX_TEXTURE_BYTES,
+        }
+    }
+
+    fn insert_entry(&mut self, url: String, entry: Entry) {
+        let added = match &entry {
+            Entry::Ready(l) => l.bytes,
+            Entry::Loading { .. } | Entry::Failed { .. } => 0,
+        };
+        if let Some(Entry::Ready(old)) = self.entries.insert(url, entry) {
+            self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
+        }
+        self.texture_bytes = self.texture_bytes.saturating_add(added);
+    }
+
+    fn remove_entry(&mut self, key: &str) {
+        if let Some(Entry::Ready(old)) = self.entries.remove(key) {
+            self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
         }
     }
 
@@ -394,14 +531,29 @@ impl ImageCache {
     /// Procesa respuestas pendientes acotando las subidas por fotograma y aplicando el
     /// presupuesto LRU. Devuelve `true` si quedan texturas en cola para el siguiente fotograma.
     fn poll_at(&mut self, now: Instant) -> bool {
-        while let Ok((url, kind, result)) = self.rx.try_recv() {
-            match result {
+        while let Ok(FetchedImage { url, kind, payload }) = self.rx.try_recv() {
+            match payload {
                 Ok(decoded) => {
-                    self.pending.push_back(PendingUpload { url, kind, decoded });
+                    self.pending.push_back(PendingUpload {
+                        url,
+                        kind,
+                        payload: decoded,
+                    });
                 }
                 Err(err) => {
                     log::debug!("imagen {url}: {err}");
-                    self.entries.insert(url, Entry::Failed(now));
+                    let prev = match self.entries.get(&url) {
+                        Some(Entry::Loading { prev_attempts }) => *prev_attempts,
+                        Some(Entry::Failed { attempts, .. }) => *attempts,
+                        _ => 0,
+                    };
+                    self.insert_entry(
+                        url,
+                        Entry::Failed {
+                            at: now,
+                            attempts: prev.saturating_add(1),
+                        },
+                    );
                 }
             }
         }
@@ -411,7 +563,7 @@ impl ImageCache {
             let Some(front) = self.pending.front() else {
                 break;
             };
-            let needed = front.decoded.frames.len().max(1);
+            let needed = front.payload.frames.len().max(1);
             if uploaded_textures > 0 && uploaded_textures + needed > MAX_UPLOADS_PER_FRAME {
                 break;
             }
@@ -427,7 +579,7 @@ impl ImageCache {
             self.evict_at(now);
         }
 
-        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.paint_seq = self.paint_seq.saturating_add(1);
         let more_pending = !self.pending.is_empty();
         if more_pending {
             self.ctx.request_repaint();
@@ -436,7 +588,11 @@ impl ImageCache {
     }
 
     fn upload_decoded(&mut self, item: PendingUpload, now: Instant) {
-        let PendingUpload { url, kind, decoded } = item;
+        let PendingUpload {
+            url,
+            kind,
+            payload: decoded,
+        } = item;
         let mut frames = Vec::with_capacity(decoded.frames.len());
         let mut size = egui::Vec2::ZERO;
         let mut bytes = 0usize;
@@ -454,7 +610,7 @@ impl ImageCache {
             frames.push((tex, f.delay_ms));
         }
         let total_ms = frames.iter().map(|(_, d)| *d).sum();
-        self.entries.insert(
+        self.insert_entry(
             url,
             Entry::Ready(Loaded {
                 frames,
@@ -462,80 +618,84 @@ impl ImageCache {
                 size,
                 bytes,
                 last_used: now,
-                last_frame: self.frame_seq,
-                persistent: kind.persistent(),
+                last_paint_seq: self.paint_seq,
+                kind,
             }),
         );
     }
 
-    fn total_texture_bytes(&self) -> usize {
+    #[cfg(test)]
+    fn recompute_texture_bytes(&self) -> usize {
         self.entries
             .values()
             .filter_map(|e| match e {
                 Entry::Ready(l) => Some(l.bytes),
-                Entry::Loading | Entry::Failed(_) => None,
+                Entry::Loading { .. } | Entry::Failed { .. } => None,
             })
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Expulsa las texturas usadas hace más tiempo hasta volver al presupuesto `max_texture_bytes`,
-    /// sin tocar nunca las entradas usadas en el fotograma actual (`last_frame == frame_seq`).
+    /// Expulsa las texturas usadas hace más tiempo hasta bajar al `LRU_TARGET_PERCENT` % de
+    /// `max_texture_bytes`, sin tocar nunca las entradas usadas en el pintado actual
+    /// (`last_paint_seq == paint_seq`).
     fn enforce_budget(&mut self) {
-        let mut total = self.total_texture_bytes();
-        if total <= self.max_texture_bytes {
+        if self.texture_bytes <= self.max_texture_bytes {
             return;
         }
-        let mut candidates: Vec<(Instant, u64, String, usize)> = self
+        let target = self.max_texture_bytes.saturating_mul(LRU_TARGET_PERCENT) / 100;
+        let mut candidates: Vec<EvictCandidate> = self
             .entries
             .iter()
             .filter_map(|(k, e)| match e {
-                Entry::Ready(l) if l.last_frame != self.frame_seq => {
-                    Some((l.last_used, l.last_frame, k.clone(), l.bytes))
-                }
+                Entry::Ready(l) if l.last_paint_seq != self.paint_seq => Some(EvictCandidate {
+                    last_used: l.last_used,
+                    last_paint_seq: l.last_paint_seq,
+                    key: k.clone(),
+                }),
                 _ => None,
             })
             .collect();
         candidates.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
+            a.last_used
+                .cmp(&b.last_used)
+                .then_with(|| a.last_paint_seq.cmp(&b.last_paint_seq))
+                .then_with(|| a.key.cmp(&b.key))
         });
-        for (_, _, key, bytes) in candidates {
-            if total <= self.max_texture_bytes {
+        for candidate in candidates {
+            if self.texture_bytes <= target {
                 break;
             }
-            if self.entries.remove(&key).is_some() {
-                total = total.saturating_sub(bytes);
-            }
+            self.remove_entry(&candidate.key);
         }
     }
 
-    /// Libera miniaturas que no se han usado en un rato, imágenes tras 10 min y fallos caducados.
+    /// Libera miniaturas que no se han usado en un rato, imágenes tras 10 min y fallos inactivos.
     fn evict_at(&mut self, now: Instant) {
         self.last_evict = now;
-        let current_frame = self.frame_seq;
-        self.entries.retain(|_, e| match e {
-            Entry::Ready(l) => {
-                if l.last_frame == current_frame {
-                    return true;
+        let current_paint = self.paint_seq;
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, e| {
+            let keep = match e {
+                Entry::Ready(l) => {
+                    l.last_paint_seq == current_paint
+                        || now.saturating_duration_since(l.last_used) < l.kind.idle_ttl()
                 }
-                let idle = now.saturating_duration_since(l.last_used);
-                if l.persistent {
-                    idle < PERSISTENT_IDLE_TTL
-                } else {
-                    idle < EPHEMERAL_IDLE_TTL
-                }
+                Entry::Failed { .. } => !e.is_stale_failure(now),
+                Entry::Loading { .. } => true,
+            };
+            if !keep && let Entry::Ready(l) = e {
+                removed_bytes = removed_bytes.saturating_add(l.bytes);
             }
-            Entry::Failed(failed_at) => now.saturating_duration_since(*failed_at) < FAILED_RETRY,
-            Entry::Loading => true,
+            keep
         });
+        self.texture_bytes = self.texture_bytes.saturating_sub(removed_bytes);
     }
 
     fn lookup_or_mark_loading(&mut self, url: &str, now: Instant) -> Lookup {
         match self.entries.get_mut(url) {
             Some(Entry::Ready(l)) => {
                 l.last_used = now;
-                l.last_frame = self.frame_seq;
+                l.last_paint_seq = self.paint_seq;
                 if l.frames.len() > 1 && self.animate && !self.still && l.total_ms > 0 {
                     let elapsed = now.saturating_duration_since(self.started).as_millis() as u64;
                     let mut t = (elapsed % l.total_ms as u64) as u32;
@@ -554,14 +714,15 @@ impl ImageCache {
                     None => Lookup::Pending,
                 }
             }
-            Some(Entry::Loading) => Lookup::Pending,
-            Some(Entry::Failed(failed_at))
-                if now.saturating_duration_since(*failed_at) < FAILED_RETRY =>
-            {
-                Lookup::Pending
+            Some(Entry::Loading { .. }) => Lookup::Pending,
+            Some(entry @ Entry::Failed { .. }) if !entry.can_retry(now) => Lookup::Pending,
+            Some(Entry::Failed { attempts, .. }) => {
+                let prev_attempts = *attempts;
+                self.insert_entry(url.to_string(), Entry::Loading { prev_attempts });
+                Lookup::StartFetch
             }
-            Some(Entry::Failed(_)) | None => {
-                self.entries.insert(url.to_string(), Entry::Loading);
+            None => {
+                self.insert_entry(url.to_string(), Entry::Loading { prev_attempts: 0 });
                 Lookup::StartFetch
             }
         }
@@ -590,7 +751,11 @@ impl ImageCache {
                     let result = fetch_and_decode(&http, &url, kind, animated)
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = tx.send((url, kind, result));
+                    let _ = tx.send(FetchedImage {
+                        url,
+                        kind,
+                        payload: result,
+                    });
                     ctx.request_repaint();
                 });
                 None
@@ -693,7 +858,7 @@ mod tests {
 
     #[test]
     fn rejects_images_exceeding_decode_dimension_limit() {
-        let oversized = MAX_DECODE_DIM + 1;
+        let oversized = 2049;
         assert!(
             decode(&png(oversized, 1), (64, 64), true).is_err(),
             "PNG de {oversized}px debe rechazarse por image::Limits"
@@ -702,9 +867,12 @@ mod tests {
             decode(&gif_sized(oversized, 1, 1), (64, 64), true).is_err(),
             "GIF de {oversized}px debe rechazarse por image::Limits"
         );
+        let webp_err = decode(&webp(oversized, 1), (64, 64), true)
+            .err()
+            .expect("WebP de 2049px debe rechazarse antes de decodificarse");
         assert!(
-            decode(&webp(oversized, 1), (64, 64), true).is_err(),
-            "WebP de {oversized}px debe rechazarse por image::Limits"
+            webp_err.to_string().contains("WebP"),
+            "el rechazo de WebP debe informar del límite explícito: {webp_err}"
         );
     }
 
@@ -729,7 +897,7 @@ mod tests {
     fn test_cache(t0: Instant) -> (tokio::runtime::Runtime, ImageCache) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
-            .expect("rt");
+            .expect("crear runtime tokio");
         let cache = ImageCache::new_at(
             reqwest::Client::new(),
             rt.handle().clone(),
@@ -739,17 +907,30 @@ mod tests {
         (rt, cache)
     }
 
+    fn send_fetched(
+        cache: &ImageCache,
+        url: impl Into<String>,
+        kind: ImgKind,
+        payload: Result<Decoded, String>,
+    ) {
+        cache
+            .tx
+            .send(FetchedImage {
+                url: url.into(),
+                kind,
+                payload,
+            })
+            .expect("enviar respuesta al canal");
+    }
+
     #[test]
     fn poll_caps_uploads_per_frame_and_queues_without_refetching() {
         let t0 = Instant::now();
         let (_rt, mut cache) = test_cache(t0);
         for i in 0..20 {
             let url = format!("https://cdn.example/{i}.png");
-            cache.entries.insert(url.clone(), Entry::Loading);
-            cache
-                .tx
-                .send((url, ImgKind::Emote, Ok(decoded_solid(4, 4, 1))))
-                .expect("send");
+            cache.insert_entry(url.clone(), Entry::Loading { prev_attempts: 0 });
+            send_fetched(&cache, url, ImgKind::Emote, Ok(decoded_solid(4, 4, 1)));
         }
         let more = cache.poll_at(t0);
         assert!(
@@ -757,6 +938,7 @@ mod tests {
             "debe señalar que quedan texturas pendientes para repintar"
         );
         assert_eq!(cache.loaded_count(), MAX_UPLOADS_PER_FRAME);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
         // Las pendientes siguen en Loading: no se relanza descarga mientras esperan.
         assert_eq!(
             cache.lookup_or_mark_loading("https://cdn.example/19.png", t0),
@@ -766,6 +948,7 @@ mod tests {
         let more = cache.poll_at(t0 + Duration::from_millis(16));
         assert!(!more, "tras vaciar la cola no debe pedir repintado extra");
         assert_eq!(cache.loaded_count(), 20);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 
     #[test]
@@ -775,19 +958,13 @@ mod tests {
         // Dos animaciones de 10 fotogramas: la primera cabe (10 <= 16), la segunda espera (20 > 16).
         for name in ["a", "b"] {
             let url = format!("https://cdn.example/{name}.gif");
-            cache.entries.insert(url.clone(), Entry::Loading);
-            cache
-                .tx
-                .send((url, ImgKind::Emote, Ok(decoded_solid(8, 8, 10))))
-                .expect("send");
+            cache.insert_entry(url.clone(), Entry::Loading { prev_attempts: 0 });
+            send_fetched(&cache, url, ImgKind::Emote, Ok(decoded_solid(8, 8, 10)));
         }
         // Una animación de 24 fotogramas (> 16) no debe bloquearse jamás cuando es la primera.
         let big = "https://cdn.example/big.gif".to_string();
-        cache.entries.insert(big.clone(), Entry::Loading);
-        cache
-            .tx
-            .send((big, ImgKind::Emote, Ok(decoded_solid(8, 8, 24))))
-            .expect("send");
+        cache.insert_entry(big.clone(), Entry::Loading { prev_attempts: 0 });
+        send_fetched(&cache, big, ImgKind::Emote, Ok(decoded_solid(8, 8, 24)));
 
         assert!(cache.poll_at(t0));
         assert_eq!(cache.loaded_count(), 1);
@@ -795,6 +972,7 @@ mod tests {
         assert_eq!(cache.loaded_count(), 2);
         assert!(!cache.poll_at(t0 + Duration::from_millis(32)));
         assert_eq!(cache.loaded_count(), 3);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 
     #[test]
@@ -804,51 +982,47 @@ mod tests {
         // Cada textura 64x64x1 RGBA ocupa 16 384 B; 2 fotogramas de 64x64 ocupan 32 768 B.
         let one = 64 * 64 * BYTES_PER_RGBA_PIXEL;
 
-        // Fotograma 1: cargamos A, B y C en momentos crecientes.
-        cache
-            .tx
-            .send((
-                "https://cdn.example/a.png".into(),
-                ImgKind::Emote,
-                Ok(decoded_solid(64, 64, 1)),
-            ))
-            .expect("send a");
+        // Cargamos A (1*one), B (2*one) y C (1*one) en pintados sucesivos: total = 4*one.
+        send_fetched(
+            &cache,
+            "https://cdn.example/a.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 1)),
+        );
         cache.poll_at(t0);
-        cache
-            .tx
-            .send((
-                "https://cdn.example/b.png".into(),
-                ImgKind::Emote,
-                Ok(decoded_solid(64, 64, 1)),
-            ))
-            .expect("send b");
+        send_fetched(
+            &cache,
+            "https://cdn.example/b.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 2)),
+        );
         cache.poll_at(t0 + Duration::from_secs(1));
-        cache
-            .tx
-            .send((
-                "https://cdn.example/c.png".into(),
-                ImgKind::Emote,
-                Ok(decoded_solid(64, 64, 2)),
-            ))
-            .expect("send c");
+        send_fetched(
+            &cache,
+            "https://cdn.example/c.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 1)),
+        );
         cache.poll_at(t0 + Duration::from_secs(2));
-        assert_eq!(cache.total_texture_bytes(), 4 * one);
+        assert_eq!(cache.texture_bytes, 4 * one);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
-        // En el fotograma actual tocamos A; B queda como la más antigua fuera del fotograma actual.
+        // En el pintado actual tocamos A; B queda como la más antigua fuera del pintado actual.
         assert!(matches!(
             cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(3)),
             Lookup::Hit(_, _)
         ));
-        // Presupuesto de 3 * one: hay que liberar al menos `one`, debe salir B y quedar A y C.
+        // Presupuesto 3*one (objetivo 85 % = 2.55*one): al expulsar B (2*one) baja a 2*one <= 2.55*one.
         cache.max_texture_bytes = 3 * one;
         cache.poll_at(t0 + Duration::from_secs(3));
         assert!(cache.entries.contains_key("https://cdn.example/a.png"));
         assert!(!cache.entries.contains_key("https://cdn.example/b.png"));
         assert!(cache.entries.contains_key("https://cdn.example/c.png"));
-        assert_eq!(cache.total_texture_bytes(), 3 * one);
+        assert_eq!(cache.texture_bytes, 2 * one);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
-        // Aunque el presupuesto sea inferior al tamaño de A, si A se usa en el fotograma actual
-        // NO puede ser expulsada (sí se expulsa C que no se usó en este fotograma).
+        // Aunque el presupuesto sea inferior al tamaño de A, si A se usa en el pintado actual
+        // NO puede ser expulsada (sí se expulsa C que no se usó en este pintado).
         assert!(matches!(
             cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(4)),
             Lookup::Hit(_, _)
@@ -857,14 +1031,96 @@ mod tests {
         cache.poll_at(t0 + Duration::from_secs(4));
         assert!(
             cache.entries.contains_key("https://cdn.example/a.png"),
-            "no se debe expulsar una entrada usada en el fotograma actual"
+            "no se debe expulsar una entrada usada en el pintado actual"
         );
         assert!(!cache.entries.contains_key("https://cdn.example/c.png"));
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
-        // En el siguiente fotograma sin usar A, ahora sí se expulsa para respetar el presupuesto.
+        // En el siguiente pintado sin usar A, ahora sí se expulsa para respetar el presupuesto.
         cache.poll_at(t0 + Duration::from_secs(5));
         assert!(!cache.entries.contains_key("https://cdn.example/a.png"));
-        assert_eq!(cache.total_texture_bytes(), 0);
+        assert_eq!(cache.texture_bytes, 0);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+    }
+
+    #[test]
+    fn lru_hysteresis_evicts_down_to_85_percent_without_touching_current_paint() {
+        let mut now = Instant::now();
+        let (_rt, mut cache) = test_cache(now);
+        let one = 64 * 64 * BYTES_PER_RGBA_PIXEL;
+        cache.max_texture_bytes = 10 * one;
+
+        // Cargamos 10 entradas en pintados sucesivos (total = 10 * one, justo en el presupuesto).
+        for i in 0..10 {
+            send_fetched(
+                &cache,
+                format!("https://cdn.example/h{i}.png"),
+                ImgKind::Emote,
+                Ok(decoded_solid(64, 64, 1)),
+            );
+            cache.poll_at(now);
+            assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(cache.loaded_count(), 10);
+
+        // Sobrescribir h9 con 2 fotogramas y volver a 1 comprueba que texture_bytes no se desajusta.
+        send_fetched(
+            &cache,
+            "https://cdn.example/h9.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 2)),
+        );
+        // Subimos temporalmente el presupuesto para comprobar solo el reemplazo.
+        cache.max_texture_bytes = 12 * one;
+        cache.poll_at(now);
+        assert_eq!(cache.texture_bytes, 11 * one);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+        send_fetched(
+            &cache,
+            "https://cdn.example/h9.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 1)),
+        );
+        cache.poll_at(now + Duration::from_secs(1));
+        assert_eq!(cache.texture_bytes, 10 * one);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+        cache.max_texture_bytes = 10 * one;
+        now += Duration::from_secs(2);
+
+        // Protegemos h0 (la más antigua) en el pintado actual y añadimos h10 para superar el límite.
+        assert!(matches!(
+            cache.lookup_or_mark_loading("https://cdn.example/h0.png", now),
+            Lookup::Hit(_, _)
+        ));
+        send_fetched(
+            &cache,
+            "https://cdn.example/h10.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(64, 64, 1)),
+        );
+        cache.poll_at(now);
+
+        // 85 % de 10*one es 8.5*one => deben quedar 8 entradas (salen h1, h2 y h3; h0 sigue viva).
+        assert_eq!(
+            cache.loaded_count(),
+            8,
+            "al superar el presupuesto la histéresis debe bajar al 85 % (8 entradas)"
+        );
+        assert!(
+            cache.entries.contains_key("https://cdn.example/h0.png"),
+            "h0 usada en el pintado actual no debe expulsarse"
+        );
+        for evicted in ["h1", "h2", "h3"] {
+            assert!(
+                !cache
+                    .entries
+                    .contains_key(&format!("https://cdn.example/{evicted}.png")),
+                "{evicted} debía expulsarse por ser de las más antiguas"
+            );
+        }
+        assert_eq!(cache.texture_bytes, 8 * one);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 
     #[test]
@@ -873,14 +1129,8 @@ mod tests {
         let (_rt, mut cache) = test_cache(t0);
         let url_retry = "https://cdn.example/fail-retry.png";
         let url_evict = "https://cdn.example/fail-evict.png";
-        cache
-            .tx
-            .send((url_retry.into(), ImgKind::Emote, Err("404".into())))
-            .expect("send err 1");
-        cache
-            .tx
-            .send((url_evict.into(), ImgKind::Emote, Err("500".into())))
-            .expect("send err 2");
+        send_fetched(&cache, url_retry, ImgKind::Emote, Err("404".into()));
+        send_fetched(&cache, url_evict, ImgKind::Emote, Err("500".into()));
         cache.poll_at(t0);
 
         let before = t0 + FAILED_RETRY - Duration::from_secs(1);
@@ -898,52 +1148,102 @@ mod tests {
             Lookup::StartFetch,
             "debe permitir reintentar tras FAILED_RETRY"
         );
-        assert!(matches!(cache.entries.get(url_retry), Some(Entry::Loading)));
+        assert!(matches!(
+            cache.entries.get(url_retry),
+            Some(Entry::Loading { prev_attempts: 1 })
+        ));
 
+        // A los 60 s evict_at conserva url_evict para no perder attempts si vuelve a pedirse.
         cache.evict_at(after);
         assert!(
-            !cache.entries.contains_key(url_evict),
-            "evict debe limpiar Entry::Failed caducados"
+            cache.entries.contains_key(url_evict),
+            "evict no debe purgar Entry::Failed antes de FAILED_RETRY_MAX"
         );
+
+        // Pasado el tope máximo de inactividad (FAILED_RETRY_MAX), evict_at sí lo purga.
+        cache.evict_at(t0 + FAILED_RETRY_MAX);
+        assert!(
+            !cache.entries.contains_key(url_evict),
+            "evict debe limpiar Entry::Failed inactivos tras FAILED_RETRY_MAX"
+        );
+    }
+
+    #[test]
+    fn failed_entry_applies_exponential_backoff_up_to_max() {
+        let mut now = Instant::now();
+        let (_rt, mut cache) = test_cache(now);
+        let url = "https://cdn.example/backoff.png";
+
+        // Secuencia esperada tras cada fallo consecutivo: 60, 120, 240, 480, 960, 1800, 1800 s.
+        let expected_secs = [60u64, 120, 240, 480, 960, 1800, 1800];
+        assert_eq!(cache.lookup_or_mark_loading(url, now), Lookup::StartFetch);
+
+        for wait_secs in expected_secs {
+            send_fetched(&cache, url, ImgKind::Emote, Err("404".into()));
+            cache.poll_at(now);
+
+            let wait = Duration::from_secs(wait_secs);
+            let just_before = now + wait - Duration::from_secs(1);
+            // Pasar por poll_at y evict_at antes de cumplir la espera no debe perder el contador.
+            cache.poll_at(just_before);
+            cache.evict_at(just_before);
+            assert_eq!(
+                cache.lookup_or_mark_loading(url, just_before),
+                Lookup::Pending,
+                "no debe reintentar antes de {wait_secs} s"
+            );
+
+            now += wait;
+            // Incluso un evict_at justo al vencimiento (< tope) no debe borrar attempts antes de get.
+            if wait_secs < 1800 {
+                cache.evict_at(now);
+            }
+            assert_eq!(
+                cache.lookup_or_mark_loading(url, now),
+                Lookup::StartFetch,
+                "debe reintentar al cumplirse {wait_secs} s"
+            );
+        }
     }
 
     #[test]
     fn evict_preserves_ten_minute_persistent_and_sixty_second_ephemeral_ttls() {
         let t0 = Instant::now();
         let (_rt, mut cache) = test_cache(t0);
-        cache
-            .tx
-            .send((
-                "https://cdn.example/emote.png".into(),
-                ImgKind::Emote,
-                Ok(decoded_solid(8, 8, 1)),
-            ))
-            .expect("send emote");
-        cache
-            .tx
-            .send((
-                "https://cdn.example/thumb.jpg".into(),
-                ImgKind::Thumbnail,
-                Ok(decoded_solid(8, 8, 1)),
-            ))
-            .expect("send thumb");
+        send_fetched(
+            &cache,
+            "https://cdn.example/emote.png",
+            ImgKind::Emote,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            "https://cdn.example/thumb.jpg",
+            ImgKind::Thumbnail,
+            Ok(decoded_solid(8, 8, 1)),
+        );
         cache.poll_at(t0);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // A los 59 s siguen ambas.
         cache.evict_at(t0 + Duration::from_secs(59));
         assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
         assert!(cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // A los 60 s caduca la miniatura efímera pero sigue el emote persistente.
         cache.evict_at(t0 + EPHEMERAL_IDLE_TTL);
         assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
         assert!(!cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // A los 599 s sigue el emote; a los 600 s (10 min) caduca.
         cache.evict_at(t0 + PERSISTENT_IDLE_TTL - Duration::from_secs(1));
         assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
         cache.evict_at(t0 + PERSISTENT_IDLE_TTL);
         assert!(!cache.entries.contains_key("https://cdn.example/emote.png"));
+        assert_eq!(cache.texture_bytes, 0);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 
     #[test]
@@ -955,8 +1255,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind tcp");
-        let addr = listener.local_addr().expect("local addr");
+            .expect("enlazar socket tcp local");
+        let addr = listener.local_addr().expect("obtener dirección local");
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut req = [0u8; 1024];
@@ -990,10 +1290,10 @@ mod tests {
         let path = temp_cache_file("cl-over");
         let http = reqwest::Client::new();
 
-        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true).await;
+        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true, false).await;
         assert!(err.is_err(), "debe rechazar Content-Length > límite");
         assert!(!path.exists(), "no debe escribir en disco al rechazarse");
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1011,10 +1311,10 @@ mod tests {
         let path = temp_cache_file("chunk-over");
         let http = reqwest::Client::new();
 
-        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true).await;
+        let err = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, 1024, true, false).await;
         assert!(err.is_err(), "debe cortar descarga en streaming > límite");
         assert!(!path.exists(), "no debe escribir en disco al cortarse");
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1030,12 +1330,15 @@ mod tests {
         let path = temp_cache_file("exact-ok");
         let http = reqwest::Client::new();
 
-        let got = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, body.len(), true)
+        let got = fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, body.len(), true, false)
             .await
-            .expect("exact limit must succeed");
+            .expect("el tamaño exactamente en el límite debe aceptarse");
         assert_eq!(got.frames.len(), 1);
-        assert_eq!(std::fs::read(&path).expect("written to disk"), body);
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+        assert_eq!(
+            std::fs::read(&path).expect("archivo escrito en disco"),
+            body
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[test]
@@ -1053,18 +1356,20 @@ mod tests {
     #[tokio::test]
     async fn write_atomic_replaces_target_and_leaves_no_tmp_files() {
         let path = temp_cache_file("atomic-ok");
-        let dir = path.parent().expect("parent").to_path_buf();
+        let dir = path.parent().expect("carpeta padre").to_path_buf();
 
-        write_atomic(&path, b"primero").await.expect("primer write");
-        assert_eq!(std::fs::read(&path).expect("read 1"), b"primero");
+        write_atomic(&path, b"primero")
+            .await
+            .expect("primera escritura");
+        assert_eq!(std::fs::read(&path).expect("primera lectura"), b"primero");
 
         write_atomic(&path, b"segundo")
             .await
             .expect("reemplazo atómico");
-        assert_eq!(std::fs::read(&path).expect("read 2"), b"segundo");
+        assert_eq!(std::fs::read(&path).expect("segunda lectura"), b"segundo");
 
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read_dir")
+            .expect("listar carpeta temporal")
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
@@ -1087,14 +1392,21 @@ mod tests {
         std::fs::write(&path, b"bytes corruptos en cache").expect("escribir basura");
 
         let http = reqwest::Client::new();
-        let decoded =
-            fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, MAX_IMAGE_BYTES, true)
-                .await
-                .expect("debe borrar el archivo corrupto y recuperarse por HTTP");
+        let decoded = fetch_and_decode_to(
+            &http,
+            &url,
+            ImgKind::Emote,
+            &path,
+            MAX_IMAGE_BYTES,
+            true,
+            false,
+        )
+        .await
+        .expect("debe borrar el archivo corrupto y recuperarse por HTTP");
         assert_eq!(decoded.frames.len(), 1);
         assert_eq!(decoded.frames[0].image.dimensions(), (24, 24));
         assert_eq!(std::fs::read(&path).expect("caché reemplazada"), valid_png);
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
     #[tokio::test]
@@ -1108,13 +1420,81 @@ mod tests {
         std::fs::write(&path, b"basura truncada").expect("escribir basura");
 
         let http = reqwest::Client::new();
-        let err =
-            fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, MAX_IMAGE_BYTES, true).await;
+        let err = fetch_and_decode_to(
+            &http,
+            &url,
+            ImgKind::Emote,
+            &path,
+            MAX_IMAGE_BYTES,
+            true,
+            false,
+        )
+        .await;
         assert!(err.is_err(), "HTTP 500 debe devolver error");
         assert!(
             !path.exists(),
             "el archivo corrupto debe quedar borrado de disco aunque falle el reintento HTTP"
         );
-        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
+    }
+
+    #[tokio::test]
+    async fn download_bounded_rejects_http_scheme_in_production_mode() {
+        let body = png(8, 8);
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let target_url = spawn_raw_http_server(resp).await;
+
+        let redirect_resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let redirect_url = spawn_raw_http_server(redirect_resp).await;
+
+        let http = reqwest::Client::new();
+        let err_direct = download_bounded(&http, &target_url, MAX_IMAGE_BYTES).await;
+        assert!(
+            err_direct.is_err(),
+            "download_bounded debe rechazar respuestas cuyo esquema final no sea https"
+        );
+        let err_redirect = download_bounded(&http, &redirect_url, MAX_IMAGE_BYTES).await;
+        assert!(
+            err_redirect.is_err(),
+            "download_bounded debe rechazar redirecciones hacia http"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_disk_cache_is_deleted_before_reading_and_recovered() {
+        let valid_png = png(16, 16);
+        let max_bytes = valid_png.len();
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            valid_png.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&valid_png);
+        let url = spawn_raw_http_server(resp).await;
+
+        let path = temp_cache_file("disk-oversized");
+        // Archivo en disco mayor que max_bytes: debe descartarse por metadata sin leerlo.
+        std::fs::write(&path, vec![b'X'; max_bytes + 64])
+            .expect("escribir archivo sobredimensionado");
+
+        let http = reqwest::Client::new();
+        let decoded =
+            fetch_and_decode_to(&http, &url, ImgKind::Emote, &path, max_bytes, true, false)
+                .await
+                .expect("debe eliminar el archivo sobredimensionado y recuperar la imagen válida");
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(
+            std::fs::read(&path).expect("caché sustituida por imagen válida"),
+            valid_png
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 }
