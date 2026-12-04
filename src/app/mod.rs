@@ -25,6 +25,7 @@ mod power;
 mod rail;
 mod session;
 mod settings;
+mod settings_lists;
 mod shell;
 mod sidebar;
 mod style;
