@@ -1,7 +1,7 @@
 //! Caché de imágenes (emotes, insignias, avatares, miniaturas) con soporte de GIF/WebP
 //! animados, descarga limitada en paralelo y caché en disco para las que no cambian.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -38,6 +38,34 @@ const DEFAULT_FRAME_DELAY_MS: u32 = 100;
 /// Retardo mínimo (en ms) considerado válido en la cabecera de un fotograma animado; valores
 /// iguales o menores se normalizan a `DEFAULT_FRAME_DELAY_MS` como hacen los navegadores.
 const MIN_HEADER_DELAY_MS: u32 = 10;
+
+/// Bytes por píxel en las texturas RGBA8 sin premultiplicar que sube egui.
+const BYTES_PER_RGBA_PIXEL: usize = 4;
+
+/// Tiempo mínimo (60 s) antes de reintentar una URL cuya descarga o decodificación falló;
+/// evita martillear recursos caídos y permite recuperación automática tras cortes breves.
+const FAILED_RETRY: Duration = Duration::from_secs(60);
+
+/// Presupuesto máximo de memoria RGBA estimada en texturas cargadas (96 MiB =
+/// `ancho * alto * 4 * fotogramas`). Acota la RAM/VRAM en sesiones largas expulsando las
+/// entradas menos recientes sin tocar nunca las usadas en el fotograma actual.
+const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Máximo de texturas subidas a la GPU por fotograma (16) para evitar tirones de interfaz
+/// cuando llegan muchos emotes o fotogramas animados simultáneamente.
+const MAX_UPLOADS_PER_FRAME: usize = 16;
+
+/// Intervalo entre barridos periódicos de entradas caducadas por inactividad (30 s).
+const EVICT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Tiempo de inactividad tras el cual se liberan de RAM imágenes persistentes (10 min).
+const PERSISTENT_IDLE_TTL: Duration = Duration::from_secs(600);
+
+/// Tiempo de inactividad tras el cual se liberan miniaturas efímeras de directos (60 s).
+const EPHEMERAL_IDLE_TTL: Duration = Duration::from_secs(60);
+
+/// Límite de descargas de imágenes en vuelo simultáneas (12).
+const MAX_CONCURRENT_FETCHES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImgKind {
@@ -156,7 +184,7 @@ fn fit(img: RgbaImage, (max_w, max_h): (u32, u32)) -> RgbaImage {
 
 enum Entry {
     Loading,
-    Failed,
+    Failed(Instant),
     Ready(Loaded),
 }
 
@@ -164,8 +192,29 @@ struct Loaded {
     frames: Vec<(egui::TextureHandle, u32)>,
     total_ms: u32,
     size: egui::Vec2,
+    bytes: usize,
     last_used: Instant,
+    last_frame: u64,
     persistent: bool,
+}
+
+struct PendingUpload {
+    url: String,
+    kind: ImgKind,
+    decoded: Decoded,
+}
+
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Hit(egui::TextureId, egui::Vec2),
+    Pending,
+    StartFetch,
+}
+
+fn frame_rgba_bytes(w: u32, h: u32) -> usize {
+    (w as usize)
+        .saturating_mul(h as usize)
+        .saturating_mul(BYTES_PER_RGBA_PIXEL)
 }
 
 type Msg = (String, ImgKind, Result<Decoded, String>);
@@ -176,6 +225,7 @@ pub struct ImageCache {
     ctx: egui::Context,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    pending: VecDeque<PendingUpload>,
     entries: HashMap<String, Entry>,
     limit: Arc<tokio::sync::Semaphore>,
     pub animate: bool,
@@ -184,6 +234,8 @@ pub struct ImageCache {
     pub still: bool,
     started: Instant,
     last_evict: Instant,
+    frame_seq: u64,
+    max_texture_bytes: usize,
 }
 
 /// Archivo de la caché en disco donde se guarda (o guardará) la imagen de `url`.
@@ -230,6 +282,15 @@ async fn fetch_to(
 
 impl ImageCache {
     pub fn new(http: reqwest::Client, rt: tokio::runtime::Handle, ctx: egui::Context) -> Self {
+        Self::new_at(http, rt, ctx, Instant::now())
+    }
+
+    fn new_at(
+        http: reqwest::Client,
+        rt: tokio::runtime::Handle,
+        ctx: egui::Context,
+        now: Instant,
+    ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             http,
@@ -237,71 +298,197 @@ impl ImageCache {
             ctx,
             tx,
             rx,
+            pending: VecDeque::new(),
             entries: HashMap::new(),
-            limit: Arc::new(tokio::sync::Semaphore::new(12)),
+            limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             animate: true,
             still: false,
-            started: Instant::now(),
-            last_evict: Instant::now(),
+            started: now,
+            last_evict: now,
+            frame_seq: 1,
+            max_texture_bytes: MAX_TEXTURE_BYTES,
         }
     }
 
     /// Sube a la GPU las imágenes que terminaron de descargarse. Llamar una vez por fotograma.
     pub fn poll(&mut self) {
+        let _ = self.poll_at(Instant::now());
+    }
+
+    /// Procesa respuestas pendientes acotando las subidas por fotograma y aplicando el
+    /// presupuesto LRU. Devuelve `true` si quedan texturas en cola para el siguiente fotograma.
+    fn poll_at(&mut self, now: Instant) -> bool {
         while let Ok((url, kind, result)) = self.rx.try_recv() {
-            let entry = match result {
+            match result {
                 Ok(decoded) => {
-                    let mut frames = Vec::with_capacity(decoded.frames.len());
-                    let mut size = egui::Vec2::ZERO;
-                    for (i, f) in decoded.frames.into_iter().enumerate() {
-                        let (w, h) = f.image.dimensions();
-                        size = egui::vec2(w as f32, h as f32);
-                        let color = egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            f.image.as_raw(),
-                        );
-                        let tex = self.ctx.load_texture(
-                            format!("{url}#{i}"),
-                            color,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        frames.push((tex, f.delay_ms));
-                    }
-                    let total_ms = frames.iter().map(|(_, d)| *d).sum();
-                    Entry::Ready(Loaded {
-                        frames,
-                        total_ms,
-                        size,
-                        last_used: Instant::now(),
-                        persistent: kind.persistent(),
-                    })
+                    self.pending.push_back(PendingUpload { url, kind, decoded });
                 }
                 Err(err) => {
                     log::debug!("imagen {url}: {err}");
-                    Entry::Failed
+                    self.entries.insert(url, Entry::Failed(now));
                 }
-            };
-            self.entries.insert(url, entry);
+            }
         }
-        if self.last_evict.elapsed() > Duration::from_secs(30) {
-            self.evict();
+
+        let mut uploaded_textures = 0usize;
+        while uploaded_textures < MAX_UPLOADS_PER_FRAME {
+            let Some(front) = self.pending.front() else {
+                break;
+            };
+            let needed = front.decoded.frames.len().max(1);
+            if uploaded_textures > 0 && uploaded_textures + needed > MAX_UPLOADS_PER_FRAME {
+                break;
+            }
+            let Some(item) = self.pending.pop_front() else {
+                break;
+            };
+            uploaded_textures = uploaded_textures.saturating_add(needed);
+            self.upload_decoded(item, now);
+        }
+
+        self.enforce_budget();
+        if now.saturating_duration_since(self.last_evict) >= EVICT_INTERVAL {
+            self.evict_at(now);
+        }
+
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let more_pending = !self.pending.is_empty();
+        if more_pending {
+            self.ctx.request_repaint();
+        }
+        more_pending
+    }
+
+    fn upload_decoded(&mut self, item: PendingUpload, now: Instant) {
+        let PendingUpload { url, kind, decoded } = item;
+        let mut frames = Vec::with_capacity(decoded.frames.len());
+        let mut size = egui::Vec2::ZERO;
+        let mut bytes = 0usize;
+        for (i, f) in decoded.frames.into_iter().enumerate() {
+            let (w, h) = f.image.dimensions();
+            size = egui::vec2(w as f32, h as f32);
+            bytes = bytes.saturating_add(frame_rgba_bytes(w, h));
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                f.image.as_raw(),
+            );
+            let tex =
+                self.ctx
+                    .load_texture(format!("{url}#{i}"), color, egui::TextureOptions::LINEAR);
+            frames.push((tex, f.delay_ms));
+        }
+        let total_ms = frames.iter().map(|(_, d)| *d).sum();
+        self.entries.insert(
+            url,
+            Entry::Ready(Loaded {
+                frames,
+                total_ms,
+                size,
+                bytes,
+                last_used: now,
+                last_frame: self.frame_seq,
+                persistent: kind.persistent(),
+            }),
+        );
+    }
+
+    fn total_texture_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|e| match e {
+                Entry::Ready(l) => Some(l.bytes),
+                Entry::Loading | Entry::Failed(_) => None,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Expulsa las texturas usadas hace más tiempo hasta volver al presupuesto `max_texture_bytes`,
+    /// sin tocar nunca las entradas usadas en el fotograma actual (`last_frame == frame_seq`).
+    fn enforce_budget(&mut self) {
+        let mut total = self.total_texture_bytes();
+        if total <= self.max_texture_bytes {
+            return;
+        }
+        let mut candidates: Vec<(Instant, u64, String, usize)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| match e {
+                Entry::Ready(l) if l.last_frame != self.frame_seq => {
+                    Some((l.last_used, l.last_frame, k.clone(), l.bytes))
+                }
+                _ => None,
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, key, bytes) in candidates {
+            if total <= self.max_texture_bytes {
+                break;
+            }
+            if self.entries.remove(&key).is_some() {
+                total = total.saturating_sub(bytes);
+            }
         }
     }
 
-    /// Libera miniaturas que no se han usado en un rato (y cualquier imagen tras 10 min).
-    fn evict(&mut self) {
-        self.last_evict = Instant::now();
+    /// Libera miniaturas que no se han usado en un rato, imágenes tras 10 min y fallos caducados.
+    fn evict_at(&mut self, now: Instant) {
+        self.last_evict = now;
+        let current_frame = self.frame_seq;
         self.entries.retain(|_, e| match e {
             Entry::Ready(l) => {
-                let idle = l.last_used.elapsed();
+                if l.last_frame == current_frame {
+                    return true;
+                }
+                let idle = now.saturating_duration_since(l.last_used);
                 if l.persistent {
-                    idle < Duration::from_secs(600)
+                    idle < PERSISTENT_IDLE_TTL
                 } else {
-                    idle < Duration::from_secs(60)
+                    idle < EPHEMERAL_IDLE_TTL
                 }
             }
-            _ => true,
+            Entry::Failed(failed_at) => now.saturating_duration_since(*failed_at) < FAILED_RETRY,
+            Entry::Loading => true,
         });
+    }
+
+    fn lookup_or_mark_loading(&mut self, url: &str, now: Instant) -> Lookup {
+        match self.entries.get_mut(url) {
+            Some(Entry::Ready(l)) => {
+                l.last_used = now;
+                l.last_frame = self.frame_seq;
+                if l.frames.len() > 1 && self.animate && !self.still && l.total_ms > 0 {
+                    let elapsed = now.saturating_duration_since(self.started).as_millis() as u64;
+                    let mut t = (elapsed % l.total_ms as u64) as u32;
+                    for (tex, delay) in &l.frames {
+                        if t < *delay {
+                            self.ctx.request_repaint_after(Duration::from_millis(
+                                (*delay - t).max(MIN_FRAME_MS) as u64,
+                            ));
+                            return Lookup::Hit(tex.id(), l.size);
+                        }
+                        t -= delay;
+                    }
+                }
+                match l.frames.first() {
+                    Some((tex, _)) => Lookup::Hit(tex.id(), l.size),
+                    None => Lookup::Pending,
+                }
+            }
+            Some(Entry::Loading) => Lookup::Pending,
+            Some(Entry::Failed(failed_at))
+                if now.saturating_duration_since(*failed_at) < FAILED_RETRY =>
+            {
+                Lookup::Pending
+            }
+            Some(Entry::Failed(_)) | None => {
+                self.entries.insert(url.to_string(), Entry::Loading);
+                Lookup::StartFetch
+            }
+        }
     }
 
     /// Devuelve la textura (fotograma actual si es animada) y su tamaño en píxeles,
@@ -310,27 +497,10 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        match self.entries.get_mut(url) {
-            Some(Entry::Ready(l)) => {
-                l.last_used = Instant::now();
-                if l.frames.len() > 1 && self.animate && !self.still && l.total_ms > 0 {
-                    let elapsed = self.started.elapsed().as_millis() as u64;
-                    let mut t = (elapsed % l.total_ms as u64) as u32;
-                    for (tex, delay) in &l.frames {
-                        if t < *delay {
-                            self.ctx.request_repaint_after(Duration::from_millis(
-                                (*delay - t).max(MIN_FRAME_MS) as u64,
-                            ));
-                            return Some((tex.id(), l.size));
-                        }
-                        t -= delay;
-                    }
-                }
-                l.frames.first().map(|(tex, _)| (tex.id(), l.size))
-            }
-            Some(Entry::Loading) | Some(Entry::Failed) => None,
-            None => {
-                self.entries.insert(url.to_string(), Entry::Loading);
+        match self.lookup_or_mark_loading(url, Instant::now()) {
+            Lookup::Hit(id, size) => Some((id, size)),
+            Lookup::Pending => None,
+            Lookup::StartFetch => {
                 let (http, tx, ctx, limit) = (
                     self.http.clone(),
                     self.tx.clone(),
@@ -473,6 +643,237 @@ mod tests {
         let bytes = gif_sized(2, 2, MAX_ANIM_FRAMES + 10);
         let d = decode(&bytes, (64, 64), true).expect("gif largo");
         assert_eq!(d.frames.len(), MAX_ANIM_FRAMES);
+    }
+
+    fn decoded_solid(w: u32, h: u32, frames: usize) -> Decoded {
+        Decoded {
+            frames: (0..frames)
+                .map(|_| Frame {
+                    image: RgbaImage::from_pixel(w, h, image::Rgba([1, 2, 3, 255])),
+                    delay_ms: if frames > 1 { 50 } else { 0 },
+                })
+                .collect(),
+        }
+    }
+
+    fn test_cache(t0: Instant) -> (tokio::runtime::Runtime, ImageCache) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let cache = ImageCache::new_at(
+            reqwest::Client::new(),
+            rt.handle().clone(),
+            egui::Context::default(),
+            t0,
+        );
+        (rt, cache)
+    }
+
+    #[test]
+    fn poll_caps_uploads_per_frame_and_queues_without_refetching() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        for i in 0..20 {
+            let url = format!("https://cdn.example/{i}.png");
+            cache.entries.insert(url.clone(), Entry::Loading);
+            cache
+                .tx
+                .send((url, ImgKind::Emote, Ok(decoded_solid(4, 4, 1))))
+                .expect("send");
+        }
+        let more = cache.poll_at(t0);
+        assert!(
+            more,
+            "debe señalar que quedan texturas pendientes para repintar"
+        );
+        assert_eq!(cache.loaded_count(), MAX_UPLOADS_PER_FRAME);
+        // Las pendientes siguen en Loading: no se relanza descarga mientras esperan.
+        assert_eq!(
+            cache.lookup_or_mark_loading("https://cdn.example/19.png", t0),
+            Lookup::Pending
+        );
+
+        let more = cache.poll_at(t0 + Duration::from_millis(16));
+        assert!(!more, "tras vaciar la cola no debe pedir repintado extra");
+        assert_eq!(cache.loaded_count(), 20);
+    }
+
+    #[test]
+    fn poll_upload_cap_handles_animated_frames_without_deadlock() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        // Dos animaciones de 10 fotogramas: la primera cabe (10 <= 16), la segunda espera (20 > 16).
+        for name in ["a", "b"] {
+            let url = format!("https://cdn.example/{name}.gif");
+            cache.entries.insert(url.clone(), Entry::Loading);
+            cache
+                .tx
+                .send((url, ImgKind::Emote, Ok(decoded_solid(8, 8, 10))))
+                .expect("send");
+        }
+        // Una animación de 24 fotogramas (> 16) no debe bloquearse jamás cuando es la primera.
+        let big = "https://cdn.example/big.gif".to_string();
+        cache.entries.insert(big.clone(), Entry::Loading);
+        cache
+            .tx
+            .send((big, ImgKind::Emote, Ok(decoded_solid(8, 8, 24))))
+            .expect("send");
+
+        assert!(cache.poll_at(t0));
+        assert_eq!(cache.loaded_count(), 1);
+        assert!(cache.poll_at(t0 + Duration::from_millis(16)));
+        assert_eq!(cache.loaded_count(), 2);
+        assert!(!cache.poll_at(t0 + Duration::from_millis(32)));
+        assert_eq!(cache.loaded_count(), 3);
+    }
+
+    #[test]
+    fn lru_budget_evicts_oldest_and_protects_current_frame() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        // Cada textura 64x64x1 RGBA ocupa 16 384 B; 2 fotogramas de 64x64 ocupan 32 768 B.
+        let one = 64 * 64 * BYTES_PER_RGBA_PIXEL;
+
+        // Fotograma 1: cargamos A, B y C en momentos crecientes.
+        cache
+            .tx
+            .send((
+                "https://cdn.example/a.png".into(),
+                ImgKind::Emote,
+                Ok(decoded_solid(64, 64, 1)),
+            ))
+            .expect("send a");
+        cache.poll_at(t0);
+        cache
+            .tx
+            .send((
+                "https://cdn.example/b.png".into(),
+                ImgKind::Emote,
+                Ok(decoded_solid(64, 64, 1)),
+            ))
+            .expect("send b");
+        cache.poll_at(t0 + Duration::from_secs(1));
+        cache
+            .tx
+            .send((
+                "https://cdn.example/c.png".into(),
+                ImgKind::Emote,
+                Ok(decoded_solid(64, 64, 2)),
+            ))
+            .expect("send c");
+        cache.poll_at(t0 + Duration::from_secs(2));
+        assert_eq!(cache.total_texture_bytes(), 4 * one);
+
+        // En el fotograma actual tocamos A; B queda como la más antigua fuera del fotograma actual.
+        assert!(matches!(
+            cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(3)),
+            Lookup::Hit(_, _)
+        ));
+        // Presupuesto de 3 * one: hay que liberar al menos `one`, debe salir B y quedar A y C.
+        cache.max_texture_bytes = 3 * one;
+        cache.poll_at(t0 + Duration::from_secs(3));
+        assert!(cache.entries.contains_key("https://cdn.example/a.png"));
+        assert!(!cache.entries.contains_key("https://cdn.example/b.png"));
+        assert!(cache.entries.contains_key("https://cdn.example/c.png"));
+        assert_eq!(cache.total_texture_bytes(), 3 * one);
+
+        // Aunque el presupuesto sea inferior al tamaño de A, si A se usa en el fotograma actual
+        // NO puede ser expulsada (sí se expulsa C que no se usó en este fotograma).
+        assert!(matches!(
+            cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(4)),
+            Lookup::Hit(_, _)
+        ));
+        cache.max_texture_bytes = 1;
+        cache.poll_at(t0 + Duration::from_secs(4));
+        assert!(
+            cache.entries.contains_key("https://cdn.example/a.png"),
+            "no se debe expulsar una entrada usada en el fotograma actual"
+        );
+        assert!(!cache.entries.contains_key("https://cdn.example/c.png"));
+
+        // En el siguiente fotograma sin usar A, ahora sí se expulsa para respetar el presupuesto.
+        cache.poll_at(t0 + Duration::from_secs(5));
+        assert!(!cache.entries.contains_key("https://cdn.example/a.png"));
+        assert_eq!(cache.total_texture_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_entry_blocks_retry_until_failed_retry_and_evicts_when_expired() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        let url_retry = "https://cdn.example/fail-retry.png";
+        let url_evict = "https://cdn.example/fail-evict.png";
+        cache
+            .tx
+            .send((url_retry.into(), ImgKind::Emote, Err("404".into())))
+            .expect("send err 1");
+        cache
+            .tx
+            .send((url_evict.into(), ImgKind::Emote, Err("500".into())))
+            .expect("send err 2");
+        cache.poll_at(t0);
+
+        let before = t0 + FAILED_RETRY - Duration::from_secs(1);
+        assert_eq!(
+            cache.lookup_or_mark_loading(url_retry, before),
+            Lookup::Pending,
+            "no debe reintentar antes de FAILED_RETRY"
+        );
+        cache.evict_at(before);
+        assert!(cache.entries.contains_key(url_evict));
+
+        let after = t0 + FAILED_RETRY;
+        assert_eq!(
+            cache.lookup_or_mark_loading(url_retry, after),
+            Lookup::StartFetch,
+            "debe permitir reintentar tras FAILED_RETRY"
+        );
+        assert!(matches!(cache.entries.get(url_retry), Some(Entry::Loading)));
+
+        cache.evict_at(after);
+        assert!(
+            !cache.entries.contains_key(url_evict),
+            "evict debe limpiar Entry::Failed caducados"
+        );
+    }
+
+    #[test]
+    fn evict_preserves_ten_minute_persistent_and_sixty_second_ephemeral_ttls() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        cache
+            .tx
+            .send((
+                "https://cdn.example/emote.png".into(),
+                ImgKind::Emote,
+                Ok(decoded_solid(8, 8, 1)),
+            ))
+            .expect("send emote");
+        cache
+            .tx
+            .send((
+                "https://cdn.example/thumb.jpg".into(),
+                ImgKind::Thumbnail,
+                Ok(decoded_solid(8, 8, 1)),
+            ))
+            .expect("send thumb");
+        cache.poll_at(t0);
+
+        // A los 59 s siguen ambas.
+        cache.evict_at(t0 + Duration::from_secs(59));
+        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
+        assert!(cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+
+        // A los 60 s caduca la miniatura efímera pero sigue el emote persistente.
+        cache.evict_at(t0 + EPHEMERAL_IDLE_TTL);
+        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
+        assert!(!cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+
+        // A los 599 s sigue el emote; a los 600 s (10 min) caduca.
+        cache.evict_at(t0 + PERSISTENT_IDLE_TTL - Duration::from_secs(1));
+        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
+        cache.evict_at(t0 + PERSISTENT_IDLE_TTL);
+        assert!(!cache.entries.contains_key("https://cdn.example/emote.png"));
     }
 
     #[test]
