@@ -29,10 +29,17 @@ const BYTES_PER_RGBA_PIXEL: usize = 4;
 /// de alto, así que 2048 px sobra y frena bombas de dimensiones.
 const MAX_DECODE_DIM: u32 = 2048;
 
-/// Memoria máxima que el decodificador puede reservar por imagen (32 MiB): cubre el lienzo y
-/// un fotograma de trabajo RGBA a 2048×2048, de forma coherente entre GIF y WebP.
-const MAX_DECODE_ALLOC: u64 =
-    (MAX_DECODE_DIM as u64) * (MAX_DECODE_DIM as u64) * (BYTES_PER_RGBA_PIXEL as u64) * 2;
+/// Número de lienzos RGBA presupuestados en `MAX_DECODE_ALLOC` (2 lienzos a tamaño máximo).
+const DECODE_BUFFERS: u64 = 2;
+
+/// Memoria máxima que el decodificador puede reservar por imagen (32 MiB): presupuesta
+/// `DECODE_BUFFERS` lienzos RGBA a `MAX_DECODE_DIM`. GIF y WebP animados pueden llegar a
+/// reservar ~3 búferes intermedios, así que este tope frena imágenes desproporcionadas
+/// mientras las miniaturas (440×248) y emotes reales caben holgadamente.
+const MAX_DECODE_ALLOC: u64 = (MAX_DECODE_DIM as u64)
+    * (MAX_DECODE_DIM as u64)
+    * (BYTES_PER_RGBA_PIXEL as u64)
+    * DECODE_BUFFERS;
 
 /// Límite de fotogramas decodificados por animación (~8 s a 30 fps) para acotar RAM y GPU.
 const MAX_ANIM_FRAMES: usize = 240;
@@ -49,9 +56,14 @@ const MIN_HEADER_DELAY_MS: u32 = 10;
 const FAILED_RETRY: Duration = Duration::from_secs(60);
 
 /// Espera máxima (30 min) para el retroceso exponencial de URLs fallidas; evita reintentar
-/// indefinidamente cada 60 s emotes 404, corruptos o mayores de 8 MiB y permite purgar
-/// entradas fallidas inactivas pasado este plazo.
+/// indefinidamente cada 60 s emotes 404, corruptos o mayores de 8 MiB y sirve también como
+/// margen adicional de inactividad tras vencer la espera antes de purgar la entrada.
 const FAILED_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Desplazamiento máximo del factor exponencial de reintentos (`2^5 = 32`): con `FAILED_RETRY`
+/// de 60 s, `60 s * 32 = 1920 s` ya supera el tope `FAILED_RETRY_MAX` (1800 s) y evita
+/// desbordamientos en `checked_shl`.
+const MAX_BACKOFF_SHIFT: u32 = 5;
 
 /// Presupuesto máximo de memoria RGBA estimada en texturas cargadas (96 MiB =
 /// `ancho * alto * 4 * fotogramas`). Acota la RAM/VRAM en sesiones largas expulsando las
@@ -153,14 +165,12 @@ fn decode_limits() -> image::Limits {
     limits
 }
 
+/// Comprueba las dimensiones declaradas en cabecera WebP antes de decodificar: acotar ancho y
+/// alto a `MAX_DECODE_DIM` limita directamente el tamaño de los búferes RGBA internos de WebP.
 fn check_webp_dimensions((w, h): (u32, u32)) -> anyhow::Result<()> {
-    let needed = u64::from(w)
-        .saturating_mul(u64::from(h))
-        .saturating_mul(BYTES_PER_RGBA_PIXEL as u64)
-        .saturating_mul(2);
     anyhow::ensure!(
-        w <= MAX_DECODE_DIM && h <= MAX_DECODE_DIM && needed <= MAX_DECODE_ALLOC,
-        "imagen WebP excede los límites de decodificación ({w}×{h}, {needed} B)"
+        w <= MAX_DECODE_DIM && h <= MAX_DECODE_DIM,
+        "imagen WebP excede el límite de dimensiones ({w}×{h} > {MAX_DECODE_DIM}×{MAX_DECODE_DIM})"
     );
     Ok(())
 }
@@ -251,7 +261,7 @@ impl Entry {
     /// Espera exponencial tras un fallo: `FAILED_RETRY * 2^(attempts - 1)` con tope en
     /// `FAILED_RETRY_MAX` (60 s, 120 s, 240 s, 480 s, 960 s, 1800 s…).
     fn retry_delay(attempts: u32) -> Duration {
-        let exp = attempts.saturating_sub(1).min(30);
+        let exp = attempts.saturating_sub(1).min(MAX_BACKOFF_SHIFT);
         let factor = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
         FAILED_RETRY.saturating_mul(factor).min(FAILED_RETRY_MAX)
     }
@@ -266,11 +276,14 @@ impl Entry {
         }
     }
 
-    /// Indica si una entrada fallida lleva inactiva más allá del tope máximo y puede purgarse
-    /// sin perder el historial de reintentos de URLs aún visibles.
+    /// Indica si una entrada fallida lleva `FAILED_RETRY_MAX` de inactividad adicional después de
+    /// haber vencido su espera exponencial y puede purgarse sin reiniciar el retroceso activo.
     fn is_stale_failure(&self, now: Instant) -> bool {
         match self {
-            Entry::Failed { at, .. } => now.saturating_duration_since(*at) >= FAILED_RETRY_MAX,
+            Entry::Failed { at, attempts } => {
+                let stale_after = Self::retry_delay(*attempts).saturating_add(FAILED_RETRY_MAX);
+                now.saturating_duration_since(*at) >= stale_after
+            }
             Entry::Loading { .. } | Entry::Ready(_) => false,
         }
     }
@@ -348,6 +361,14 @@ pub fn disk_path(url: &str) -> PathBuf {
     crate::paths::cache_dir().join(format!("{:016x}.img", fnv1a_64(url.as_bytes())))
 }
 
+fn ensure_https(url: &reqwest::Url) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        url.scheme() == "https",
+        "se rechazó respuesta sin HTTPS tras posibles redirecciones: {url}"
+    );
+    Ok(())
+}
+
 async fn download_bounded(
     http: &reqwest::Client,
     url: &str,
@@ -363,11 +384,8 @@ async fn download_bounded_inner(
     require_https: bool,
 ) -> anyhow::Result<Vec<u8>> {
     let mut resp = http.get(url).send().await?.error_for_status()?;
-    if require_https && resp.url().scheme() != "https" {
-        anyhow::bail!(
-            "se rechazó respuesta sin HTTPS tras posibles redirecciones: {}",
-            resp.url()
-        );
+    if require_https {
+        ensure_https(resp.url())?;
     }
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         anyhow::bail!("imagen demasiado grande según Content-Length (> {max_bytes} B)");
@@ -407,6 +425,58 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn disk_cache_too_big(meta_len: u64, max_bytes: usize) -> bool {
+    meta_len > max_bytes as u64
+}
+
+/// Lee `path` solo si su tamaño en metadatos no supera `max_bytes`; si lo supera, elimina el
+/// archivo sin invocar `read_fn` ni cargarlo en memoria.
+async fn read_disk_bytes_if_bounded<F, Fut>(
+    path: &Path,
+    max_bytes: usize,
+    read_fn: F,
+) -> Option<Vec<u8>>
+where
+    F: FnOnce(&Path) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<u8>>>,
+{
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if disk_cache_too_big(meta.len(), max_bytes) {
+        log::debug!(
+            "caché en disco supera el límite ({} B > {max_bytes} B) en {}, se elimina sin leer",
+            meta.len(),
+            path.display()
+        );
+        remove_disk_cache_file(path).await;
+        return None;
+    }
+    read_fn(path).await.ok()
+}
+
+async fn read_disk_cache(
+    path: &Path,
+    max_size: (u32, u32),
+    max_bytes: usize,
+    animated: bool,
+) -> Option<Decoded> {
+    let disk_bytes =
+        read_disk_bytes_if_bounded(path, max_bytes, |p| tokio::fs::read(p.to_path_buf())).await?;
+    let decoded = tokio::task::spawn_blocking(move || decode(&disk_bytes, max_size, animated))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+    match decoded {
+        Ok(img) => Some(img),
+        Err(err) => {
+            log::debug!(
+                "caché en disco corrupta {}, se elimina y reintenta: {err}",
+                path.display()
+            );
+            remove_disk_cache_file(path).await;
+            None
+        }
+    }
+}
+
 async fn fetch_and_decode(
     http: &reqwest::Client,
     url: &str,
@@ -428,31 +498,9 @@ async fn fetch_and_decode_to(
 ) -> anyhow::Result<Decoded> {
     let max_size = kind.max_size();
     if kind.persistent()
-        && let Ok(meta) = tokio::fs::metadata(path).await
+        && let Some(img) = read_disk_cache(path, max_size, max_bytes, animated).await
     {
-        if meta.len() > max_bytes as u64 {
-            log::debug!(
-                "caché en disco supera el límite ({} B > {max_bytes} B) en {}, se elimina sin leer",
-                meta.len(),
-                path.display()
-            );
-            remove_disk_cache_file(path).await;
-        } else if let Ok(disk_bytes) = tokio::fs::read(path).await {
-            let decoded =
-                tokio::task::spawn_blocking(move || decode(&disk_bytes, max_size, animated))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
-            match decoded {
-                Ok(img) => return Ok(img),
-                Err(err) => {
-                    log::debug!(
-                        "caché en disco corrupta {}, se elimina y reintenta: {err}",
-                        path.display()
-                    );
-                    remove_disk_cache_file(path).await;
-                }
-            }
-        }
+        return Ok(img);
     }
 
     let bytes = if require_https {
@@ -512,6 +560,12 @@ impl ImageCache {
             Entry::Loading { .. } | Entry::Failed { .. } => 0,
         };
         if let Some(Entry::Ready(old)) = self.entries.insert(url, entry) {
+            debug_assert!(
+                self.texture_bytes >= old.bytes,
+                "deriva en texture_bytes: {} < {}",
+                self.texture_bytes,
+                old.bytes
+            );
             self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
         }
         self.texture_bytes = self.texture_bytes.saturating_add(added);
@@ -519,8 +573,29 @@ impl ImageCache {
 
     fn remove_entry(&mut self, key: &str) {
         if let Some(Entry::Ready(old)) = self.entries.remove(key) {
+            debug_assert!(
+                self.texture_bytes >= old.bytes,
+                "deriva en texture_bytes: {} < {}",
+                self.texture_bytes,
+                old.bytes
+            );
             self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
         }
+    }
+
+    fn record_failure(&mut self, url: String, now: Instant) {
+        let prev = match self.entries.get(&url) {
+            Some(Entry::Loading { prev_attempts }) => *prev_attempts,
+            Some(Entry::Failed { attempts, .. }) => *attempts,
+            _ => 0,
+        };
+        self.insert_entry(
+            url,
+            Entry::Failed {
+                at: now,
+                attempts: prev.saturating_add(1),
+            },
+        );
     }
 
     /// Sube a la GPU las imágenes que terminaron de descargarse. Llamar una vez por fotograma.
@@ -533,27 +608,14 @@ impl ImageCache {
     fn poll_at(&mut self, now: Instant) -> bool {
         while let Ok(FetchedImage { url, kind, payload }) = self.rx.try_recv() {
             match payload {
-                Ok(decoded) => {
-                    self.pending.push_back(PendingUpload {
-                        url,
-                        kind,
-                        payload: decoded,
-                    });
-                }
+                Ok(decoded) => self.pending.push_back(PendingUpload {
+                    url,
+                    kind,
+                    payload: decoded,
+                }),
                 Err(err) => {
                     log::debug!("imagen {url}: {err}");
-                    let prev = match self.entries.get(&url) {
-                        Some(Entry::Loading { prev_attempts }) => *prev_attempts,
-                        Some(Entry::Failed { attempts, .. }) => *attempts,
-                        _ => 0,
-                    };
-                    self.insert_entry(
-                        url,
-                        Entry::Failed {
-                            at: now,
-                            attempts: prev.saturating_add(1),
-                        },
-                    );
+                    self.record_failure(url, now);
                 }
             }
         }
@@ -574,7 +636,9 @@ impl ImageCache {
             self.upload_decoded(item, now);
         }
 
-        self.enforce_budget();
+        if uploaded_textures > 0 {
+            self.enforce_budget();
+        }
         if now.saturating_duration_since(self.last_evict) >= EVICT_INTERVAL {
             self.evict_at(now);
         }
@@ -688,6 +752,12 @@ impl ImageCache {
             }
             keep
         });
+        debug_assert!(
+            self.texture_bytes >= removed_bytes,
+            "deriva en texture_bytes: {} < {}",
+            self.texture_bytes,
+            removed_bytes
+        );
         self.texture_bytes = self.texture_bytes.saturating_sub(removed_bytes);
     }
 
@@ -858,7 +928,7 @@ mod tests {
 
     #[test]
     fn rejects_images_exceeding_decode_dimension_limit() {
-        let oversized = 2049;
+        let oversized = MAX_DECODE_DIM + 1;
         assert!(
             decode(&png(oversized, 1), (64, 64), true).is_err(),
             "PNG de {oversized}px debe rechazarse por image::Limits"
@@ -869,7 +939,7 @@ mod tests {
         );
         let webp_err = decode(&webp(oversized, 1), (64, 64), true)
             .err()
-            .expect("WebP de 2049px debe rechazarse antes de decodificarse");
+            .expect("WebP por encima de MAX_DECODE_DIM debe rechazarse antes de decodificarse");
         assert!(
             webp_err.to_string().contains("WebP"),
             "el rechazo de WebP debe informar del límite explícito: {webp_err}"
@@ -1014,6 +1084,7 @@ mod tests {
         ));
         // Presupuesto 3*one (objetivo 85 % = 2.55*one): al expulsar B (2*one) baja a 2*one <= 2.55*one.
         cache.max_texture_bytes = 3 * one;
+        cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(3));
         assert!(cache.entries.contains_key("https://cdn.example/a.png"));
         assert!(!cache.entries.contains_key("https://cdn.example/b.png"));
@@ -1028,6 +1099,7 @@ mod tests {
             Lookup::Hit(_, _)
         ));
         cache.max_texture_bytes = 1;
+        cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(4));
         assert!(
             cache.entries.contains_key("https://cdn.example/a.png"),
@@ -1037,6 +1109,7 @@ mod tests {
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // En el siguiente pintado sin usar A, ahora sí se expulsa para respetar el presupuesto.
+        cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(5));
         assert!(!cache.entries.contains_key("https://cdn.example/a.png"));
         assert_eq!(cache.texture_bytes, 0);
@@ -1157,14 +1230,19 @@ mod tests {
         cache.evict_at(after);
         assert!(
             cache.entries.contains_key(url_evict),
-            "evict no debe purgar Entry::Failed antes de FAILED_RETRY_MAX"
+            "evict no debe purgar Entry::Failed al vencer FAILED_RETRY"
         );
 
-        // Pasado el tope máximo de inactividad (FAILED_RETRY_MAX), evict_at sí lo purga.
-        cache.evict_at(t0 + FAILED_RETRY_MAX);
+        // Pasado retry_delay(1) + FAILED_RETRY_MAX de inactividad, evict_at sí lo purga.
+        cache.evict_at(t0 + FAILED_RETRY + FAILED_RETRY_MAX - Duration::from_secs(1));
+        assert!(
+            cache.entries.contains_key(url_evict),
+            "evict no debe purgar Entry::Failed antes de retry_delay + FAILED_RETRY_MAX"
+        );
+        cache.evict_at(t0 + FAILED_RETRY + FAILED_RETRY_MAX);
         assert!(
             !cache.entries.contains_key(url_evict),
-            "evict debe limpiar Entry::Failed inactivos tras FAILED_RETRY_MAX"
+            "evict debe limpiar Entry::Failed inactivos tras retry_delay + FAILED_RETRY_MAX"
         );
     }
 
@@ -1194,16 +1272,36 @@ mod tests {
             );
 
             now += wait;
-            // Incluso un evict_at justo al vencimiento (< tope) no debe borrar attempts antes de get.
-            if wait_secs < 1800 {
-                cache.evict_at(now);
-            }
+            // Incluso un evict_at justo al vencimiento (incluido el tope de 1800 s) no debe
+            // purgar la entrada ni reiniciar attempts antes de get.
+            cache.poll_at(now);
+            cache.evict_at(now);
+            assert!(
+                cache.entries.contains_key(url),
+                "evict no debe purgar el fallo justo al cumplirse {wait_secs} s"
+            );
             assert_eq!(
                 cache.lookup_or_mark_loading(url, now),
                 Lookup::StartFetch,
                 "debe reintentar al cumplirse {wait_secs} s"
             );
         }
+
+        // Tras un fallo adicional en el tope, si nadie vuelve a pedir la URL durante
+        // retry_delay + FAILED_RETRY_MAX (1800 s + 1800 s), evict_at sí la purga.
+        send_fetched(&cache, url, ImgKind::Emote, Err("404".into()));
+        cache.poll_at(now);
+        let stale_at = now + FAILED_RETRY_MAX + FAILED_RETRY_MAX;
+        cache.evict_at(stale_at - Duration::from_secs(1));
+        assert!(
+            cache.entries.contains_key(url),
+            "no debe purgarse antes de retry_delay + FAILED_RETRY_MAX"
+        );
+        cache.evict_at(stale_at);
+        assert!(
+            !cache.entries.contains_key(url),
+            "debe purgarse tras retry_delay + FAILED_RETRY_MAX de inactividad"
+        );
     }
 
     #[test]
@@ -1258,11 +1356,14 @@ mod tests {
             .expect("enlazar socket tcp local");
         let addr = listener.local_addr().expect("obtener dirección local");
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut req = [0u8; 1024];
-                let _ = sock.read(&mut req).await;
-                let _ = sock.write_all(&response).await;
-                let _ = sock.shutdown().await;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock.write_all(&response).await;
+                    let _ = sock.shutdown().await;
+                });
             }
         });
         format!("http://{addr}/img")
@@ -1438,6 +1539,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
     }
 
+    #[test]
+    fn ensure_https_accepts_https_and_rejects_http() {
+        let https_url =
+            reqwest::Url::parse("https://cdn.7tv.app/emote/1/1x.webp").expect("url https válida");
+        assert!(ensure_https(&https_url).is_ok());
+
+        let http_url =
+            reqwest::Url::parse("http://cdn.7tv.app/emote/1/1x.webp").expect("url http válida");
+        let err = ensure_https(&http_url).expect_err("debe rechazar url http");
+        assert!(
+            err.to_string().contains("sin HTTPS"),
+            "el mensaje de error debe mencionar sin HTTPS: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_cache_too_big_boundaries_and_skips_reader_when_oversized() {
+        use std::sync::atomic::AtomicBool;
+
+        assert!(!disk_cache_too_big(MAX_IMAGE_BYTES as u64, MAX_IMAGE_BYTES));
+        assert!(disk_cache_too_big(
+            MAX_IMAGE_BYTES as u64 + 1,
+            MAX_IMAGE_BYTES
+        ));
+        assert!(disk_cache_too_big(u64::MAX, MAX_IMAGE_BYTES));
+
+        let path = temp_cache_file("skip-reader");
+        std::fs::write(&path, vec![b'Z'; 129]).expect("escribir archivo de prueba");
+        let reader_called = AtomicBool::new(false);
+        let got = read_disk_bytes_if_bounded(&path, 128, |_| {
+            reader_called.store(true, Ordering::SeqCst);
+            async { Ok(Vec::new()) }
+        })
+        .await;
+        assert!(got.is_none(), "debe descartar el archivo por metadatos");
+        assert!(
+            !reader_called.load(Ordering::SeqCst),
+            "no debe invocar al lector cuando meta.len() > max_bytes"
+        );
+        assert!(
+            !path.exists(),
+            "debe eliminar el archivo sobredimensionado sin leerlo"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().expect("carpeta padre"));
+    }
+
     #[tokio::test]
     async fn download_bounded_rejects_http_scheme_in_production_mode() {
         let body = png(8, 8);
@@ -1456,15 +1603,19 @@ mod tests {
         let redirect_url = spawn_raw_http_server(redirect_resp).await;
 
         let http = reqwest::Client::new();
-        let err_direct = download_bounded(&http, &target_url, MAX_IMAGE_BYTES).await;
+        let err_direct = download_bounded(&http, &target_url, MAX_IMAGE_BYTES)
+            .await
+            .expect_err("download_bounded debe rechazar respuestas sin HTTPS");
         assert!(
-            err_direct.is_err(),
-            "download_bounded debe rechazar respuestas cuyo esquema final no sea https"
+            err_direct.to_string().contains("sin HTTPS"),
+            "el error directo debe mencionar sin HTTPS: {err_direct}"
         );
-        let err_redirect = download_bounded(&http, &redirect_url, MAX_IMAGE_BYTES).await;
+        let err_redirect = download_bounded(&http, &redirect_url, MAX_IMAGE_BYTES)
+            .await
+            .expect_err("download_bounded debe rechazar redirecciones hacia http");
         assert!(
-            err_redirect.is_err(),
-            "download_bounded debe rechazar redirecciones hacia http"
+            err_redirect.to_string().contains("sin HTTPS"),
+            "el error de redirección debe venir del chequeo sin HTTPS y no de red: {err_redirect}"
         );
     }
 
