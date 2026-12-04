@@ -138,7 +138,7 @@ impl App {
                 }
                 LoginState::Requesting => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        widgets::loading(ui);
                         ui.label("Contactando con Twitch…");
                     });
                 }
@@ -158,7 +158,7 @@ impl App {
                         if ui.button("Copiar código").clicked() {
                             ui.ctx().copy_text(code.user_code.clone());
                         }
-                        ui.spinner();
+                        widgets::loading(ui);
                         ui.label(widgets::dim("Esperando la autorización…"));
                     });
                 }
@@ -497,6 +497,7 @@ impl App {
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui) {
         let mut theme_changed = false;
+        let mut motion_changed = false;
         group(ui, "Apariencia", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Color de acento");
@@ -532,10 +533,23 @@ impl App {
                     "Modo OLED: fondo negro puro (en pantallas OLED gasta menos batería)",
                 )
                 .changed();
+            motion_changed |= ui
+                .checkbox(&mut self.cfg.animations, "Animaciones")
+                .changed();
+            if !self.system_animations {
+                ui.label(
+                    widgets::dim("Windows tiene las animaciones desactivadas; Purpura lo respeta")
+                        .size(11.0),
+                );
+            }
         });
         if theme_changed {
             style::apply_theme(ui.ctx(), &self.cfg);
             self.color_window_frame();
+            self.mark_dirty();
+        }
+        if motion_changed {
+            self.sync_motion(ui.ctx());
             self.mark_dirty();
         }
     }

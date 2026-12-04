@@ -1,6 +1,7 @@
 //! Tema visual, tipografía y fuentes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use eframe::egui::{
@@ -96,6 +97,48 @@ impl Palette {
 }
 
 static PALETTE: RwLock<Option<Palette>> = RwLock::new(None);
+static MOTION: AtomicBool = AtomicBool::new(true);
+
+/// Duración base de las transiciones de egui cuando las animaciones están activas.
+const ANIMATION_TIME: f32 = 0.1;
+
+/// Decide si las animaciones están efectivas según la configuración, Windows y si la ventana
+/// está minimizada u oculta en la bandeja.
+pub fn effective_motion(cfg_animations: bool, system_animations: bool, paused: bool) -> bool {
+    cfg_animations && system_animations && !paused
+}
+
+/// Versión pura de `motion` para calcular la duración según un estado concreto.
+pub fn motion_duration(enabled: bool, secs: f32) -> f32 {
+    if enabled { secs } else { 0.0 }
+}
+
+/// Indica si las animaciones de la interfaz están activas en este fotograma.
+pub fn motion_enabled() -> bool {
+    MOTION.load(Ordering::Relaxed)
+}
+
+/// Devuelve `secs` si el movimiento está activo o `0.0` si está apagado.
+pub fn motion(secs: f32) -> f32 {
+    motion_duration(motion_enabled(), secs)
+}
+
+/// Ajusta `animation_time` en `ctx` únicamente si difiere del estado deseado, evitando mutar
+/// el estilo global de forma redundante en cada fotograma.
+fn sync_context_motion(ctx: &egui::Context, enabled: bool) {
+    let target = motion_duration(enabled, ANIMATION_TIME);
+    if ctx.global_style().animation_time != target {
+        ctx.global_style_mut(|s| {
+            s.animation_time = target;
+        });
+    }
+}
+
+/// Actualiza el indicador global de movimiento y el `animation_time` del contexto.
+pub fn set_motion(ctx: &egui::Context, enabled: bool) {
+    MOTION.store(enabled, Ordering::Relaxed);
+    sync_context_motion(ctx, enabled);
+}
 
 pub fn palette() -> Palette {
     PALETTE
@@ -193,7 +236,7 @@ pub fn apply(ctx: &egui::Context, cfg: &Config) {
         s.spacing.menu_margin = egui::Margin::same(6);
         s.spacing.slider_rail_height = 4.0;
         // Transiciones cortas: sólo repintan mientras duran.
-        s.animation_time = 0.1;
+        s.animation_time = motion_duration(motion_enabled(), ANIMATION_TIME);
     });
     ctx.set_zoom_factor(cfg.ui_scale);
 }
@@ -410,5 +453,71 @@ mod tests {
     #[test]
     fn missing_font_is_none() {
         assert!(mapped_font("no-existe-purpura.ttf").is_none());
+    }
+
+    #[test]
+    fn effective_motion_requires_config_system_and_not_paused() {
+        for (cfg_animations, system_animations, paused, want) in [
+            (true, true, false, true),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (false, false, true, false),
+        ] {
+            assert_eq!(
+                effective_motion(cfg_animations, system_animations, paused),
+                want,
+                "cfg={cfg_animations}, system={system_animations}, paused={paused}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_duration_returns_zero_when_disabled() {
+        assert_eq!(motion_duration(true, 0.12), 0.12);
+        assert_eq!(motion_duration(false, 0.12), 0.0);
+        assert_eq!(motion_duration(true, 0.1), 0.1);
+        assert_eq!(motion_duration(false, 0.1), 0.0);
+    }
+
+    #[test]
+    fn sync_context_motion_updates_animation_time_without_global_races() {
+        let ctx = egui::Context::default();
+        sync_context_motion(&ctx, true);
+        assert_eq!(ctx.global_style().animation_time, 0.1);
+
+        sync_context_motion(&ctx, false);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+
+        // Llamar de nuevo con el mismo estado mantiene el valor.
+        sync_context_motion(&ctx, false);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+
+        sync_context_motion(&ctx, true);
+        assert_eq!(ctx.global_style().animation_time, 0.1);
+    }
+
+    #[test]
+    fn set_motion_updates_global_flag_and_context() {
+        static MOTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                MOTION.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _lock = MOTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = Restore;
+        let ctx = egui::Context::default();
+
+        set_motion(&ctx, false);
+        assert!(!motion_enabled());
+        assert_eq!(motion(0.12), 0.0);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+
+        set_motion(&ctx, true);
+        assert!(motion_enabled());
+        assert_eq!(motion(0.12), 0.12);
+        assert_eq!(ctx.global_style().animation_time, 0.1);
     }
 }

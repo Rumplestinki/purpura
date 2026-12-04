@@ -80,7 +80,7 @@ impl App {
             return;
         };
         let Some(mut chat) = self.chats.remove(&login) else {
-            ui.spinner();
+            widgets::loading(ui);
             return;
         };
 
@@ -308,12 +308,13 @@ impl App {
                     .map(style::readable)
                     .unwrap_or_else(|| style::name_color(&line.login));
                 let name = ui.add(
-                    egui::Label::new(
-                        RichText::new(&line.display)
-                            .color(color)
-                            .family(style::bold())
-                            .size(font),
-                    )
+                    egui::Label::new(author_label_job(
+                        &line.display,
+                        color,
+                        font,
+                        line.kind != LineKind::Action,
+                        ui.text_valign(),
+                    ))
                     .sense(Sense::click()),
                 );
                 if name.clicked() {
@@ -357,9 +358,6 @@ impl App {
                         }
                     }
                 });
-                if line.kind != LineKind::Action {
-                    ui.label(RichText::new(":").size(font));
-                }
                 if line.deleted {
                     ui.label(widgets::dim("‹mensaje eliminado›").italics().size(font));
                     return;
@@ -684,6 +682,41 @@ impl App {
     }
 }
 
+/// Construye el `LayoutJob` del nombre de usuario en el chat, pegando `:` en fuente normal
+/// para mensajes normales (las acciones `/me` van sin dos puntos).
+fn author_label_job(
+    display: &str,
+    color: Color32,
+    font: f32,
+    with_colon: bool,
+    valign: egui::Align,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        display,
+        0.0,
+        egui::TextFormat {
+            font_id: style::bold_font(font),
+            color,
+            valign,
+            ..Default::default()
+        },
+    );
+    if with_colon {
+        job.append(
+            ":",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(font),
+                color: style::TEXT,
+                valign,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
 /// Modos activos del chat como etiquetas cortas con su explicación.
 /// Modos del chat junto a las pestañas; si no caben todos, uno solo con la lista al pasar el
 /// ratón.
@@ -713,7 +746,7 @@ fn mode_tags(ui: &mut egui::Ui, modes: &[(String, String)]) {
         );
     widgets::tag(
         ui,
-        &format!("⚙ {}", modes.len()),
+        &format!("🔒 {}", modes.len()),
         style::TEXT_DIM,
         style::panel_hi(),
     )
@@ -850,6 +883,83 @@ mod tests {
                 } if code == "Kappa"
             )),
             "se esperaba Token::Emote para Kappa, obtenido: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn author_label_job_attaches_colon_only_for_non_action_messages() {
+        use egui::text::ByteIndex;
+
+        let color = Color32::from_rgb(99, 179, 255);
+        let valign = egui::Align::Center;
+        let normal = author_label_job("Ana", color, 14.0, true, valign);
+        assert_eq!(normal.text, "Ana:");
+        assert_eq!(normal.sections.len(), 2);
+        assert_eq!(normal.sections[0].byte_range, ByteIndex(0)..ByteIndex(3));
+        assert_eq!(normal.sections[0].format.font_id, style::bold_font(14.0));
+        assert_eq!(normal.sections[0].format.color, color);
+        assert_eq!(normal.sections[0].format.valign, valign);
+        assert_eq!(normal.sections[1].byte_range, ByteIndex(3)..ByteIndex(4));
+        assert_eq!(
+            normal.sections[1].format.font_id,
+            egui::FontId::proportional(14.0)
+        );
+        assert_eq!(normal.sections[1].format.color, style::TEXT);
+        assert_eq!(normal.sections[1].format.valign, valign);
+
+        let action = author_label_job("Ana", color, 14.0, false, valign);
+        assert_eq!(action.text, "Ana");
+        assert_eq!(action.sections.len(), 1);
+        assert_eq!(action.sections[0].byte_range, ByteIndex(0)..ByteIndex(3));
+        assert_eq!(action.sections[0].format.font_id, style::bold_font(14.0));
+        assert_eq!(action.sections[0].format.color, color);
+        assert_eq!(action.sections[0].format.valign, valign);
+    }
+
+    #[test]
+    fn author_label_aligns_vertically_with_message_text_in_wrapped_row() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                let font = 14.0;
+                // Simular un emote/insignia más alto que el texto en la misma fila.
+                ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
+                ui.add(
+                    egui::Label::new(author_label_job(
+                        "Ana",
+                        style::TEXT,
+                        font,
+                        true,
+                        ui.text_valign(),
+                    ))
+                    .sense(Sense::click()),
+                );
+                ui.label(RichText::new("hola mundo").size(font).color(style::TEXT));
+            });
+        });
+        out.textures_delta.clear();
+
+        let text_y = |needle: &str| -> Option<f32> {
+            out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape
+                    && ts.galley.job.text == needle
+                {
+                    let row = ts.galley.rows.first()?;
+                    let g = row.glyphs.first()?;
+                    return Some(ts.pos.y + g.pos.y);
+                }
+                None
+            })
+        };
+        let name_y = text_y("Ana:").expect("galley de autor");
+        let msg_y = text_y("hola mundo").expect("galley de mensaje");
+        assert!(
+            (name_y - msg_y).abs() <= 0.5,
+            "el autor (y={name_y}) debe quedar alineado con el mensaje (y={msg_y})"
         );
     }
 }

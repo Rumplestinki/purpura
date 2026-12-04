@@ -228,7 +228,7 @@ impl App {
         child.add_space((rect.height() / 2.0 - 40.0).max(4.0));
         match &t.status {
             TileStatus::Starting | TileStatus::Idle => {
-                child.spinner();
+                widgets::loading(&mut child);
                 child.label(widgets::dim(format!("Conectando con {}…", t.label())));
             }
             TileStatus::Playing => {
@@ -236,7 +236,7 @@ impl App {
                     child.label(RichText::new("🎧").size(32.0));
                     child.label(widgets::dim("Sólo audio"));
                 } else {
-                    child.spinner();
+                    widgets::loading(&mut child);
                 }
             }
             TileStatus::Offline => {

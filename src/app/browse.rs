@@ -381,7 +381,7 @@ impl App {
                         return;
                     }
                     _ => {
-                        ui.spinner();
+                        widgets::loading(ui);
                         return;
                     }
                 };
@@ -412,7 +412,7 @@ impl App {
                         return;
                     }
                     _ => {
-                        ui.spinner();
+                        widgets::loading(ui);
                         return;
                     }
                 };
@@ -441,7 +441,7 @@ impl App {
                 return;
             }
             _ => {
-                ui.spinner();
+                widgets::loading(ui);
                 return;
             }
         };
@@ -480,7 +480,7 @@ impl App {
                 return;
             }
             Loadable::Loading => {
-                ui.spinner();
+                widgets::loading(ui);
                 return;
             }
             Loadable::Idle => return,
@@ -573,7 +573,7 @@ impl App {
                 return;
             }
             _ => {
-                ui.spinner();
+                widgets::loading(ui);
                 return;
             }
         };

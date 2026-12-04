@@ -169,9 +169,11 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, selected: bool, size: f32) -> egu
         .layout_no_wrap(label.to_string(), font, style::TEXT);
     let pad = egui::vec2(size + 1.0, size - 1.0);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + pad, Sense::click());
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("tab"), selected || resp.hovered(), 0.1);
+    let t = ui.ctx().animate_bool_with_time(
+        resp.id.with("tab"),
+        selected || resp.hovered(),
+        style::motion(0.1),
+    );
     let color = if selected {
         style::TEXT
     } else {
@@ -272,7 +274,7 @@ pub fn mini_slider(
     let t = ui.ctx().animate_bool_with_time(
         resp.id.with("grow"),
         resp.hovered() || resp.dragged(),
-        0.1,
+        style::motion(0.1),
     );
     let track =
         egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0 + 2.0 * t));
@@ -320,6 +322,66 @@ pub fn empty_state(ui: &mut egui::Ui, icon: &str, title: &str, detail: &str) {
     });
 }
 
+const LOADING_STEPS: usize = 8;
+const LOADING_STEP_SECS: f64 = 0.125;
+const LOADING_STEP_MS: u64 = 125;
+
+/// Calcula el paso (`0..8`) del indicador de carga y la espera hasta el siguiente paso
+/// (8 pasos/s alineados a `time_secs`). Nunca devuelve `0 ms`.
+fn loading_step_and_wait(time_secs: f64) -> (usize, std::time::Duration) {
+    if !time_secs.is_finite() || time_secs < 0.0 {
+        return (0, std::time::Duration::from_millis(LOADING_STEP_MS));
+    }
+    let cycle = time_secs.rem_euclid(1.0);
+    let step = ((cycle / LOADING_STEP_SECS).floor() as usize).min(LOADING_STEPS - 1);
+    let next_boundary = (step + 1) as f64 * LOADING_STEP_SECS;
+    let remaining_ms = ((next_boundary - cycle) * 1000.0).round() as u64;
+    let wait_ms = remaining_ms.clamp(1, LOADING_STEP_MS);
+    (step, std::time::Duration::from_millis(wait_ms))
+}
+
+/// Indicador de carga discreto (anillo de 8 puntos a 8 pasos/s). Con el movimiento apagado
+/// queda estático y no programa ningún repintado.
+pub fn loading(ui: &mut egui::Ui) {
+    loading_with_motion(ui, style::motion_enabled());
+}
+
+fn loading_with_motion(ui: &mut egui::Ui, animated: bool) {
+    let size = ui.text_style_height(&egui::TextStyle::Body).max(16.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let step = if animated {
+        let time = ui.input(|i| i.time);
+        let (step, wait) = loading_step_and_wait(time);
+        ui.ctx().request_repaint_after(wait);
+        step
+    } else {
+        0
+    };
+    let center = rect.center();
+    let ring_r = size * 0.35;
+    let dot_r = (size * 0.105).max(1.4);
+    let painter = ui.painter();
+    let accent = style::accent();
+    let dim = style::TEXT_DIM;
+    let base = dim.gamma_multiply(0.35);
+    for i in 0..LOADING_STEPS {
+        let angle = -std::f32::consts::FRAC_PI_2
+            + (i as f32) * (std::f32::consts::TAU / LOADING_STEPS as f32);
+        let pos = center + egui::vec2(angle.cos(), angle.sin()) * ring_r;
+        let trail = (step + LOADING_STEPS - i) % LOADING_STEPS;
+        let color = match trail {
+            0 => accent,
+            1 => lerp_color(dim, accent, 0.7),
+            2 => lerp_color(dim, accent, 0.35),
+            _ => base,
+        };
+        painter.circle_filled(pos, dot_r, color);
+    }
+}
+
 /// Resultado de pulsar una tarjeta.
 pub enum CardClick {
     None,
@@ -353,9 +415,11 @@ pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData
         ui.set_width(width);
         let h = (width * 9.0 / 16.0).round();
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), Sense::click());
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        let t = ui.ctx().animate_bool_with_time(
+            resp.id.with("lift"),
+            resp.hovered(),
+            style::motion(0.12),
+        );
         if ui.is_rect_visible(rect) {
             paint_lifted_thumb(ui, images, rect, t, d);
         }
@@ -522,9 +586,11 @@ pub fn box_art(
         ui.set_width(width);
         let size = egui::vec2(width, (width * 4.0 / 3.0).round());
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("lift"), resp.hovered(), 0.12);
+        let t = ui.ctx().animate_bool_with_time(
+            resp.id.with("lift"),
+            resp.hovered(),
+            style::motion(0.12),
+        );
         if ui.is_rect_visible(rect) {
             let radius = CornerRadius::same(style::R_CARD);
             if t > 0.0 {
@@ -643,5 +709,144 @@ mod tests {
         assert_eq!(clock(65.4), "01:05");
         assert_eq!(clock(3723.0), "1:02:03");
         assert_eq!(clock(-5.0), "00:00");
+    }
+
+    #[test]
+    fn loading_step_and_wait_aligns_to_eight_steps_per_second() {
+        use std::time::Duration;
+
+        assert_eq!(loading_step_and_wait(0.0), (0, Duration::from_millis(125)));
+        assert_eq!(loading_step_and_wait(0.05), (0, Duration::from_millis(75)));
+        assert_eq!(
+            loading_step_and_wait(0.125),
+            (1, Duration::from_millis(125))
+        );
+        assert_eq!(
+            loading_step_and_wait(0.375),
+            (3, Duration::from_millis(125))
+        );
+        assert_eq!(loading_step_and_wait(0.9), (7, Duration::from_millis(100)));
+        assert_eq!(loading_step_and_wait(1.0), (0, Duration::from_millis(125)));
+        assert_eq!(
+            loading_step_and_wait(10.25),
+            (2, Duration::from_millis(125))
+        );
+    }
+
+    #[test]
+    fn loading_step_and_wait_guards_invalid_times_and_zero_wait() {
+        use std::time::Duration;
+
+        for bad in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                loading_step_and_wait(bad),
+                (0, Duration::from_millis(125)),
+                "tiempo inválido {bad:?}"
+            );
+        }
+
+        let (step, wait) = loading_step_and_wait(0.124_999_9);
+        assert_eq!(step, 0);
+        assert!(wait >= Duration::from_millis(1), "espera {wait:?}");
+        assert!(wait <= Duration::from_millis(125), "espera {wait:?}");
+
+        let (step, wait) = loading_step_and_wait(0.999_999_9);
+        assert_eq!(step, 7);
+        assert!(wait >= Duration::from_millis(1), "espera {wait:?}");
+        assert!(wait <= Duration::from_millis(125), "espera {wait:?}");
+
+        let (step, wait) = loading_step_and_wait(1e300);
+        assert!(step < 8);
+        assert!(wait >= Duration::from_millis(1) && wait <= Duration::from_millis(125));
+    }
+
+    #[test]
+    fn loading_requests_stepped_repaint_only_when_motion_enabled() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            time: Some(0.05),
+            ..Default::default()
+        };
+        // Dos fotogramas de calentamiento para que egui estabilice el diseño inicial.
+        for _ in 0..2 {
+            run_ui_once(&ctx, input.clone(), |ui| {
+                loading_with_motion(ui, false);
+            });
+        }
+
+        let mut out_off = ctx.run_ui(input.clone(), |ui| {
+            loading_with_motion(ui, false);
+        });
+        out_off.textures_delta.clear();
+        let delay_off = out_off
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        assert_eq!(
+            delay_off,
+            Duration::MAX,
+            "con movimiento apagado no debe programar ningún repintado"
+        );
+
+        let mut out_on = ctx.run_ui(input, |ui| {
+            loading_with_motion(ui, true);
+        });
+        out_on.textures_delta.clear();
+        let delay_on = out_on
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        assert_eq!(
+            delay_on,
+            Duration::from_millis(75),
+            "con movimiento encendido debe pedir repintado al siguiente paso"
+        );
+    }
+
+    #[test]
+    fn disabled_motion_transitions_instantly_without_repaints() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test_hover_transition");
+        let dur = style::motion_duration(false, 0.12);
+        let mut t = -1.0;
+
+        // Estabilizar estado inicial (no hover).
+        for step in 0..3 {
+            let input = egui::RawInput {
+                time: Some(step as f64 * 0.1),
+                ..Default::default()
+            };
+            run_ui_once(&ctx, input, |ui| {
+                t = ui.ctx().animate_bool_with_time(id, false, dur);
+            });
+        }
+        assert_eq!(t, 0.0);
+
+        // Activar hover con movimiento apagado: salta a 1.0 al instante y no programa repintado.
+        let input = egui::RawInput {
+            time: Some(0.4),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            t = ui.ctx().animate_bool_with_time(id, true, dur);
+        });
+        out.textures_delta.clear();
+        assert_eq!(t, 1.0, "debe cambiar al instante sin interpolación");
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        assert_eq!(
+            delay,
+            Duration::MAX,
+            "con duración 0 no debe programar repintados extra"
+        );
     }
 }

@@ -115,6 +115,9 @@ pub struct Config {
     pub accent: String,
     /// Fondo negro puro (pantallas OLED).
     pub oled: bool,
+    /// Animaciones suaves en transiciones e indicadores de carga.
+    #[serde(default = "default_true")]
+    pub animations: bool,
     /// Mientras se ve un directo, la barra lateral se reduce a avatares (más sitio al vídeo).
     pub rail_when_watching: bool,
     /// Usuarios cuyos mensajes no se muestran (minúsculas).
@@ -180,6 +183,7 @@ impl Default for Config {
             reminders: Vec::new(),
             accent: "violeta".into(),
             oled: false,
+            animations: true,
             rail_when_watching: true,
             ignored_users: Vec::new(),
             chat_density: 1,
@@ -291,6 +295,10 @@ impl Config {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn cap_channel_volumes(map: &mut HashMap<String, f64>, protected: &[&str]) {
     while map.len() > MAX_CHANNEL_VOLUMES {
         let Some(victim) = map
@@ -380,6 +388,22 @@ mod tests {
         assert_eq!(cfg.client_id, "z");
         assert_eq!(cfg.preferred_quality, "best");
         assert!(!cfg.bot_names.is_empty());
+    }
+
+    #[test]
+    fn animations_defaults_to_true_and_loads_from_legacy_json() {
+        assert!(Config::default().animations);
+
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy","oled":true}"#).expect("json antiguo");
+        assert!(
+            legacy.animations,
+            "una configuración antigua sin el campo animations debe cargar con true"
+        );
+
+        let disabled: Config =
+            serde_json::from_str(r#"{"animations":false}"#).expect("json desactivado");
+        assert!(!disabled.animations);
     }
 
     #[test]
