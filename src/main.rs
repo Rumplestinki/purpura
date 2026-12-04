@@ -48,13 +48,20 @@ fn attach_parent_console() {
     }
 }
 
+fn log_dir_errors(errors: &[(std::path::PathBuf, std::io::Error)]) {
+    for (dir, err) in errors {
+        log::warn!("no se pudo crear {}: {err}", dir.display());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    paths::ensure_all();
+    let dir_errors = paths::ensure_all();
 
     if args.iter().any(|a| a == "--selftest") {
         attach_parent_console();
         logging::init(false);
+        log_dir_errors(&dir_errors);
         win::kill_children_on_exit();
         let channel = args
             .iter()
@@ -66,6 +73,7 @@ fn main() {
     }
 
     logging::init(cfg!(debug_assertions));
+    log_dir_errors(&dir_errors);
     log::info!("Purpura {} iniciando", env!("CARGO_PKG_VERSION"));
     win::kill_children_on_exit();
 
