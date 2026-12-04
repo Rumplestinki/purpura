@@ -360,7 +360,7 @@ pub struct App {
     layout: layout::Layout,
     followed_polled: Option<Instant>,
     followed_channels_polled: Option<Instant>,
-    live_prev: Option<HashMap<String, LiveSnapshot>>,
+    alert_state: alerts::AlertState,
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
@@ -500,7 +500,7 @@ impl App {
             ),
             followed_polled: None,
             followed_channels_polled: None,
-            live_prev: None,
+            alert_state: alerts::AlertState::new(),
             followed_error: None,
             top_games: Loadable::Idle,
             streams: HashMap::new(),
@@ -986,7 +986,7 @@ impl App {
         self.store.set(None);
         self.followed_live.clear();
         self.followed.clear();
-        self.live_prev = None;
+        self.alert_state.reset();
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
     }
@@ -1194,29 +1194,31 @@ impl App {
                 display_name: s.user_name.clone(),
                 game: s.game_name.clone(),
                 title: s.title.clone(),
+                started_at: s.started_at.clone(),
             })
             .collect();
-        if self.cfg.notifications {
-            let prefs = alerts::AlertPrefs {
-                notify_all_live: self.cfg.notify_all_live,
-                muted_channels: &self.cfg.muted_channels,
-                rules: &self.cfg.alert_rules,
-            };
-            for alert in alerts::evaluate(self.live_prev.as_ref(), &snapshots, &prefs) {
-                // Avatar del canal si ya está en la caché; pulsar el aviso abre el directo.
-                let image = self
-                    .avatars
-                    .get(&alert.login)
-                    .map(|url| crate::images::disk_path(url));
-                crate::notify::show(crate::notify::Note {
-                    action: Some(crate::notify::Action::OpenLive(alert.login).encode()),
-                    title: alert.title,
-                    body: alert.body,
-                    image,
-                });
-            }
+        let prefs = alerts::AlertPrefs {
+            notifications: self.cfg.notifications,
+            notify_all_live: self.cfg.notify_all_live,
+            muted_channels: &self.cfg.muted_channels,
+            rules: &self.cfg.alert_rules,
+        };
+        for alert in self
+            .alert_state
+            .evaluate(&snapshots, &prefs, Instant::now())
+        {
+            // Avatar del canal si ya está en la caché; pulsar el aviso abre el directo.
+            let image = self
+                .avatars
+                .get(&alert.login)
+                .map(|url| crate::images::disk_path(url));
+            crate::notify::show(crate::notify::Note {
+                action: Some(crate::notify::Action::OpenLive(alert.login).encode()),
+                title: alert.title,
+                body: alert.body,
+                image,
+            });
         }
-        self.live_prev = Some(alerts::index(&snapshots));
     }
 
     fn handle_chat(&mut self, ev: ChatEvent) {
