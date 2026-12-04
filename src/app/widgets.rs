@@ -600,12 +600,13 @@ pub fn clock(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::run_ui_once;
 
     #[test]
     fn search_field_stays_one_row_tall_in_vertical_layouts() {
         let ctx = egui::Context::default();
         let mut height = 0.0;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        run_ui_once(&ctx, egui::RawInput::default(), |ui| {
             let mut text = String::new();
             let top = ui.cursor().top();
             search_field(ui, &mut text, "🔍", "Buscar", 300.0);
@@ -623,7 +624,7 @@ mod tests {
         let mut text = String::from("canal");
         for width in [120.0_f32, 233.0, 300.0] {
             let mut measured = 0.0;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            run_ui_once(&ctx, egui::RawInput::default(), |ui| {
                 let r = search_field(ui, &mut text, "#", "nombre", width);
                 measured = r.rect.width();
                 let outer = ui.min_rect().width();
