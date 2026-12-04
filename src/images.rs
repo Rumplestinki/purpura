@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use eframe::egui;
-use image::{AnimationDecoder, ImageFormat, RgbaImage};
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 
 /// Intervalo mínimo entre fotogramas de un emote animado (~30 fps). El fotograma se elige por
 /// el tiempo transcurrido, así que limitarlo no cambia la velocidad, sólo salta fotogramas.
@@ -20,6 +20,24 @@ const MIN_FRAME_MS: u32 = 33;
 /// Tamaño máximo aceptado al descargar una imagen remota (8 MB). Suficiente para emotes
 /// animados grandes y miniaturas en alta calidad, evitando respuestas abusivas o infinitas.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Dimensión máxima (ancho o alto, en píxeles) permitida al decodificar una imagen. Cubre
+/// sobradamente miniaturas 1080p/4K, avatares y emotes, y bloquea bombas de dimensiones.
+const MAX_DECODE_DIM: u32 = 4096;
+
+/// Memoria máxima que el decodificador puede reservar por imagen (64 MiB), equivalente a un
+/// fotograma RGBA de 4096×4096, para frenar bombas de descompresión.
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Límite de fotogramas decodificados por animación (~8 s a 30 fps) para acotar RAM y GPU.
+const MAX_ANIM_FRAMES: usize = 240;
+
+/// Duración por defecto (en ms) cuando un fotograma GIF/WebP omite o declara un retardo inválido.
+const DEFAULT_FRAME_DELAY_MS: u32 = 100;
+
+/// Retardo mínimo (en ms) considerado válido en la cabecera de un fotograma animado; valores
+/// iguales o menores se normalizan a `DEFAULT_FRAME_DELAY_MS` como hacen los navegadores.
+const MIN_HEADER_DELAY_MS: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImgKind {
@@ -56,30 +74,48 @@ pub struct Decoded {
     pub frames: Vec<Frame>,
 }
 
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
 /// Decodifica PNG/JPEG/GIF/WebP (animados incluidos) y reduce el tamaño si hace falta.
 pub fn decode(bytes: &[u8], max: (u32, u32), animated: bool) -> anyhow::Result<Decoded> {
     let format = image::guess_format(bytes).context("formato de imagen desconocido")?;
+    let limits = decode_limits();
     let mut frames: Vec<Frame> = Vec::new();
     let anim_frames = |frames: image::Frames| -> anyhow::Result<Vec<Frame>> {
         let mut out = Vec::new();
-        for f in frames.take(if animated { 240 } else { 1 }) {
+        for f in frames.take(if animated { MAX_ANIM_FRAMES } else { 1 }) {
             let f = f?;
             let (num, den) = f.delay().numer_denom_ms();
-            let ms = num.checked_div(den).unwrap_or(100);
+            let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
+            // Reducimos cada fotograma al vuelo antes de guardarlo para no retener
+            // cientos de fotogramas a resolución completa en memoria.
+            let image = fit(f.into_buffer(), max);
             out.push(Frame {
-                delay_ms: if ms <= 10 { 100 } else { ms },
-                image: f.into_buffer(),
+                delay_ms: if ms <= MIN_HEADER_DELAY_MS {
+                    DEFAULT_FRAME_DELAY_MS
+                } else {
+                    ms
+                },
+                image,
             });
         }
         Ok(out)
     };
     match format {
         ImageFormat::Gif => {
-            let dec = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+            let mut dec = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+            dec.set_limits(limits)?;
             frames = anim_frames(dec.into_frames())?;
         }
         ImageFormat::WebP => {
             let mut dec = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+            dec.set_limits(limits)?;
             if dec.has_animation() {
                 // Como los navegadores: se ignora el color de fondo del archivo (a menudo negro
                 // opaco) y se compone sobre transparente.
@@ -88,23 +124,22 @@ pub fn decode(bytes: &[u8], max: (u32, u32), animated: bool) -> anyhow::Result<D
             } else {
                 let img = image::DynamicImage::from_decoder(dec)?;
                 frames.push(Frame {
-                    image: img.to_rgba8(),
+                    image: fit(img.to_rgba8(), max),
                     delay_ms: 0,
                 });
             }
         }
         _ => {
-            let img = image::load_from_memory_with_format(bytes, format)?;
+            let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+            reader.limits(limits);
+            let img = reader.decode()?;
             frames.push(Frame {
-                image: img.to_rgba8(),
+                image: fit(img.to_rgba8(), max),
                 delay_ms: 0,
             });
         }
     }
     anyhow::ensure!(!frames.is_empty(), "imagen sin fotogramas");
-    for frame in &mut frames {
-        frame.image = fit(std::mem::take(&mut frame.image), max);
-    }
     Ok(Decoded { frames })
 }
 
@@ -363,16 +398,29 @@ mod tests {
     }
 
     fn gif(frames: usize) -> Vec<u8> {
+        gif_sized(8, 8, frames)
+    }
+
+    fn gif_sized(w: u32, h: u32, frames: usize) -> Vec<u8> {
         let mut out = Vec::new();
         {
             let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
             for i in 0..frames {
-                let img = RgbaImage::from_pixel(8, 8, image::Rgba([i as u8 * 40, 0, 0, 255]));
+                let img = RgbaImage::from_pixel(w, h, image::Rgba([(i * 40) as u8, 0, 0, 255]));
                 let frame =
                     image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(50, 1));
                 enc.encode_frame(frame).expect("fotograma gif");
             }
         }
+        out
+    }
+
+    fn webp(w: u32, h: u32) -> Vec<u8> {
+        let img = RgbaImage::from_pixel(w, h, image::Rgba([10, 200, 10, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
+            .expect("codificar webp");
         out
     }
 
@@ -390,6 +438,41 @@ mod tests {
         assert_eq!(d.frames[0].delay_ms, 50);
         let still = decode(&gif(3), (64, 64), false).expect("gif estático");
         assert_eq!(still.frames.len(), 1);
+    }
+
+    #[test]
+    fn decodes_large_animated_gif_downscaling_each_frame() {
+        let bytes = gif_sized(512, 512, 30);
+        let d = decode(&bytes, (64, 64), true).expect("gif 512x512x30");
+        assert_eq!(d.frames.len(), 30);
+        for frame in &d.frames {
+            let (w, h) = frame.image.dimensions();
+            assert!(w <= 64 && h <= 64, "fotograma excede 64x64: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn rejects_images_exceeding_decode_dimension_limit() {
+        let oversized = MAX_DECODE_DIM + 1;
+        assert!(
+            decode(&png(oversized, 1), (64, 64), true).is_err(),
+            "PNG de {oversized}px debe rechazarse por image::Limits"
+        );
+        assert!(
+            decode(&gif_sized(oversized, 1, 1), (64, 64), true).is_err(),
+            "GIF de {oversized}px debe rechazarse por image::Limits"
+        );
+        assert!(
+            decode(&webp(oversized, 1), (64, 64), true).is_err(),
+            "WebP de {oversized}px debe rechazarse por image::Limits"
+        );
+    }
+
+    #[test]
+    fn caps_animated_gif_at_max_anim_frames() {
+        let bytes = gif_sized(2, 2, MAX_ANIM_FRAMES + 10);
+        let d = decode(&bytes, (64, 64), true).expect("gif largo");
+        assert_eq!(d.frames.len(), MAX_ANIM_FRAMES);
     }
 
     #[test]
