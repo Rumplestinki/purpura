@@ -416,7 +416,7 @@ impl App {
             });
             ui.add_space(6.0);
             ui.label(RichText::new("Avisos inteligentes").family(style::bold()));
-            ui.label(widgets::dim("Ejemplos: «avísame cuando ibai juegue Minecraft» o «cuando cualquier canal ponga torneo en el título». Los campos vacíos valen para cualquiera.").size(12.0));
+            ui.label(widgets::dim("Sólo se evalúan al empezar un directo nuevo (no si cambian el juego o el título en mitad del directo). Ejemplos: «ibai empiece con Minecraft» o «cualquier canal empiece con torneo en el título». Los campos vacíos valen para cualquiera.").size(12.0));
             let mut remove = None;
             egui::Grid::new("rules")
                 .num_columns(5)

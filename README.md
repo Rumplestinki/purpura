@@ -177,7 +177,8 @@ medias (clic derecho para quitarlo).
   quede más grande.
 - **Mini reproductor flotante** al navegar: se mueve arrastrando la cabecera y cambia de
   tamaño desde la esquina; recuerda posición y tamaño.
-- **Avisos inteligentes:** «avísame cuando X juegue Y» o cuando un título contenga una palabra.
+- **Avisos inteligentes:** avisan sólo al empezar un directo nuevo (una vez por directo),
+  con reglas opcionales por canal, juego o palabras en el título.
 - Chat con filtros: ocultar bots, palabras resaltadas u ocultas, ficha de usuario con su
   historial, autocompletado de emotes y nombres con `Tab`, pausa al desplazarse.
 
