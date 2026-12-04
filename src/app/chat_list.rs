@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use super::chat_store::ChannelChat;
 use super::chat_view::LineAction;
-use super::{App, ChannelChat, widgets};
+use super::{App, widgets};
 use crate::chat::ChatLine;
 
 /// Mensajes que se dibujan como máximo (los demás se conservan para los momentos y el historial).
@@ -509,7 +510,7 @@ mod tests {
     use super::*;
 
     fn line(login: &str, text: &str, mention: bool) -> ChatLine {
-        let mut l = crate::app::make_system_line("canal", "");
+        let mut l = super::super::chat_store::make_system_line("canal", "");
         l.login = login.to_string();
         l.text = text.to_string();
         l.kind = crate::chat::LineKind::Normal;
@@ -581,8 +582,8 @@ mod tests {
 
     #[test]
     fn combined_cache_does_not_rebuild_without_changes() {
-        let mut chat_a = crate::app::ChannelChat::new("canal_a", 1.0);
-        let mut chat_b = crate::app::ChannelChat::new("canal_b", 1.0);
+        let mut chat_a = ChannelChat::new("canal_a", 1.0);
+        let mut chat_b = ChannelChat::new("canal_b", 1.0);
         let now = chrono::Local::now();
         let mut l1 = line("ana", "primero", false);
         l1.id = "id-1".into();

@@ -5,8 +5,9 @@
 use chrono::{DateTime, Datelike, Local, Utc};
 use eframe::egui::{self, RichText};
 
+use super::chat_store::ChannelChat;
 use super::chat_view::LineAction;
-use super::{App, ChannelChat, ChatTab, Event, UserCard, style, widgets};
+use super::{App, ChatTab, Event, UserCard, style, widgets};
 use crate::chat::ChatLine;
 use crate::helix::{BanInfo, User};
 
