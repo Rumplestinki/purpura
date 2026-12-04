@@ -247,4 +247,30 @@ mod tests {
         d.tick(100.0);
         assert!(d.history.len() >= 9);
     }
+
+    #[test]
+    fn detector_tick_emits_moment_when_spike_window_closes_in_silence() {
+        let mut detector = MomentDetector::new(1.0);
+        // 8 ventanas tranquilas para completar el calentamiento (WARMUP = 6).
+        for bucket in 0..8 {
+            let base = bucket as f64 * BUCKET_SECS;
+            for k in 0..5 {
+                let t = base + k as f64;
+                assert!(detector.push(t, ["hola"].into_iter()).is_none());
+            }
+        }
+        // Pico claro en la ventana 8 sin mensajes posteriores.
+        let spike_base = 8.0 * BUCKET_SECS;
+        for k in 0..35 {
+            let t = spike_base + (k as f64) * 0.2;
+            assert!(detector.push(t, ["GOLAZO"].into_iter()).is_none());
+        }
+        // Al pasar el tiempo sin mensajes nuevos, tick cierra la ventana y devuelve el momento.
+        let moment = detector
+            .tick(spike_base + BUCKET_SECS + 0.5)
+            .expect("tick debe devolver el momento cuando la ventana del pico cierra en silencio");
+        assert_eq!(moment.messages, 35);
+        assert!((moment.start - spike_base).abs() < 1e-6);
+        assert_eq!(moment.top_words.first().map(String::as_str), Some("GOLAZO"));
+    }
 }

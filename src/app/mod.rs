@@ -325,6 +325,32 @@ impl ChannelChat {
             self.lines.pop_front();
         }
     }
+
+    /// Registra un momento detectado en este chat, respetando `enabled`, el contador
+    /// de no leídos según la pestaña activa y el tope de 60 momentos.
+    pub(super) fn record_moment(
+        &mut self,
+        m: crate::moments::Moment,
+        live_pos: Option<f64>,
+        enabled: bool,
+    ) {
+        if !enabled {
+            return;
+        }
+        let t = self.joined_at.elapsed().as_secs_f64();
+        let ago = (t - m.start).max(0.0);
+        self.moments.push(MomentEntry {
+            at: chrono::Local::now() - chrono::Duration::milliseconds((ago * 1000.0) as i64),
+            player_pos: live_pos.map(|p| p - ago),
+            moment: m,
+        });
+        if self.tab != ChatTab::Moments {
+            self.unread_moments += 1;
+        }
+        if self.moments.len() > 60 {
+            self.moments.remove(0);
+        }
+    }
 }
 
 struct SavedWindow {
@@ -1373,29 +1399,13 @@ impl App {
     }
 
     fn record_moment(&mut self, channel: &str, m: crate::moments::Moment) {
-        if !self.cfg.moments_enabled {
-            return;
-        }
         let live_pos = self
             .tiles
             .iter()
             .find(|t| t.live_login() == Some(channel))
             .and_then(|t| t.props().cache.map(|c| c.1));
-        let Some(chat) = self.chats.get_mut(channel) else {
-            return;
-        };
-        let t = chat.joined_at.elapsed().as_secs_f64();
-        let ago = (t - m.start).max(0.0);
-        chat.moments.push(MomentEntry {
-            at: chrono::Local::now() - chrono::Duration::milliseconds((ago * 1000.0) as i64),
-            player_pos: live_pos.map(|p| p - ago),
-            moment: m,
-        });
-        if chat.tab != ChatTab::Moments {
-            chat.unread_moments += 1;
-        }
-        if chat.moments.len() > 60 {
-            chat.moments.remove(0);
+        if let Some(chat) = self.chats.get_mut(channel) {
+            chat.record_moment(m, live_pos, self.cfg.moments_enabled);
         }
     }
 
@@ -1829,29 +1839,48 @@ mod tests {
         assert!(!check(true, 241.0, 240.0), "cambio despreciable");
     }
 
+    fn sample_moment(messages: u32) -> crate::moments::Moment {
+        crate::moments::Moment {
+            start: 0.0,
+            messages,
+            ratio: 3.5,
+            top_words: vec!["GOLAZO".into()],
+        }
+    }
+
     #[test]
-    fn detector_tick_emits_moment_when_spike_window_closes_in_silence() {
-        let mut detector = crate::moments::MomentDetector::new(1.0);
-        // 8 ventanas tranquilas para completar el calentamiento (WARMUP = 6).
-        for bucket in 0..8 {
-            let base = bucket as f64 * crate::moments::BUCKET_SECS;
-            for k in 0..5 {
-                let t = base + k as f64;
-                assert!(detector.push(t, ["hola"].into_iter()).is_none());
-            }
+    fn record_moment_tracks_unread_only_outside_moments_tab() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.tab = super::ChatTab::Chat;
+        chat.record_moment(sample_moment(20), Some(120.0), true);
+        assert_eq!(chat.moments.len(), 1);
+        assert_eq!(chat.unread_moments, 1);
+
+        chat.tab = super::ChatTab::Moments;
+        chat.record_moment(sample_moment(25), Some(150.0), true);
+        assert_eq!(chat.moments.len(), 2);
+        assert_eq!(
+            chat.unread_moments, 1,
+            "estando en la pestaña de momentos no debe incrementar los no leídos"
+        );
+    }
+
+    #[test]
+    fn record_moment_caps_history_at_60_newest() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        for n in 1..=65 {
+            chat.record_moment(sample_moment(n), None, true);
         }
-        // Pico claro en la ventana 8 sin mensajes posteriores.
-        let spike_base = 8.0 * crate::moments::BUCKET_SECS;
-        for k in 0..35 {
-            let t = spike_base + (k as f64) * 0.2;
-            assert!(detector.push(t, ["GOLAZO"].into_iter()).is_none());
-        }
-        // Al pasar el tiempo sin mensajes nuevos, tick cierra la ventana y devuelve el momento.
-        let moment = detector
-            .tick(spike_base + crate::moments::BUCKET_SECS + 0.5)
-            .expect("tick debe devolver el momento cuando la ventana del pico cierra en silencio");
-        assert_eq!(moment.messages, 35);
-        assert!((moment.start - spike_base).abs() < 1e-6);
-        assert_eq!(moment.top_words.first().map(String::as_str), Some("GOLAZO"));
+        assert_eq!(chat.moments.len(), 60);
+        assert_eq!(chat.moments.first().map(|e| e.moment.messages), Some(6));
+        assert_eq!(chat.moments.last().map(|e| e.moment.messages), Some(65));
+    }
+
+    #[test]
+    fn record_moment_ignores_moment_when_disabled() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.record_moment(sample_moment(40), Some(80.0), false);
+        assert!(chat.moments.is_empty());
+        assert_eq!(chat.unread_moments, 0);
     }
 }
