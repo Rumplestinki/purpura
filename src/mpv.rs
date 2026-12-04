@@ -67,6 +67,13 @@ pub fn write_input_conf() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// Reserva de caché en disco por minuto de retroceso en el reproductor principal (~1 MiB/s a 1080p60).
+const PRIMARY_BACK_MIB_PER_MIN: u32 = 64;
+/// Tope de caché de retroceso en disco para el reproductor principal (4 GiB).
+const MAX_PRIMARY_BACK_MIB: u32 = 4096;
+/// Búfer de retroceso en RAM para reproductores secundarios del mosaico sin caché en disco.
+const SECONDARY_DEMUXER_BACK_MIB: u32 = 16;
+
 #[derive(Debug, Clone)]
 pub struct MpvOptions {
     pub exe: PathBuf,
@@ -76,6 +83,8 @@ pub struct MpvOptions {
     pub muted: bool,
     pub hwdec: bool,
     pub rewind_minutes: u32,
+    /// Usar caché de retroceso en disco (`true` en principal; `false` en secundarios del mosaico).
+    pub disk_cache: bool,
     pub input_conf: PathBuf,
     pub log_file: Option<PathBuf>,
     /// Apagar la sesión propia de mpv en el panel de medios de Windows (la app pone la suya).
@@ -265,10 +274,23 @@ impl Drop for Mpv {
     }
 }
 
+fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
+    if opts.disk_cache {
+        let cache_dir = crate::paths::video_cache_dir();
+        let back_mib =
+            (opts.rewind_minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB);
+        args.push(format!("--demuxer-max-back-bytes={back_mib}MiB"));
+        args.push("--cache-on-disk=yes".into());
+        args.push(format!("--demuxer-cache-dir={}", cache_dir.display()));
+    } else {
+        args.push(format!(
+            "--demuxer-max-back-bytes={SECONDARY_DEMUXER_BACK_MIB}MiB"
+        ));
+        args.push("--cache-on-disk=no".into());
+    }
+}
+
 fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
-    let cache_dir = crate::paths::video_cache_dir();
-    // ~1 MiB/s a 1080p60: reservamos 64 MiB por minuto de retroceso (en disco, no en RAM).
-    let back_mib = (opts.rewind_minutes.max(1) * 64).min(4096);
     let mut args = vec![
         "--no-config".to_string(),
         format!("--input-ipc-server={pipe}"),
@@ -291,14 +313,12 @@ fn build_args(opts: &MpvOptions, pipe: &str) -> Vec<String> {
         "--cache=yes".into(),
         "--demuxer-seekable-cache=yes".into(),
         "--demuxer-max-bytes=48MiB".into(),
-        format!("--demuxer-max-back-bytes={back_mib}MiB"),
-        "--cache-on-disk=yes".into(),
-        format!("--demuxer-cache-dir={}", cache_dir.display()),
         "--volume-max=130".into(),
         format!("--volume={:.0}", opts.volume.clamp(0.0, 130.0)),
         format!("--mute={}", if opts.muted { "yes" } else { "no" }),
         format!("--hwdec={}", if opts.hwdec { "auto-safe" } else { "no" }),
     ];
+    push_cache_args(&mut args, opts);
     match opts.wid {
         Some(wid) => {
             args.push(format!("--wid={wid}"));
@@ -540,6 +560,7 @@ mod tests {
             muted: false,
             hwdec: true,
             rewind_minutes: 5,
+            disk_cache: true,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
             no_media_controls: true,
@@ -548,8 +569,32 @@ mod tests {
         assert!(args.contains(&"--wid=1234".to_string()));
         assert!(args.contains(&"--demuxer-max-back-bytes=320MiB".to_string()));
         assert!(args.contains(&"--cache-on-disk=yes".to_string()));
+        assert!(args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")));
         assert!(args.contains(&"--media-controls=no".to_string()));
         assert!(args.contains(&"--input-ipc-server=\\\\.\\pipe\\x".to_string()));
+    }
+
+    #[test]
+    fn secondary_tile_disables_disk_cache_and_uses_small_back_buffer() {
+        let opts = MpvOptions {
+            exe: PathBuf::from("mpv.exe"),
+            wid: Some(5678),
+            volume: 50.0,
+            muted: true,
+            hwdec: true,
+            rewind_minutes: 10,
+            disk_cache: false,
+            input_conf: PathBuf::from("input.conf"),
+            log_file: None,
+            no_media_controls: false,
+        };
+        let args = build_args(&opts, r"\\.\pipe\sec");
+        assert!(args.contains(&"--cache-on-disk=no".to_string()));
+        assert!(!args.contains(&"--cache-on-disk=yes".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")));
+        assert!(args.contains(&format!(
+            "--demuxer-max-back-bytes={SECONDARY_DEMUXER_BACK_MIB}MiB"
+        )));
     }
 
     #[test]
