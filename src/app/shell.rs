@@ -1,8 +1,10 @@
 //! Armazón de ventana, dibujo de páginas, avisos flotantes, atajos, pantalla completa y modo flotante.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 
-use super::{App, Page, SavedWindow, layout, style};
+use super::{App, NOTICE_TTL, Page, SavedWindow, layout, style};
 
 /// Duración del fundido del contenido al cambiar de página.
 const PAGE_FADE_SECS: f32 = 0.15;
@@ -19,6 +21,105 @@ fn page_fade(ctx: &egui::Context, epoch: u64, dur: f32) -> f32 {
         }
     }
     ctx.animate_value_with_time(id, 1.0, dur)
+}
+
+/// Entrada de cada aviso flotante (opacidad y subida de `NOTICE_RISE_PX`).
+const NOTICE_ENTER_SECS: f32 = 0.18;
+/// Salida de cada aviso: sus últimos 250 ms antes de `NOTICE_TTL`.
+const NOTICE_EXIT_SECS: f32 = 0.25;
+/// Recorrido vertical de la entrada: el aviso sube hasta su sitio desde 12 px más abajo.
+const NOTICE_RISE_PX: f32 = 12.0;
+
+/// Cuándo hay que volver a pintar los avisos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NoticeRepaint {
+    /// En plena entrada o salida: en el siguiente fotograma.
+    Now,
+    /// Tramo estable: una sola vez, cuando empiece la salida.
+    After(Duration),
+    /// Nada que animar (movimiento apagado o aviso ya caducado).
+    Never,
+}
+
+/// Estado de un aviso en un instante de su vida.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NoticeFrame {
+    opacity: f32,
+    offset_y: f32,
+    repaint: NoticeRepaint,
+}
+
+/// Línea de tiempo pura de un aviso: entrada en `enter` segundos, estable y salida en los
+/// últimos `exit` segundos de `ttl`. Con `enter == exit == 0` (movimiento apagado) es
+/// instantáneo y no pide repintados; su retirada la hace el `tick` al caducar.
+fn notice_timeline(elapsed: Duration, ttl: Duration, enter: f32, exit: f32) -> NoticeFrame {
+    let hidden = NoticeFrame {
+        opacity: 0.0,
+        offset_y: 0.0,
+        repaint: NoticeRepaint::Never,
+    };
+    if elapsed >= ttl {
+        return hidden;
+    }
+    let t = elapsed.as_secs_f32();
+    if t < enter {
+        let eased = egui::emath::easing::quadratic_out(t / enter);
+        return NoticeFrame {
+            opacity: eased,
+            offset_y: NOTICE_RISE_PX * (1.0 - eased),
+            repaint: NoticeRepaint::Now,
+        };
+    }
+    let exit_start = ttl.saturating_sub(Duration::from_secs_f32(exit));
+    if exit > 0.0 && elapsed >= exit_start {
+        return NoticeFrame {
+            opacity: ((ttl - elapsed).as_secs_f32() / exit).clamp(0.0, 1.0),
+            offset_y: 0.0,
+            repaint: NoticeRepaint::Now,
+        };
+    }
+    NoticeFrame {
+        opacity: 1.0,
+        offset_y: 0.0,
+        repaint: if exit > 0.0 {
+            NoticeRepaint::After(exit_start - elapsed)
+        } else {
+            NoticeRepaint::Never
+        },
+    }
+}
+
+/// Tarjeta de un aviso flotante.
+fn notice_card(ui: &mut egui::Ui, text: &str, max_w: f32) {
+    egui::Frame::new()
+        .fill(style::surface())
+        .stroke(egui::Stroke::new(1.0, style::border_hi()))
+        .corner_radius(style::R_CARD)
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(120),
+        })
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_max_width(max_w);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("●").size(10.0).color(style::accent()));
+                ui.add(egui::Label::new(egui::RichText::new(text).color(style::TEXT)).wrap());
+            });
+        });
+}
+
+/// Une los repintados de varios avisos: uno animándose manda; si no, la espera más corta.
+fn merge_notice_repaint(a: NoticeRepaint, b: NoticeRepaint) -> NoticeRepaint {
+    match (a, b) {
+        (NoticeRepaint::Now, _) | (_, NoticeRepaint::Now) => NoticeRepaint::Now,
+        (NoticeRepaint::After(x), NoticeRepaint::After(y)) => NoticeRepaint::After(x.min(y)),
+        (NoticeRepaint::After(x), NoticeRepaint::Never)
+        | (NoticeRepaint::Never, NoticeRepaint::After(x)) => NoticeRepaint::After(x),
+        (NoticeRepaint::Never, NoticeRepaint::Never) => NoticeRepaint::Never,
+    }
 }
 
 impl App {
@@ -110,39 +211,42 @@ impl App {
         }
         // Dentro del ancho de la barra lateral para no tapar los controles del reproductor.
         let max_w = (self.cfg.sidebar_width - 40.0).max(180.0);
+        let now = Instant::now();
+        let (enter, exit) = (
+            style::motion(NOTICE_ENTER_SECS),
+            style::motion(NOTICE_EXIT_SECS),
+        );
+        let mut repaint = NoticeRepaint::Never;
         // Se dibujan en la esquina inferior derecha, sobre la zona del chat/página, nunca sobre
-        // el vídeo (que es una ventana nativa y las taparía).
+        // el vídeo (que es una ventana nativa y las taparía). Cada aviso lleva su propia
+        // animación; el `Area` compartido no se funde, así un aviso nuevo no reinicia los demás.
         egui::Area::new(egui::Id::unique("notices"))
+            .order(egui::Order::Middle)
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
             .interactable(false)
+            .fade_in(false)
             .show(ctx, |ui| {
-                for (_, text) in &self.notices {
-                    egui::Frame::new()
-                        .fill(style::surface())
-                        .stroke(egui::Stroke::new(1.0, style::border_hi()))
-                        .corner_radius(style::R_CARD)
-                        .shadow(egui::Shadow {
-                            offset: [0, 4],
-                            blur: 14,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(120),
-                        })
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(max_w);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("●").size(10.0).color(style::accent()),
-                                );
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(text).color(style::TEXT))
-                                        .wrap(),
-                                );
-                            });
-                        });
+                for (born, text) in &self.notices {
+                    let elapsed = now.saturating_duration_since(*born);
+                    let frame = notice_timeline(elapsed, NOTICE_TTL, enter, exit);
+                    repaint = merge_notice_repaint(repaint, frame.repaint);
+                    // Sólo se mueve lo pintado: el hueco del aviso en la pila no cambia.
+                    let shift =
+                        egui::emath::TSTransform::from_translation(egui::vec2(0.0, frame.offset_y));
+                    ui.with_visual_transform(shift, |ui| {
+                        if frame.opacity < 1.0 {
+                            ui.multiply_opacity(frame.opacity);
+                        }
+                        notice_card(ui, text, max_w);
+                    });
                     ui.add_space(4.0);
                 }
             });
+        match repaint {
+            NoticeRepaint::Now => ctx.request_repaint(),
+            NoticeRepaint::After(wait) => ctx.request_repaint_after(wait),
+            NoticeRepaint::Never => {}
+        }
     }
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -299,5 +403,106 @@ mod tests {
         assert_eq!(frame(&ctx, 0.5, 0, dur), (1.0, Duration::MAX));
         assert_eq!(frame(&ctx, 1.0, 1, dur), (1.0, Duration::MAX));
         assert_eq!(frame(&ctx, 1.01, 2, dur), (1.0, Duration::MAX));
+    }
+
+    const TTL: Duration = Duration::from_secs(6);
+
+    fn timeline(ms: u64) -> NoticeFrame {
+        notice_timeline(
+            Duration::from_millis(ms),
+            TTL,
+            NOTICE_ENTER_SECS,
+            NOTICE_EXIT_SECS,
+        )
+    }
+
+    #[test]
+    fn notice_timeline_enters_with_opacity_and_rise() {
+        let start = timeline(0);
+        assert_eq!(start.opacity, 0.0);
+        assert_eq!(start.offset_y, NOTICE_RISE_PX);
+        assert_eq!(start.repaint, NoticeRepaint::Now);
+
+        let mid = timeline(90);
+        assert!(mid.opacity > 0.5 && mid.opacity < 1.0, "{mid:?}");
+        assert!(
+            mid.offset_y > 0.0 && mid.offset_y < NOTICE_RISE_PX / 2.0,
+            "{mid:?}"
+        );
+        assert_eq!(mid.repaint, NoticeRepaint::Now);
+    }
+
+    #[test]
+    fn notice_timeline_waits_exactly_until_the_exit_starts() {
+        // Estable: opaco, en su sitio y una sola espera hasta 6 s − 250 ms.
+        let settled = timeline(180);
+        assert_eq!((settled.opacity, settled.offset_y), (1.0, 0.0));
+        assert_eq!(
+            settled.repaint,
+            NoticeRepaint::After(Duration::from_millis(5_570))
+        );
+        assert_eq!(
+            timeline(1_000).repaint,
+            NoticeRepaint::After(Duration::from_millis(4_750))
+        );
+        assert_eq!(
+            timeline(5_749).repaint,
+            NoticeRepaint::After(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn notice_timeline_fades_out_in_the_last_250_ms() {
+        let exit_start = timeline(5_750);
+        assert_eq!(exit_start.opacity, 1.0);
+        assert_eq!(exit_start.repaint, NoticeRepaint::Now);
+
+        let fading = timeline(5_900);
+        assert!((fading.opacity - 0.4).abs() < 1e-4, "{fading:?}");
+        assert_eq!(fading.offset_y, 0.0);
+        assert_eq!(fading.repaint, NoticeRepaint::Now);
+
+        let gone = timeline(6_000);
+        assert_eq!(gone.opacity, 0.0);
+        assert_eq!(gone.repaint, NoticeRepaint::Never);
+    }
+
+    #[test]
+    fn notice_timeline_is_instant_without_motion() {
+        let off = |ms| notice_timeline(Duration::from_millis(ms), TTL, 0.0, 0.0);
+        for ms in [0, 100, 3_000, 5_900] {
+            let f = off(ms);
+            assert_eq!(
+                f,
+                NoticeFrame {
+                    opacity: 1.0,
+                    offset_y: 0.0,
+                    repaint: NoticeRepaint::Never,
+                },
+                "a {ms} ms"
+            );
+        }
+        assert_eq!(off(6_000).repaint, NoticeRepaint::Never);
+    }
+
+    #[test]
+    fn a_new_notice_does_not_restart_the_older_one() {
+        // El primero lleva 2 s estable; llega otro: el primero sigue igual y manda la entrada.
+        let old = timeline(2_000);
+        let new = timeline(0);
+        assert_eq!((old.opacity, old.offset_y), (1.0, 0.0));
+        assert_eq!(
+            merge_notice_repaint(old.repaint, new.repaint),
+            NoticeRepaint::Now
+        );
+        // Ya estables los dos: una sola espera, la del que sale antes.
+        assert_eq!(
+            merge_notice_repaint(timeline(2_500).repaint, timeline(500).repaint),
+            NoticeRepaint::After(Duration::from_millis(3_250))
+        );
+        assert_eq!(
+            merge_notice_repaint(NoticeRepaint::Never, NoticeRepaint::Never),
+            NoticeRepaint::Never
+        );
     }
 }
