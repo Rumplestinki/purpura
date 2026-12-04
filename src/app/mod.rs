@@ -1372,6 +1372,33 @@ impl App {
         }
     }
 
+    fn record_moment(&mut self, channel: &str, m: crate::moments::Moment) {
+        if !self.cfg.moments_enabled {
+            return;
+        }
+        let live_pos = self
+            .tiles
+            .iter()
+            .find(|t| t.live_login() == Some(channel))
+            .and_then(|t| t.props().cache.map(|c| c.1));
+        let Some(chat) = self.chats.get_mut(channel) else {
+            return;
+        };
+        let t = chat.joined_at.elapsed().as_secs_f64();
+        let ago = (t - m.start).max(0.0);
+        chat.moments.push(MomentEntry {
+            at: chrono::Local::now() - chrono::Duration::milliseconds((ago * 1000.0) as i64),
+            player_pos: live_pos.map(|p| p - ago),
+            moment: m,
+        });
+        if chat.tab != ChatTab::Moments {
+            chat.unread_moments += 1;
+        }
+        if chat.moments.len() > 60 {
+            chat.moments.remove(0);
+        }
+    }
+
     fn push_line(&mut self, mut line: chat::ChatLine) {
         let channel = line.channel.to_lowercase();
         if !self.chats.contains_key(&channel) {
@@ -1384,31 +1411,13 @@ impl App {
         line.highlight = chat::contains_any_ci(&line.text, &self.cfg.highlight_words);
 
         let moments_on = self.cfg.moments_enabled;
-        let live_pos = self
-            .tiles
-            .iter()
-            .find(|t| t.live_login() == Some(channel.as_str()))
-            .and_then(|t| t.props().cache.map(|c| c.1));
+        let mut detected = None;
         let Some(chat) = self.chats.get_mut(&channel) else {
             return;
         };
         if moments_on && line.kind != chat::LineKind::System && !line.historical {
             let t = chat.joined_at.elapsed().as_secs_f64();
-            if let Some(m) = chat.detector.push(t, chat::keywords(&line.text)) {
-                let ago = t - m.start;
-                chat.moments.push(MomentEntry {
-                    at: chrono::Local::now()
-                        - chrono::Duration::milliseconds((ago * 1000.0) as i64),
-                    player_pos: live_pos.map(|p| p - ago),
-                    moment: m,
-                });
-                if chat.tab != ChatTab::Moments {
-                    chat.unread_moments += 1;
-                }
-                if chat.moments.len() > 60 {
-                    chat.moments.remove(0);
-                }
-            }
+            detected = chat.detector.push(t, chat::keywords(&line.text));
         }
         if !line.display.is_empty() {
             chat.chatters.retain(|c| c != &line.display);
@@ -1420,6 +1429,9 @@ impl App {
         chat.lines.push_back(line);
         while chat.lines.len() > MAX_CHAT_LINES {
             chat.lines.pop_front();
+        }
+        if let Some(m) = detected {
+            self.record_moment(&channel, m);
         }
     }
 
@@ -1456,9 +1468,15 @@ impl App {
             }
         }
         // Momentos: avanza el reloj aunque el chat esté en silencio.
-        for chat in self.chats.values_mut() {
+        let mut detected_moments = Vec::new();
+        for (channel, chat) in &mut self.chats {
             let t = chat.joined_at.elapsed().as_secs_f64();
-            chat.detector.tick(t);
+            if let Some(m) = chat.detector.tick(t) {
+                detected_moments.push((channel.clone(), m));
+            }
+        }
+        for (channel, m) in detected_moments {
+            self.record_moment(&channel, m);
         }
 
         // Ventana minimizada: sin vídeo (el audio sigue). Con batería, hasta 720p.
@@ -1807,5 +1825,31 @@ mod tests {
         assert!(check(true, 300.0, 240.0), "arrastre del borde");
         assert!(!check(false, 284.0, 340.0), "la ventana se encogió (PiP)");
         assert!(!check(true, 241.0, 240.0), "cambio despreciable");
+    }
+
+    #[test]
+    fn detector_tick_emits_moment_when_spike_window_closes_in_silence() {
+        let mut detector = crate::moments::MomentDetector::new(1.0);
+        // 8 ventanas tranquilas para completar el calentamiento (WARMUP = 6).
+        for bucket in 0..8 {
+            let base = bucket as f64 * crate::moments::BUCKET_SECS;
+            for k in 0..5 {
+                let t = base + k as f64;
+                assert!(detector.push(t, ["hola"].into_iter()).is_none());
+            }
+        }
+        // Pico claro en la ventana 8 sin mensajes posteriores.
+        let spike_base = 8.0 * crate::moments::BUCKET_SECS;
+        for k in 0..35 {
+            let t = spike_base + (k as f64) * 0.2;
+            assert!(detector.push(t, ["GOLAZO"].into_iter()).is_none());
+        }
+        // Al pasar el tiempo sin mensajes nuevos, tick cierra la ventana y devuelve el momento.
+        let moment = detector
+            .tick(spike_base + crate::moments::BUCKET_SECS + 0.5)
+            .expect("tick debe devolver el momento cuando la ventana del pico cierra en silencio");
+        assert_eq!(moment.messages, 35);
+        assert!((moment.start - spike_base).abs() < 1e-6);
+        assert_eq!(moment.top_words.first().map(String::as_str), Some("GOLAZO"));
     }
 }
