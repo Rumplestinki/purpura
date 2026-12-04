@@ -381,9 +381,69 @@ pub fn own_twitch_emotes(
 
 // ---------------------------------------------------------------- tokenizador
 
+fn trim_trailing_link_punct(mut s: &str) -> &str {
+    loop {
+        if let Some(rest) = s.strip_suffix(['.', ',', ';', ':', '!', '?', '>', '"', '\'']) {
+            s = rest;
+            continue;
+        }
+        let closing = [('(', ')'), ('[', ']'), ('{', '}')]
+            .into_iter()
+            .find_map(|(open, close)| {
+                let rest = s.strip_suffix(close)?;
+                let opens = s.bytes().filter(|&b| b == open as u8).count();
+                let closes = s.bytes().filter(|&b| b == close as u8).count();
+                (closes > opens).then_some(rest)
+            });
+        if let Some(rest) = closing {
+            s = rest;
+            continue;
+        }
+        return s;
+    }
+}
+
+/// Valida y normaliza un posible enlace del chat para abrirlo de forma segura en el navegador.
+pub fn link_target(word: &str) -> Option<String> {
+    if word.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = trim_trailing_link_punct(word);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+    {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let (scheme, after_scheme) = candidate.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('\\') || authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(&candidate).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.domain()?;
+    if !host.contains('.') || host.split('.').any(str::is_empty) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
 fn is_link(word: &str) -> bool {
-    let w = word.to_ascii_lowercase();
-    (w.starts_with("http://") || w.starts_with("https://") || w.starts_with("www.")) && w.len() > 8
+    link_target(word).is_some()
 }
 
 /// Divide el texto en trozos: texto, emotes (nativos y de terceros), enlaces y menciones.
@@ -588,5 +648,112 @@ mod tests {
 
         let anon = ChatCmd::Login(None);
         assert_eq!(format!("{anon:?}"), "Login(None)");
+    }
+
+    #[test]
+    fn link_target_normalizes_valid_urls_and_strips_trailing_punctuation() {
+        // Url normaliza el host a minúsculas y añade "/" cuando la ruta está vacía.
+        assert_eq!(
+            link_target("WWW.Ejemplo.com").as_deref(),
+            Some("https://www.ejemplo.com/")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a).").as_deref(),
+            Some("https://ejemplo.com/a")
+        );
+        assert_eq!(
+            link_target("HTTPS://Ejemplo.com/Ruta?x=1,\"'").as_deref(),
+            Some("https://ejemplo.com/Ruta?x=1")
+        );
+        assert_eq!(
+            link_target("http://sub.ejemplo.org:8080/ok;").as_deref(),
+            Some("http://sub.ejemplo.org:8080/ok")
+        );
+        // Paréntesis, corchetes y llaves balanceados se conservan; los sobrantes se quitan.
+        assert_eq!(
+            link_target("https://es.wikipedia.org/wiki/Rust_(lenguaje)").as_deref(),
+            Some("https://es.wikipedia.org/wiki/Rust_(lenguaje)")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a)").as_deref(),
+            Some("https://ejemplo.com/a")
+        );
+        assert_eq!(
+            link_target("https://es.wikipedia.org/wiki/Rust_(lenguaje)).").as_deref(),
+            Some("https://es.wikipedia.org/wiki/Rust_(lenguaje)")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a[1]).").as_deref(),
+            Some("https://ejemplo.com/a[1]")
+        );
+        assert_eq!(
+            link_target("https://ejemplo.com/a{1}}!").as_deref(),
+            Some("https://ejemplo.com/a%7B1%7D")
+        );
+        // En "(ver https://ejemplo.com/a)", la palabra del enlace pierde el ")" sobrante.
+        let m: HashMap<String, EmoteInfo> = HashMap::new();
+        let tokens = tokenize("(ver https://ejemplo.com/a)", &[], |w| m.get(w));
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Text("(ver".into()),
+                Token::Link("https://ejemplo.com/a)".into()),
+            ]
+        );
+        if let Token::Link(raw) = &tokens[1] {
+            assert_eq!(link_target(raw).as_deref(), Some("https://ejemplo.com/a"));
+        }
+        // Propiedad de idempotencia: normalizar la salida devuelve la misma URL.
+        for raw in [
+            "WWW.Ejemplo.com",
+            "https://ejemplo.com/a).",
+            "https://es.wikipedia.org/wiki/Rust_(lenguaje)).",
+            "http://t.co/abc!",
+        ] {
+            let target = link_target(raw).expect("debería ser válido");
+            assert_eq!(link_target(&target).as_deref(), Some(target.as_str()));
+        }
+    }
+
+    #[test]
+    fn link_target_rejects_unsafe_or_malformed_inputs() {
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "http://",
+            "https://",
+            "www.",
+            r"WWW.\\servidor\x",
+            r"https://ejemplo.com\ruta",
+            "http://localhost",
+            "https://.ejemplo.com",
+            "https://ejemplo.com./ruta",
+            "https://a..b.com",
+            "https:ejemplo.com",
+            "https://www.twitch.tv@evil.com/login",
+            "https://user:pass@ejemplo.com/",
+            "https://@ejemplo.com/",
+            "http://192.168.1.1",
+            "http://0x7f.1",
+            "http://127.0.0.1/x",
+            "http://[::1]/x",
+            "https://ejemplo.com/\tok",
+            "https://ejemplo.com/\nok",
+            "https://ejemplo.com/\rok",
+            "abcñ",
+            "ñandú",
+            "",
+        ] {
+            assert_eq!(link_target(bad), None, "debería rechazar {bad:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_links_stay_plain_text_in_tokenize() {
+        let m: HashMap<String, EmoteInfo> = HashMap::new();
+        let text =
+            r"javascript:alert(1) file:///C:/x http:// www. WWW.\\servidor\x http://localhost";
+        let tokens = tokenize(text, &[], |w| m.get(w));
+        assert_eq!(tokens, vec![Token::Text(text.into())]);
     }
 }

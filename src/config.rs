@@ -53,7 +53,7 @@ pub struct Config {
     /// Mosaico ligero: los directos secundarios van por HLS directo a mpv (sin un proceso de
     /// Streamlink por directo). Ahorra ~50 MB por directo a cambio de algo más de retraso.
     pub light_mosaic: bool,
-    /// Al minimizar o tapar la ventana, desactivar la decodificación de vídeo (sigue el audio).
+    /// Al minimizar la ventana, desactivar la decodificación de vídeo (sigue el audio).
     pub audio_only_when_minimized: bool,
     pub volume: f64,
     pub channel_volumes: HashMap<String, f64>,
@@ -239,11 +239,23 @@ impl Config {
             self.mini_pos = None;
         }
         self.ui_scale = self.ui_scale.clamp(0.7, 2.0);
-        if self.preferred_quality.trim().is_empty() {
-            self.preferred_quality = "best".into();
+        let defaults = Self::default();
+        self.preferred_quality = self.preferred_quality.trim().to_string();
+        if !crate::streamlink::valid_quality(&self.preferred_quality) {
+            self.preferred_quality = defaults.preferred_quality;
         }
-        if self.codecs.trim().is_empty() {
-            self.codecs = "h264".into();
+        self.secondary_quality = self.secondary_quality.trim().to_string();
+        if !crate::streamlink::valid_quality(&self.secondary_quality) {
+            self.secondary_quality = defaults.secondary_quality;
+        }
+        self.codecs = self
+            .codecs
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !crate::streamlink::valid_codecs(&self.codecs) {
+            self.codecs = defaults.codecs;
         }
         self.client_id = self.client_id.trim().to_string();
         self.recent_channels.truncate(20);
@@ -365,5 +377,70 @@ mod tests {
         cfg.remember_channel("b");
         cfg.remember_channel("a");
         assert_eq!(cfg.recent_channels, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn sanitize_resets_invalid_streamlink_options_to_defaults() {
+        let cfg = Config {
+            preferred_quality: "--player=calc".into(),
+            secondary_quality: "best,".into(),
+            codecs: "H264 --bad".into(),
+            ..Config::default()
+        }
+        .sanitized();
+        let def = Config::default();
+        assert_eq!(cfg.preferred_quality, def.preferred_quality);
+        assert_eq!(cfg.secondary_quality, def.secondary_quality);
+        assert_eq!(cfg.codecs, def.codecs);
+        assert!(crate::streamlink::valid_quality(&cfg.preferred_quality));
+        assert!(crate::streamlink::valid_quality(&cfg.secondary_quality));
+        assert!(crate::streamlink::valid_codecs(&cfg.codecs));
+    }
+
+    #[test]
+    fn sanitize_preserves_valid_streamlink_options_and_is_idempotent() {
+        let json = r#"{
+            "preferred_quality": "720p60",
+            "secondary_quality": "audio_only",
+            "codecs": "h264,h265,av1"
+        }"#;
+        let once = parse(json).expect("config viejo válido").sanitized();
+        assert_eq!(once.preferred_quality, "720p60");
+        assert_eq!(once.secondary_quality, "audio_only");
+        assert_eq!(once.codecs, "h264,h265,av1");
+
+        let twice = once.clone().sanitized();
+        assert_eq!(twice.preferred_quality, once.preferred_quality);
+        assert_eq!(twice.secondary_quality, once.secondary_quality);
+        assert_eq!(twice.codecs, once.codecs);
+    }
+
+    #[test]
+    fn old_config_with_invalid_values_loads_and_sanitizes() {
+        let json = r#"{
+            "preferred_quality": "",
+            "secondary_quality": "-x",
+            "codecs": "h264,"
+        }"#;
+        let cfg = parse(json)
+            .expect("no debe rechazar el archivo")
+            .sanitized();
+        assert_eq!(cfg.preferred_quality, "best");
+        assert_eq!(cfg.secondary_quality, "480p");
+        assert_eq!(cfg.codecs, "h264");
+    }
+
+    #[test]
+    fn sanitize_trims_and_normalizes_valid_streamlink_options() {
+        let cfg = Config {
+            preferred_quality: " 720p60 ".into(),
+            secondary_quality: " 480p ".into(),
+            codecs: " H264, h265 ".into(),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.preferred_quality, "720p60");
+        assert_eq!(cfg.secondary_quality, "480p");
+        assert_eq!(cfg.codecs, "h264,h265");
     }
 }

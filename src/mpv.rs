@@ -2,6 +2,7 @@
 //! JSON a través de una tubería con nombre de Windows.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::{mpsc, oneshot};
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 
 use crate::streamlink::CREATE_NO_WINDOW;
 
@@ -117,6 +119,36 @@ impl std::ops::Deref for Mpv {
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn random_bytes(buf: &mut [u8]) -> anyhow::Result<()> {
+    // SAFETY: `buf` es un slice mutable válido durante toda la llamada y `None` junto con
+    // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` delega en el CSPRNG preferido del sistema sin
+    // requerir un handle de algoritmo abierto.
+    let status = unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    status
+        .ok()
+        .context("no se pudo generar entropía para la tubería IPC de mpv")
+}
+
+fn next_pipe_name_with(
+    fill_random: impl FnOnce(&mut [u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes)?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!(
+        r"\\.\pipe\purpura-{}-{}-{hex}",
+        std::process::id(),
+        PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn next_pipe_name() -> anyhow::Result<String> {
+    next_pipe_name_with(random_bytes)
+}
+
 impl Mpv {
     /// Lanza mpv. `on_event` se llama desde una tarea de tokio por cada evento.
     pub fn spawn(
@@ -124,11 +156,7 @@ impl Mpv {
         opts: &MpvOptions,
         on_event: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
-        let pipe_name = format!(
-            r"\\.\pipe\purpura-{}-{}",
-            std::process::id(),
-            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
+        let pipe_name = next_pipe_name()?;
         let args = build_args(opts, &pipe_name);
         let child = Command::new(&opts.exe)
             .args(&args)
@@ -524,5 +552,44 @@ mod tests {
         assert!(args.contains(&"--cache-on-disk=yes".to_string()));
         assert!(args.contains(&"--media-controls=no".to_string()));
         assert!(args.contains(&"--input-ipc-server=\\\\.\\pipe\\x".to_string()));
+    }
+
+    #[test]
+    fn pipe_names_are_unique_and_follow_random_pattern() {
+        let prefix = format!(r"\\.\pipe\purpura-{}-", std::process::id());
+        let first = next_pipe_name().expect("primer nombre de tubería");
+        let second = next_pipe_name().expect("segundo nombre de tubería");
+        assert_ne!(first, second);
+
+        let parse = |name: &str| -> (u64, String) {
+            let rest = name
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("prefijo inesperado: {name}"));
+            let (seq, hex) = rest
+                .split_once('-')
+                .unwrap_or_else(|| panic!("falta sufijo aleatorio: {name}"));
+            let seq: u64 = seq
+                .parse()
+                .unwrap_or_else(|_| panic!("secuencia no numérica: {name}"));
+            assert_eq!(hex.len(), 32, "se esperaban 32 dígitos hex en {name}");
+            assert!(
+                hex.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "sufijo no es hex minúscula: {name}"
+            );
+            (seq, hex.to_string())
+        };
+
+        let (seq1, hex1) = parse(&first);
+        let (seq2, hex2) = parse(&second);
+        assert!(seq2 > seq1, "secuencia debe crecer: {seq1} -> {seq2}");
+        assert_ne!(hex1, hex2, "sufijos aleatorios no deberían coincidir");
+    }
+
+    #[test]
+    fn pipe_name_propagates_rng_error_without_fallback() {
+        let err = next_pipe_name_with(|_| bail!("fallo simulado de CSPRNG"))
+            .expect_err("debe fallar si BCryptGenRandom falla");
+        assert!(err.to_string().contains("fallo simulado"));
     }
 }

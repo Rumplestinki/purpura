@@ -86,12 +86,130 @@ pub struct StreamOpts {
 
 impl StreamOpts {
     fn args(&self) -> Vec<String> {
-        let mut args = vec!["--twitch-supported-codecs".to_string(), self.codecs.clone()];
+        let mut args = vec![format!("--twitch-supported-codecs={}", self.codecs)];
         if self.low_latency {
             args.push("--twitch-low-latency".into());
         }
         args
     }
+}
+
+/// Valida una calidad o lista de calidades separadas por comas.
+///
+/// Cada segmento admite `[A-Za-z0-9_+]` al principio y `[A-Za-z0-9_+-]` después (p. ej.
+/// `best-unfiltered` o `worst-unfiltered`), impidiendo guiones iniciales (`-x`, `--player=calc`).
+/// Prohíbe explícitamente `@`: Streamlink expande `@archivo` como argumentos leídos desde un
+/// fichero incluso después del separador `--`.
+pub fn valid_quality(s: &str) -> bool {
+    !s.is_empty()
+        && s.split(',').all(|seg| {
+            let mut bytes = seg.bytes();
+            let Some(first) = bytes.next() else {
+                return false;
+            };
+            let is_head = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'+';
+            let is_tail = |b: u8| is_head(b) || b == b'-';
+            is_head(first) && bytes.all(is_tail)
+        })
+}
+
+/// Valida una lista de códecs separada por comas (`[a-z0-9]+`).
+pub fn valid_codecs(s: &str) -> bool {
+    !s.is_empty()
+        && s.split(',').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// Valida y normaliza una URL de Twitch (`https://`, dominio `twitch.tv` o `*.twitch.tv`,
+/// sin credenciales ni barras invertidas en la autoridad).
+fn parse_twitch_url(s: &str) -> Option<reqwest::Url> {
+    if s.is_empty() || s.trim() != s || s.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, after_scheme) = s.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('\\') || authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(s).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.domain()?;
+    if host == "twitch.tv" {
+        return Some(url);
+    }
+    let prefix = host.strip_suffix(".twitch.tv")?;
+    (!prefix.is_empty() && prefix.split('.').all(|label| !label.is_empty())).then_some(url)
+}
+
+/// Valida que la URL use HTTPS y apunte a `twitch.tv` o a un subdominio válido de `.twitch.tv`.
+pub fn valid_twitch_url(s: &str) -> bool {
+    parse_twitch_url(s).is_some()
+}
+
+fn validate_invocation(
+    url: &str,
+    quality: Option<&str>,
+    opts: &StreamOpts,
+) -> anyhow::Result<reqwest::Url> {
+    let normalized = parse_twitch_url(url).context("URL de Twitch no válida")?;
+    if !valid_codecs(&opts.codecs) {
+        bail!("lista de códecs no válida");
+    }
+    if let Some(q) = quality
+        && !valid_quality(q)
+    {
+        bail!("calidad de vídeo no válida");
+    }
+    Ok(normalized)
+}
+
+fn probe_args(url: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
+    let url = validate_invocation(url, None, opts)?;
+    let mut args = vec!["--json".to_string()];
+    args.extend(opts.args());
+    args.push("--".into());
+    args.push(url.as_str().to_string());
+    Ok(args)
+}
+
+fn stream_url_args(url: &str, quality: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
+    let url = validate_invocation(url, Some(quality), opts)?;
+    let mut args = vec!["--stream-url".to_string()];
+    args.extend(opts.args());
+    args.push("--".into());
+    args.push(url.as_str().to_string());
+    args.push(format!("{quality},best"));
+    Ok(args)
+}
+
+fn live_server_args(url: &str, quality: &str, opts: &StreamOpts) -> anyhow::Result<Vec<String>> {
+    let url = validate_invocation(url, Some(quality), opts)?;
+    let quality_arg = if quality.contains(',') || quality == "best" {
+        quality.to_string()
+    } else {
+        format!("{quality},best")
+    };
+    let mut args = vec![
+        "--player-external-http".to_string(),
+        "--player-external-http-interface".to_string(),
+        "127.0.0.1".to_string(),
+        "--loglevel".to_string(),
+        "info".to_string(),
+    ];
+    args.extend(opts.args());
+    args.push("--".into());
+    args.push(url.as_str().to_string());
+    args.push(quality_arg);
+    Ok(args)
 }
 
 /// Resultado de consultar un canal/vídeo.
@@ -232,10 +350,9 @@ fn base_command(exe: &Path) -> Command {
 
 /// Consulta calidades y metadatos (título, categoría) de un directo, vídeo o clip.
 pub async fn probe(exe: &Path, url: &str, opts: &StreamOpts) -> Result<Probe, ProbeError> {
+    let args = probe_args(url, opts).map_err(|e| ProbeError::Failed(e.to_string()))?;
     let fut = base_command(exe)
-        .arg("--json")
-        .args(opts.args())
-        .arg(url)
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
@@ -253,11 +370,9 @@ pub async fn stream_url(
     quality: &str,
     opts: &StreamOpts,
 ) -> anyhow::Result<String> {
+    let args = stream_url_args(url, quality, opts)?;
     let fut = base_command(exe)
-        .arg("--stream-url")
-        .args(opts.args())
-        .arg(url)
-        .arg(format!("{quality},best"))
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
@@ -286,22 +401,9 @@ pub async fn start_live_server(
     quality: &str,
     opts: &StreamOpts,
 ) -> anyhow::Result<LiveServer> {
-    let quality_arg = if quality.contains(',') || quality == "best" {
-        quality.to_string()
-    } else {
-        format!("{quality},best")
-    };
+    let args = live_server_args(url, quality, opts)?;
     let mut child = base_command(exe)
-        .args([
-            "--player-external-http",
-            "--player-external-http-interface",
-            "127.0.0.1",
-            "--loglevel",
-            "info",
-        ])
-        .args(opts.args())
-        .arg(url)
-        .arg(&quality_arg)
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -430,5 +532,271 @@ mod tests {
             Some("http://127.0.0.1:53111/")
         );
         assert_eq!(extract_local_url("nada"), None);
+    }
+
+    #[test]
+    fn validates_quality_values() {
+        for ok in [
+            "best",
+            "worst",
+            "audio_only",
+            "1080p60",
+            "720p60,best",
+            "source",
+            "160p",
+            "720p60+audio_only",
+            "best-unfiltered",
+            "worst-unfiltered",
+            "720p60,best-unfiltered",
+        ] {
+            assert!(valid_quality(ok), "debería aceptar calidad válida: {ok:?}");
+            assert!(
+                valid_quality(&quality_fallbacks(ok)),
+                "quality_fallbacks debería producir calidad válida para {ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            " ",
+            "-x",
+            "-best",
+            "--player=calc",
+            "720p,-bad",
+            "@archivo",
+            "best,@archivo",
+            "best@archivo",
+            "best,",
+            ",best",
+            "best,,worst",
+            "best, worst",
+            " best",
+            "best ",
+            "720p;calc",
+            "best\n",
+        ] {
+            assert!(
+                !valid_quality(bad),
+                "debería rechazar calidad inválida: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_codecs_values() {
+        for ok in ["h264", "h264,h265", "h264,h265,av1", "av1"] {
+            assert!(valid_codecs(ok), "debería aceptar códecs válidos: {ok:?}");
+        }
+        for bad in [
+            "",
+            " ",
+            "H264",
+            "h264,H265",
+            "-x",
+            "--player=calc",
+            "h-264",
+            "h264,",
+            ",h264",
+            "h264,,av1",
+            "h264, av1",
+            " h264",
+            "h264 ",
+            "h264_main",
+        ] {
+            assert!(
+                !valid_codecs(bad),
+                "debería rechazar códecs inválidos: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_twitch_urls() {
+        for ok in [
+            "https://www.twitch.tv/ibai",
+            "https://twitch.tv/ibai",
+            "https://clips.twitch.tv/SomeClip",
+            "https://WWW.TWITCH.TV/videos/12345",
+            "https://m.twitch.tv/canal/clip/Slug123?filter=clips",
+        ] {
+            assert!(
+                valid_twitch_url(ok),
+                "debería aceptar URL de Twitch válida: {ok:?}"
+            );
+        }
+        for bad in [
+            "http://twitch.tv/ibai",
+            "http://www.twitch.tv/ibai",
+            "https://evil-twitch.tv/ibai",
+            "https://twitch.tv.evil.com/ibai",
+            "https://.twitch.tv/ibai",
+            "https://a..twitch.tv/ibai",
+            "https://twitch.tv./ibai",
+            "https://evil@twitch.tv/ibai",
+            r"https://twitch.tv\@evil.com/x.m3u8",
+            r"https://www.twitch.tv\ibai",
+            "file:///C:/Windows/calc.exe",
+            "javascript:alert(1)",
+            "",
+            "--player=calc",
+            "https://www.twitch.tv/ibai\n",
+            " https://www.twitch.tv/ibai",
+        ] {
+            assert!(
+                !valid_twitch_url(bad),
+                "debería rechazar URL inválida: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_opts_formats_codecs_as_single_arg() {
+        let opts = StreamOpts {
+            low_latency: true,
+            codecs: "h264,h265".into(),
+        };
+        assert_eq!(
+            opts.args(),
+            vec![
+                "--twitch-supported-codecs=h264,h265".to_string(),
+                "--twitch-low-latency".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn command_args_place_double_dash_before_positional_args() {
+        let opts = StreamOpts {
+            low_latency: true,
+            codecs: "h264,av1".into(),
+        };
+        let url = "https://www.twitch.tv/ibai";
+
+        let p = probe_args(url, &opts).expect("probe válido");
+        assert_eq!(
+            p,
+            vec![
+                "--json",
+                "--twitch-supported-codecs=h264,av1",
+                "--twitch-low-latency",
+                "--",
+                url,
+            ]
+        );
+
+        let s = stream_url_args(url, "720p60", &opts).expect("stream_url válido");
+        assert_eq!(
+            s,
+            vec![
+                "--stream-url",
+                "--twitch-supported-codecs=h264,av1",
+                "--twitch-low-latency",
+                "--",
+                url,
+                "720p60,best",
+            ]
+        );
+
+        let l = live_server_args(url, "best", &opts).expect("live_server válido");
+        assert_eq!(
+            l,
+            vec![
+                "--player-external-http",
+                "--player-external-http-interface",
+                "127.0.0.1",
+                "--loglevel",
+                "info",
+                "--twitch-supported-codecs=h264,av1",
+                "--twitch-low-latency",
+                "--",
+                url,
+                "best",
+            ]
+        );
+
+        let l2 = live_server_args(url, "480p", &opts).expect("live_server con fallback");
+        assert_eq!(l2.last().map(String::as_str), Some("480p,best"));
+        assert_eq!(l2[l2.len() - 3], "--");
+        assert_eq!(l2[l2.len() - 2], url);
+
+        // Todas las funciones pasan a Streamlink la URL normalizada, nunca la cruda.
+        let unnormalized = "HTTPS://WWW.TWITCH.TV:443/ibai";
+        let normalized = "https://www.twitch.tv/ibai";
+        let p_norm = probe_args(unnormalized, &opts).expect("probe normalizado");
+        assert_eq!(p_norm.last().map(String::as_str), Some(normalized));
+        let s_norm = stream_url_args(unnormalized, "best", &opts).expect("stream_url normalizado");
+        assert_eq!(s_norm[s_norm.len() - 2], normalized);
+        let l_norm =
+            live_server_args(unnormalized, "best", &opts).expect("live_server normalizado");
+        assert_eq!(l_norm[l_norm.len() - 2], normalized);
+    }
+
+    #[tokio::test]
+    async fn functions_reject_invalid_inputs_without_spawning() {
+        let bogus = Path::new("ruta-inexistente-streamlink.exe");
+        let ok_opts = StreamOpts {
+            low_latency: false,
+            codecs: "h264".into(),
+        };
+        let bad_opts = StreamOpts {
+            low_latency: false,
+            codecs: "--player=calc".into(),
+        };
+        let ok_url = "https://www.twitch.tv/ibai";
+
+        let err = probe(bogus, "http://evil.com/x", &ok_opts)
+            .await
+            .expect_err("URL inválida en probe");
+        assert!(
+            matches!(err, ProbeError::Failed(ref msg) if msg.contains("URL de Twitch no válida")),
+            "error inesperado: {err:?}"
+        );
+
+        let err = probe(bogus, ok_url, &bad_opts)
+            .await
+            .expect_err("códecs inválidos en probe");
+        assert!(
+            matches!(err, ProbeError::Failed(ref msg) if msg.contains("lista de códecs no válida")),
+            "error inesperado: {err:?}"
+        );
+
+        let err = stream_url(bogus, ok_url, "--player=calc", &ok_opts)
+            .await
+            .expect_err("calidad inválida en stream_url");
+        assert!(
+            err.to_string().contains("calidad de vídeo no válida"),
+            "error inesperado: {err}"
+        );
+
+        let err = start_live_server(
+            bogus,
+            r"https://twitch.tv\@evil.com/x.m3u8",
+            "best",
+            &ok_opts,
+        )
+        .await
+        .err()
+        .expect("URL con barra invertida en start_live_server");
+        assert!(
+            err.to_string().contains("URL de Twitch no válida"),
+            "error inesperado: {err}"
+        );
+
+        let err = start_live_server(bogus, ok_url, "best,", &ok_opts)
+            .await
+            .err()
+            .expect("calidad inválida en start_live_server");
+        assert!(
+            err.to_string().contains("calidad de vídeo no válida"),
+            "error inesperado: {err}"
+        );
+
+        let err = start_live_server(bogus, ok_url, "best", &bad_opts)
+            .await
+            .err()
+            .expect("códecs inválidos en start_live_server");
+        assert!(
+            err.to_string().contains("lista de códecs no válida"),
+            "error inesperado: {err}"
+        );
     }
 }

@@ -520,6 +520,16 @@ impl App {
         let Some(idx) = self.target_tile(None) else {
             return;
         };
+        if !streamlink::valid_twitch_url(&c.url) {
+            let tile = &mut self.tiles[idx];
+            tile.stop_playback();
+            tile.source = None;
+            tile.status =
+                TileStatus::Error("La URL del clip no es una dirección válida de Twitch.".into());
+            self.prune_chats();
+            self.navigate(Page::Watch);
+            return;
+        }
         self.start_source(
             idx,
             Source::Clip {
