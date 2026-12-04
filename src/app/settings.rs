@@ -771,12 +771,11 @@ impl App {
                 redetect = true;
             }
             ui.separator();
-            if widgets::slider(
+            let resp = widgets::slider(
                 ui,
                 egui::Slider::new(&mut self.cfg.ui_scale, 0.8..=1.6).text("Tamaño de la interfaz"),
-            )
-            .drag_stopped()
-            {
+            );
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                 ui.ctx().set_zoom_factor(self.cfg.ui_scale);
                 changed = true;
             }
