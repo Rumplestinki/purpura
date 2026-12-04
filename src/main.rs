@@ -24,6 +24,8 @@ mod reminders;
 mod secure;
 mod selftest;
 mod streamlink;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod win;
 
 use std::time::Duration;

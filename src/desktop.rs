@@ -274,45 +274,23 @@ pub fn on_battery() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "purpura-desktop-test-{tag}-{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).expect("crear carpeta temporal de prueba");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn pending_channel_roundtrip_writes_reads_and_deletes_file() {
-        let tmp = TempDir::new("roundtrip");
-        let saved = write_pending_channel_in(&tmp.0, "Ibai").expect("debe guardar un canal válido");
+        let tmp = TempDir::new("desktop-roundtrip");
+        let saved =
+            write_pending_channel_in(tmp.path(), "Ibai").expect("debe guardar un canal válido");
         assert_eq!(saved, "ibai");
 
-        let read = take_pending_channel_in(&tmp.0).expect("debe leer el canal guardado");
+        let read = take_pending_channel_in(tmp.path()).expect("debe leer el canal guardado");
         assert_eq!(read, "ibai");
         assert!(
-            !tmp.0.join(PENDING_CHANNEL_FILE).exists(),
+            !tmp.path().join(PENDING_CHANNEL_FILE).exists(),
             "al leerlo debe borrar canal-pendiente.txt de inmediato"
         );
         assert_eq!(
-            take_pending_channel_in(&tmp.0),
+            take_pending_channel_in(tmp.path()),
             None,
             "una segunda lectura no debe devolver nada"
         );
@@ -320,41 +298,41 @@ mod tests {
 
     #[test]
     fn pending_channel_rejects_empty_content_and_deletes_file() {
-        let tmp = TempDir::new("empty");
-        assert!(write_pending_channel_in(&tmp.0, "   ").is_err());
+        let tmp = TempDir::new("desktop-empty");
+        assert!(write_pending_channel_in(tmp.path(), "   ").is_err());
 
-        std::fs::write(tmp.0.join(PENDING_CHANNEL_FILE), " \n\t ")
+        std::fs::write(tmp.path().join(PENDING_CHANNEL_FILE), " \n\t ")
             .expect("escribir archivo vacío de prueba");
-        assert_eq!(take_pending_channel_in(&tmp.0), None);
+        assert_eq!(take_pending_channel_in(tmp.path()), None);
         assert!(
-            !tmp.0.join(PENDING_CHANNEL_FILE).exists(),
+            !tmp.path().join(PENDING_CHANNEL_FILE).exists(),
             "el archivo vacío también debe borrarse al leerlo"
         );
     }
 
     #[test]
     fn pending_channel_rejects_invalid_login() {
-        let tmp = TempDir::new("invalid");
-        assert!(write_pending_channel_in(&tmp.0, "canal inválido!").is_err());
-        assert!(write_pending_channel_in(&tmp.0, "ibai, no valido").is_err());
+        let tmp = TempDir::new("desktop-invalid");
+        assert!(write_pending_channel_in(tmp.path(), "canal inválido!").is_err());
+        assert!(write_pending_channel_in(tmp.path(), "ibai, no valido").is_err());
 
-        std::fs::write(tmp.0.join(PENDING_CHANNEL_FILE), "canal inválido!")
+        std::fs::write(tmp.path().join(PENDING_CHANNEL_FILE), "canal inválido!")
             .expect("escribir archivo inválido de prueba");
-        assert_eq!(take_pending_channel_in(&tmp.0), None);
+        assert_eq!(take_pending_channel_in(tmp.path()), None);
         assert!(
-            !tmp.0.join(PENDING_CHANNEL_FILE).exists(),
+            !tmp.path().join(PENDING_CHANNEL_FILE).exists(),
             "el archivo con entrada externa inválida debe borrarse"
         );
     }
 
     #[test]
     fn pending_channel_accepts_comma_separated_list() {
-        let tmp = TempDir::new("list");
-        let saved = write_pending_channel_in(&tmp.0, "Ibai, @xQc , twitch.tv/auronplay")
+        let tmp = TempDir::new("desktop-list");
+        let saved = write_pending_channel_in(tmp.path(), "Ibai, @xQc , twitch.tv/auronplay")
             .expect("debe aceptar varios canales separados por comas");
         assert_eq!(saved, "ibai,xqc,auronplay");
 
-        let read = take_pending_channel_in(&tmp.0).expect("debe devolver la lista normalizada");
+        let read = take_pending_channel_in(tmp.path()).expect("debe devolver la lista normalizada");
         assert_eq!(read, "ibai,xqc,auronplay");
     }
 
@@ -363,16 +341,16 @@ mod tests {
         /// Margen de 1 segundo por encima de `PENDING_CHANNEL_MAX_AGE` para probar la caducidad.
         const STALE_MARGIN: Duration = Duration::from_secs(1);
 
-        let tmp = TempDir::new("stale");
-        write_pending_channel_in(&tmp.0, "ibai").expect("escribir canal pendiente");
+        let tmp = TempDir::new("desktop-stale");
+        write_pending_channel_in(tmp.path(), "ibai").expect("escribir canal pendiente");
         let future_now = SystemTime::now() + PENDING_CHANNEL_MAX_AGE + STALE_MARGIN;
 
         assert_eq!(
-            take_pending_channel_in_at(&tmp.0, future_now),
+            take_pending_channel_in_at(tmp.path(), future_now),
             None,
             "un archivo más viejo que PENDING_CHANNEL_MAX_AGE debe descartarse"
         );
-        let remaining: Vec<_> = std::fs::read_dir(&tmp.0)
+        let remaining: Vec<_> = std::fs::read_dir(tmp.path())
             .expect("leer carpeta temporal")
             .flatten()
             .collect();
@@ -387,14 +365,14 @@ mod tests {
         /// Espacios sobrantes para superar `MAX_PENDING_CHANNEL_BYTES` aunque el trim sea corto.
         const PADDING_SPACES: usize = MAX_PENDING_CHANNEL_BYTES + 16;
 
-        let tmp = TempDir::new("oversized");
+        let tmp = TempDir::new("desktop-oversized");
         let payload = format!("ibai{}", " ".repeat(PADDING_SPACES));
         assert!(payload.len() > MAX_PENDING_CHANNEL_BYTES);
-        let path = tmp.0.join(PENDING_CHANNEL_FILE);
+        let path = tmp.path().join(PENDING_CHANNEL_FILE);
         std::fs::write(&path, payload).expect("escribir archivo sobredimensionado");
 
         assert_eq!(
-            take_pending_channel_in_at(&tmp.0, SystemTime::now()),
+            take_pending_channel_in_at(tmp.path(), SystemTime::now()),
             None,
             "un archivo mayor de MAX_PENDING_CHANNEL_BYTES debe descartarse al leer acotado"
         );
@@ -406,14 +384,14 @@ mod tests {
 
     #[test]
     fn pending_channel_preserves_two_consecutive_requests_in_order() {
-        let tmp = TempDir::new("two");
-        write_pending_channel_in(&tmp.0, "ibai").expect("primera petición");
-        write_pending_channel_in(&tmp.0, "xqc").expect("segunda petición");
+        let tmp = TempDir::new("desktop-two");
+        write_pending_channel_in(tmp.path(), "ibai").expect("primera petición");
+        write_pending_channel_in(tmp.path(), "xqc").expect("segunda petición");
 
-        let read = take_pending_channel_in(&tmp.0)
+        let read = take_pending_channel_in(tmp.path())
             .expect("ambas peticiones consecutivas deben combinarse sin pisarse");
         assert_eq!(read, "ibai,xqc");
-        let remaining: Vec<_> = std::fs::read_dir(&tmp.0)
+        let remaining: Vec<_> = std::fs::read_dir(tmp.path())
             .expect("leer carpeta temporal")
             .flatten()
             .collect();

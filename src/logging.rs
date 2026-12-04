@@ -161,29 +161,8 @@ pub fn init(echo_to_stderr: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "purpura-log-test-{tag}-{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).expect("crear carpeta temporal de registro");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn should_rotate_triggers_only_above_limit() {
@@ -198,8 +177,8 @@ mod tests {
         /// Límite pequeño para provocar rotación en caliente en una carpeta temporal.
         const TEST_LIMIT: u64 = 32;
 
-        let tmp = TempDir::new("rotate");
-        let path = tmp.0.join("purpura.log");
+        let tmp = TempDir::new("log-rotate");
+        let path = tmp.path().join("purpura.log");
         let old = path.with_extension("log.old");
         let mut sink = LogSink::open(path.clone(), TEST_LIMIT);
 
@@ -224,8 +203,8 @@ mod tests {
         /// Límite pequeño para forzar el intento de rotación.
         const TEST_LIMIT: u64 = 10;
 
-        let tmp = TempDir::new("fail");
-        let path = tmp.0.join("purpura.log");
+        let tmp = TempDir::new("log-fail");
+        let path = tmp.path().join("purpura.log");
         // Creamos un directorio en el destino `.old` para que `rename` falle en Windows.
         std::fs::create_dir_all(path.with_extension("log.old"))
             .expect("crear obstáculo .old para fallar el renombrado");
@@ -246,8 +225,8 @@ mod tests {
         /// Sólo debe intentar el renombrado una vez al cruzar el límite.
         const EXPECTED_RENAMES: u64 = 1;
 
-        let tmp = TempDir::new("no-hammer");
-        let path = tmp.0.join("purpura.log");
+        let tmp = TempDir::new("log-no-hammer");
+        let path = tmp.path().join("purpura.log");
         let mut sink = LogSink::open(path, TEST_LIMIT);
         let rename_calls = AtomicU64::new(0);
         let fail_rename = |_from: &Path, _to: &Path| {
@@ -277,8 +256,8 @@ mod tests {
         /// Límite amplio para que esta prueba no dispare rotación.
         const LARGE_LIMIT: u64 = 4096;
 
-        let tmp = TempDir::new("reopen");
-        let path = tmp.0.join("purpura.log");
+        let tmp = TempDir::new("log-reopen");
+        let path = tmp.path().join("purpura.log");
         let mut sink = LogSink::open(path.clone(), LARGE_LIMIT);
         sink.file = None;
 

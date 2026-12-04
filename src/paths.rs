@@ -54,12 +54,12 @@ pub fn ensure_all() -> Vec<(PathBuf, std::io::Error)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     #[test]
     fn ensure_dirs_returns_errors_without_panicking() {
-        let base = std::env::temp_dir().join(format!("purpura-paths-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("crear carpeta base de prueba");
+        let tmp = TempDir::new("paths");
+        let base = tmp.path();
         let blocker = base.join("archivo");
         std::fs::write(&blocker, b"x").expect("crear archivo bloqueante");
 
@@ -70,6 +70,5 @@ mod tests {
         assert!(ok_dir.is_dir(), "la carpeta válida debe crearse");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].0, bad_dir);
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

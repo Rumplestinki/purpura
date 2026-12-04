@@ -25,7 +25,9 @@ mod power;
 mod rail;
 mod session;
 mod settings;
+mod settings_lists;
 mod shell;
+mod sidebar;
 mod style;
 mod tile;
 mod tray;
@@ -232,7 +234,7 @@ pub struct App {
     followed_live_ver: u64,
     pub followed: Vec<helix::FollowedChannel>,
     followed_ver: u64,
-    offline_count_cache: browse::OfflineCountCache,
+    offline_count_cache: sidebar::OfflineCountCache,
     pub avatars: HashMap<String, String>,
     avatars_cache: feeds::CacheTracker,
     /// Distribución calculada en cada fotograma según el tamaño de la ventana.
@@ -379,7 +381,7 @@ impl App {
             followed_live_ver: 0,
             followed: Vec::new(),
             followed_ver: 0,
-            offline_count_cache: browse::OfflineCountCache::default(),
+            offline_count_cache: sidebar::OfflineCountCache::default(),
             avatars: HashMap::new(),
             avatars_cache: feeds::CacheTracker::default(),
             layout: layout::Layout::compute(
