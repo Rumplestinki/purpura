@@ -1198,27 +1198,26 @@ impl App {
             })
             .collect();
         let prefs = alerts::AlertPrefs {
+            notifications: self.cfg.notifications,
             notify_all_live: self.cfg.notify_all_live,
             muted_channels: &self.cfg.muted_channels,
             rules: &self.cfg.alert_rules,
         };
-        let pending = self
+        for alert in self
             .alert_state
-            .evaluate(&snapshots, &prefs, Instant::now());
-        if self.cfg.notifications {
-            for alert in pending {
-                // Avatar del canal si ya está en la caché; pulsar el aviso abre el directo.
-                let image = self
-                    .avatars
-                    .get(&alert.login)
-                    .map(|url| crate::images::disk_path(url));
-                crate::notify::show(crate::notify::Note {
-                    action: Some(crate::notify::Action::OpenLive(alert.login).encode()),
-                    title: alert.title,
-                    body: alert.body,
-                    image,
-                });
-            }
+            .evaluate(&snapshots, &prefs, Instant::now())
+        {
+            // Avatar del canal si ya está en la caché; pulsar el aviso abre el directo.
+            let image = self
+                .avatars
+                .get(&alert.login)
+                .map(|url| crate::images::disk_path(url));
+            crate::notify::show(crate::notify::Note {
+                action: Some(crate::notify::Action::OpenLive(alert.login).encode()),
+                title: alert.title,
+                body: alert.body,
+                image,
+            });
         }
     }
 

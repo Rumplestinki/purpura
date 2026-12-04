@@ -83,12 +83,13 @@ pub struct Alert {
 
 /// Preferencias que afectan a los avisos.
 pub struct AlertPrefs<'a> {
+    pub notifications: bool,
     pub notify_all_live: bool,
     pub muted_channels: &'a [String],
     pub rules: &'a [AlertRule],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SeenStream {
     started_at: String,
     last_seen: Instant,
@@ -127,27 +128,8 @@ impl AlertState {
         prefs: &AlertPrefs<'_>,
         now: Instant,
     ) -> Vec<Alert> {
-        if !self.seeded {
-            self.seeded = true;
-            for live in current {
-                let login = live.login.to_lowercase();
-                self.prev_present.insert(login.clone());
-                let started_at = live.started_at.trim();
-                if !started_at.is_empty() {
-                    self.known.insert(
-                        login,
-                        SeenStream {
-                            started_at: started_at.to_string(),
-                            last_seen: now,
-                        },
-                    );
-                }
-            }
-            return Vec::new();
-        }
-
-        self.known
-            .retain(|_, seen| now.saturating_duration_since(seen.last_seen) <= PRUNE_AFTER);
+        let emit = self.seeded && prefs.notifications;
+        self.seeded = true;
 
         let mut alerts = Vec::new();
         let mut next_present = HashSet::with_capacity(current.len());
@@ -163,7 +145,7 @@ impl AlertState {
             } else {
                 match self.known.get(&login) {
                     Some(prev) => prev.started_at != started_at,
-                    None => true,
+                    None => !self.prev_present.contains(&login),
                 }
             };
 
@@ -179,7 +161,7 @@ impl AlertState {
                 seen.last_seen = now;
             }
 
-            if !is_new {
+            if !emit || !is_new {
                 continue;
             }
 
@@ -205,6 +187,8 @@ impl AlertState {
             }
         }
 
+        self.known
+            .retain(|_, seen| now.saturating_duration_since(seen.last_seen) <= PRUNE_AFTER);
         self.prev_present = next_present;
         alerts
     }
@@ -234,6 +218,7 @@ mod tests {
 
     fn prefs<'a>(rules: &'a [AlertRule], muted: &'a [String], all: bool) -> AlertPrefs<'a> {
         AlertPrefs {
+            notifications: true,
             notify_all_live: all,
             muted_channels: muted,
             rules,
@@ -422,6 +407,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_started_at_followed_by_non_empty_does_not_alert() {
+        let p = prefs(&[], &[], true);
+        let mut state = AlertState::new();
+        let t0 = Instant::now();
+
+        // En la primera consulta llega sin started_at (queda en prev_present, pero no en known).
+        let without_ts = vec![live("a", "Chess", "partida", "")];
+        assert!(state.evaluate(&without_ts, &p, t0).is_empty());
+
+        // En la siguiente ya llega con started_at: como ya estaba en prev_present, no avisa
+        // y queda registrado en known.
+        let with_ts = vec![live("a", "Chess", "partida", "2026-01-01T10:00:00Z")];
+        assert!(
+            state
+                .evaluate(&with_ts, &p, t0 + Duration::from_secs(60))
+                .is_empty()
+        );
+
+        // Si falta una consulta y vuelve con el mismo started_at, sigue sin avisar.
+        assert!(
+            state
+                .evaluate(&[], &p, t0 + Duration::from_secs(120))
+                .is_empty()
+        );
+        assert!(
+            state
+                .evaluate(&with_ts, &p, t0 + Duration::from_secs(180))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn prunes_entries_unseen_for_more_than_12_hours() {
         let p = prefs(&[], &[], true);
         let mut state = AlertState::new();
@@ -450,6 +467,22 @@ mod tests {
     }
 
     #[test]
+    fn same_started_at_after_more_than_12_hours_without_polls_does_not_alert() {
+        let p = prefs(&[], &[], true);
+        let mut state = AlertState::new();
+        let t0 = Instant::now();
+        let stream = vec![live("a", "Chess", "maratón", "2026-01-01T10:00:00Z")];
+
+        // Primer sondeo: siembra el estado sin avisar.
+        assert!(state.evaluate(&stream, &p, t0).is_empty());
+
+        // Pasan >12 h sin sondeos (p. ej. suspensión o corte de red) y el mismo directo sigue vivo.
+        let after_12h = t0 + Duration::from_secs(12 * 3600 + 60);
+        assert!(state.evaluate(&stream, &p, after_12h).is_empty());
+        assert!(state.known.contains_key("a"));
+    }
+
+    #[test]
     fn reset_re_seeds_next_poll_without_alerting() {
         let p = prefs(&[], &[], true);
         let mut state = AlertState::new();
@@ -464,6 +497,45 @@ mod tests {
                 .evaluate(&now, &p, t0 + Duration::from_secs(60))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn disabled_notifications_updates_state_without_alerting() {
+        let rules = vec![AlertRule {
+            enabled: true,
+            game_contains: "chess".into(),
+            ..Default::default()
+        }];
+        let mut p_off = prefs(&rules, &[], true);
+        p_off.notifications = false;
+        let p_on = prefs(&rules, &[], true);
+
+        let mut state = AlertState::new();
+        let t0 = Instant::now();
+        // Semilla inicial vacía.
+        assert!(state.evaluate(&[], &p_off, t0).is_empty());
+
+        // Con notificaciones desactivadas entra en directo un canal: no devuelve avisos,
+        // pero sí actualiza el estado.
+        let stream = vec![live("a", "Chess", "partida", "2026-01-01T10:00:00Z")];
+        assert!(
+            state
+                .evaluate(&stream, &p_off, t0 + Duration::from_secs(60))
+                .is_empty()
+        );
+
+        // Al reactivar las notificaciones en la siguiente consulta, el directo ya conocido no avisa.
+        assert!(
+            state
+                .evaluate(&stream, &p_on, t0 + Duration::from_secs(120))
+                .is_empty()
+        );
+
+        // Un directo distinto con notificaciones activadas sí avisa.
+        let next = vec![live("a", "Chess", "revancha", "2026-01-01T18:00:00Z")];
+        let alerts = state.evaluate(&next, &p_on, t0 + Duration::from_secs(180));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].login, "a");
     }
 
     #[test]
