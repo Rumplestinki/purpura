@@ -1,6 +1,6 @@
 //! Configuración persistente en `%APPDATA%\Purpura\config.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -31,6 +31,8 @@ pub const MINI_MIN_W: f32 = 220.0;
 pub const MINI_MAX_W: f32 = 960.0;
 /// Tope de volúmenes guardados por canal en `config.json` (mismo límite que `vod_positions`).
 pub const MAX_CHANNEL_VOLUMES: usize = 200;
+/// Tope de canales favoritos guardados en `config.json`.
+pub const MAX_FAVORITE_CHANNELS: usize = 50;
 
 /// Idiomas permitidos para filtrar directos en Explorar y categorías: `(código ISO, nombre)`.
 pub const EXPLORE_LANGUAGES: &[(&str, &str)] = &[
@@ -110,6 +112,9 @@ pub struct Config {
 
     // --- Interfaz ---
     pub recent_channels: Vec<String>,
+    /// Canales favoritos fijados arriba en la barra lateral y en Siguiendo (minúsculas).
+    #[serde(default)]
+    pub favorite_channels: Vec<String>,
     pub sidebar_width: f32,
     pub chat_width: f32,
     /// El usuario ocultó el chat con su botón.
@@ -197,6 +202,7 @@ impl Default for Config {
             muted_channels: Vec::new(),
             alert_rules: Vec::new(),
             recent_channels: Vec::new(),
+            favorite_channels: Vec::new(),
             sidebar_width: 240.0,
             chat_width: 340.0,
             chat_hidden: false,
@@ -304,6 +310,8 @@ impl Config {
                 .then_some(normalized)
         });
         self.recent_channels.truncate(20);
+        self.favorite_channels =
+            sanitize_favorite_channels(std::mem::take(&mut self.favorite_channels));
         cap_channel_volumes(&mut self.channel_volumes, &[]);
         self
     }
@@ -345,6 +353,21 @@ pub fn effective_moderation_tools(cfg: Option<bool>, session_scopes: Option<&[St
 
 fn default_true() -> bool {
     true
+}
+
+fn sanitize_favorite_channels(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(raw.len().min(MAX_FAVORITE_CHANNELS));
+    for ch in raw {
+        let norm = ch.trim().to_lowercase();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            clean.push(norm);
+            if clean.len() >= MAX_FAVORITE_CHANNELS {
+                break;
+            }
+        }
+    }
+    clean
 }
 
 fn cap_channel_volumes(map: &mut HashMap<String, f64>, protected: &[&str]) {
@@ -723,5 +746,82 @@ mod tests {
         assert_eq!(explore_language_label(Some("es")), "Español");
         assert_eq!(explore_language_label(Some("ja")), "日本語");
         assert_eq!(explore_language_label(Some("desconocido")), "Todos");
+    }
+
+    #[test]
+    fn favorite_channels_defaults_empty_and_roundtrips() {
+        assert!(Config::default().favorite_channels.is_empty());
+
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy"}"#).expect("json antiguo");
+        assert!(
+            legacy.favorite_channels.is_empty(),
+            "una configuración sin favorite_channels debe cargar vacía"
+        );
+
+        let cfg = Config {
+            favorite_channels: vec!["alfa".into(), "beta".into()],
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&cfg).expect("serializa");
+        let back: Config = serde_json::from_str(&text).expect("deserializa");
+        assert_eq!(
+            back.favorite_channels,
+            vec!["alfa".to_string(), "beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn sanitize_normalizes_and_dedups_favorite_channels_preserving_order() {
+        let cfg = Config {
+            favorite_channels: vec![
+                "  Ibai ".into(),
+                "".into(),
+                "   ".into(),
+                "AuronPlay".into(),
+                "ibai".into(),
+                "  AURONPLAY  ".into(),
+                "IlloJuan".into(),
+            ],
+            ..Config::default()
+        }
+        .sanitized();
+
+        assert_eq!(
+            cfg.favorite_channels,
+            vec![
+                "ibai".to_string(),
+                "auronplay".to_string(),
+                "illojuan".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_caps_favorite_channels_to_max_after_dedup() {
+        let mut raw = vec!["".to_string(), "  ".to_string()];
+        // Duplicados al inicio no deben consumir el cupo de 50 canales únicos.
+        for _ in 0..10 {
+            raw.push("Canal_0".to_string());
+        }
+        for i in 0..(MAX_FAVORITE_CHANNELS + 15) {
+            raw.push(format!("  Canal_{i}  "));
+        }
+
+        let cfg = Config {
+            favorite_channels: raw,
+            ..Config::default()
+        }
+        .sanitized();
+
+        assert_eq!(cfg.favorite_channels.len(), MAX_FAVORITE_CHANNELS);
+        assert_eq!(
+            cfg.favorite_channels.first().map(String::as_str),
+            Some("canal_0")
+        );
+        assert_eq!(
+            cfg.favorite_channels.last().map(String::as_str),
+            Some("canal_49")
+        );
     }
 }

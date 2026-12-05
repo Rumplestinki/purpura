@@ -606,6 +606,8 @@ pub struct CardData<'a> {
     pub avatar: Option<(&'a str, &'a str)>,
     /// Parte ya vista (0–1) de un vídeo, dibujada como barra bajo la miniatura.
     pub progress: Option<f32>,
+    /// Muestra una estrella pequeña junto a `line1` (canales favoritos en Siguiendo).
+    pub favorite: bool,
 }
 
 /// Desplazamiento de la miniatura al pasar el ratón (deja ver el color de acento detrás).
@@ -648,7 +650,25 @@ pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData
                     .truncate(),
                 );
                 if !d.line1.is_empty() {
-                    ui.add(egui::Label::new(dim(d.line1).size(13.0)).truncate());
+                    if d.favorite {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            "★ ",
+                            0.0,
+                            egui::TextFormat::simple(egui::FontId::proportional(12.0), style::WARN),
+                        );
+                        job.append(
+                            d.line1,
+                            0.0,
+                            egui::TextFormat::simple(
+                                egui::FontId::proportional(13.0),
+                                style::TEXT_DIM,
+                            ),
+                        );
+                        ui.add(egui::Label::new(job).truncate());
+                    } else {
+                        ui.add(egui::Label::new(dim(d.line1).size(13.0)).truncate());
+                    }
                 }
                 if !d.line2.is_empty() {
                     ui.add(egui::Label::new(faint(d.line2).size(12.0)).truncate());

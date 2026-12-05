@@ -174,6 +174,7 @@ impl App {
                 .muted_channels
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(&s.user_login));
+            let favorite = super::events::is_favorite(&s.user_login, &self.cfg.favorite_channels);
             let selected = watching.contains(&s.user_login.to_lowercase());
             let r = side_row(
                 ui,
@@ -183,11 +184,12 @@ impl App {
                 &s.game_name,
                 Some(s.viewer_count),
                 selected,
+                favorite,
             );
             if r.clicked() {
                 actions.open = Some(s.user_login.clone());
             }
-            if let Some(a) = live_menu(&r, &s.user_login, muted) {
+            if let Some(a) = live_menu(&r, &s.user_login, muted, favorite) {
                 actions.menu = Some(a);
             }
             r.on_hover_text(&s.title);
@@ -224,6 +226,8 @@ impl App {
                     .get(&c.broadcaster_id)
                     .map(String::as_str)
                     .unwrap_or("");
+                let favorite =
+                    super::events::is_favorite(&c.broadcaster_login, &self.cfg.favorite_channels);
                 let r = side_row(
                     ui,
                     &mut self.images,
@@ -232,6 +236,7 @@ impl App {
                     "",
                     None,
                     false,
+                    favorite,
                 );
                 if r.clicked() {
                     actions.channel_page = Some(c.broadcaster_login.clone());
@@ -282,9 +287,9 @@ impl App {
     }
 }
 
-/// Fila de la barra lateral: avatar, nombre, juego y espectadores.
 /// Fila de la barra lateral: avatar, nombre, categoría y espectadores. `selected` marca el
-/// canal que se está viendo.
+/// canal que se está viendo y `favorite` pinta una estrella junto al nombre.
+#[allow(clippy::too_many_arguments)]
 fn side_row(
     ui: &mut egui::Ui,
     images: &mut crate::images::ImageCache,
@@ -293,6 +298,7 @@ fn side_row(
     sub: &str,
     viewers: Option<u64>,
     selected: bool,
+    favorite: bool,
 ) -> egui::Response {
     let height = if sub.is_empty() { 38.0 } else { 46.0 };
     let (rect, resp) =
@@ -334,14 +340,25 @@ fn side_row(
         right -= 16.0;
     }
     let x = av.right() + 10.0;
-    let max_w = (right - x).max(10.0);
     let top = if sub.is_empty() {
         rect.center().y - 9.0
     } else {
         rect.top() + 6.0
     };
+    let mut name_x = x;
+    if favorite {
+        let star = painter.layout_no_wrap(
+            "★".to_string(),
+            egui::FontId::proportional(11.5),
+            style::WARN,
+        );
+        let star_w = star.size().x + 4.0;
+        painter.galley(egui::pos2(name_x, top + 1.5), star, style::WARN);
+        name_x += star_w;
+    }
+    let max_w = (right - name_x).max(10.0);
     let title = truncated(painter, name, style::bold_font(13.5), style::TEXT, max_w);
-    painter.galley(egui::pos2(x, top), title, style::TEXT);
+    painter.galley(egui::pos2(name_x, top), title, style::TEXT);
     if !sub.is_empty() {
         let width = rect.right() - 8.0 - x;
         let sub = truncated(
