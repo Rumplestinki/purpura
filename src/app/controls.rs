@@ -31,15 +31,106 @@ pub fn speed_label(speed: f64) -> String {
     format!("{}×", text.replace('.', ","))
 }
 
-/// Límites y posición de la línea de tiempo: en directo, el búfer de retroceso.
-fn timeline(p: &Props, live: bool) -> (f64, f64, f64) {
+/// Margen en segundos respecto al final del búfer para considerar que el directo va al día.
+///
+/// En directo de baja latencia (`streamlink --twitch-low-latency` + `mpv`), los segmentos HLS
+/// llegan en bloques de ~2 s y `cache_end - time_pos` oscila en diente de sierra entre 0,07 s y
+/// 2,09 s (p50 = 1,08 s, p95 = 2,07 s, máx = 2,09 s medidos en directo real). Un margen de 6 s
+/// absorbe ese desfase y ráfagas puntuales sin baja latencia, mantiene el tirador fijo al 100 %
+/// y coincide con el indicador «● EN DIRECTO»; un salto atrás de 10 s (← / ⏪) lo separa al instante.
+const LIVE_EDGE_MARGIN_SECS: f64 = 6.0;
+
+/// Estado calculado de la barra de tiempo para un fotograma.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Timeline {
+    /// Extremo izquierdo visible de la barra (segundos).
+    lo: f64,
+    /// Extremo derecho visible de la barra (segundos).
+    hi: f64,
+    /// Inicio del tramo realmente disponible en el búfer (en VOD/clips coincide con `lo`).
+    buf_lo: f64,
+    /// Posición real del reproductor (segundos).
+    pos: f64,
+    /// Fracción [0, 1] donde empieza el tramo disponible del búfer (0.0 en VOD/clips).
+    buf_start_frac: f32,
+    /// Fracción [0, 1] del tirador y del tramo reproducido (1.0 en el borde del directo).
+    pos_frac: f32,
+    /// Indica si la reproducción va al día con el borde del directo.
+    at_live: bool,
+}
+
+impl Timeline {
+    fn empty() -> Self {
+        Self {
+            lo: 0.0,
+            hi: 0.0,
+            buf_lo: 0.0,
+            pos: 0.0,
+            buf_start_frac: 0.0,
+            pos_frac: 0.0,
+            at_live: true,
+        }
+    }
+
+    /// Instante correspondiente a una fracción [0, 1] sobre la barra visible (para tooltip).
+    fn time_at(&self, frac: f32) -> f64 {
+        self.lo + f64::from(frac.clamp(0.0, 1.0)) * (self.hi - self.lo)
+    }
+
+    /// Destino de salto al pulsar la barra en `frac`: en directo se limita al inicio del búfer.
+    fn seek_target(&self, frac: f32) -> f64 {
+        self.time_at(frac).clamp(self.buf_lo, self.hi)
+    }
+}
+
+/// Límites y posición de la línea de tiempo: en directo, ventana fija de `rewind_minutes`
+/// anclada al final del búfer; en VOD y clips, de `0` a `duration`.
+fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
     if live {
-        match (p.cache, p.time_pos) {
-            (Some((s, e)), Some(x)) => (s, e, x),
-            _ => (0.0, 0.0, 0.0),
+        let (Some((cache_start, cache_end)), Some(pos)) = (p.cache, p.time_pos) else {
+            return Timeline::empty();
+        };
+        if cache_end <= 0.0 || cache_end < cache_start {
+            return Timeline::empty();
+        }
+        let window = f64::from(rewind_minutes.max(1)) * 60.0;
+        let hi = cache_end;
+        let lo = hi - window;
+        let buf_lo = cache_start.clamp(lo, hi);
+        let buf_start_frac = ((buf_lo - lo) / window).clamp(0.0, 1.0) as f32;
+        let behind = (hi - pos).max(0.0);
+        let at_live = behind < LIVE_EDGE_MARGIN_SECS;
+        let pos_frac = if at_live {
+            1.0
+        } else {
+            (((pos - lo) / window) as f32).clamp(buf_start_frac, 1.0)
+        };
+        Timeline {
+            lo,
+            hi,
+            buf_lo,
+            pos,
+            buf_start_frac,
+            pos_frac,
+            at_live,
         }
     } else {
-        (0.0, p.duration.unwrap_or(0.0), p.time_pos.unwrap_or(0.0))
+        let hi = p.duration.unwrap_or(0.0).max(0.0);
+        let pos = p.time_pos.unwrap_or(0.0);
+        let pos_frac = if hi > 0.0 {
+            (pos / hi).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        Timeline {
+            lo: 0.0,
+            hi,
+            buf_lo: 0.0,
+            pos,
+            buf_start_frac: 0.0,
+            pos_frac,
+            at_live: false,
+        }
     }
 }
 
@@ -93,12 +184,12 @@ impl App {
         let others = (self.tiles.len() > 1).then(|| self.cfg.secondary_quality.clone());
         let mut act: Vec<Deferred> = Vec::new();
 
-        let (lo, hi, pos) = if bar.active {
-            timeline(&bar.props, bar.live)
+        let tl = if bar.active {
+            compute_timeline(&bar.props, bar.live, self.cfg.rewind_minutes)
         } else {
-            (0.0, 0.0, 0.0)
+            Timeline::empty()
         };
-        seek_bar(ui, &bar, lo, hi, pos, &mut act);
+        seek_bar(ui, &bar, tl, &mut act);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if show_quality {
@@ -113,7 +204,7 @@ impl App {
                 return;
             }
             if bar.active {
-                left_group(ui, &bar, lo, hi, pos, &mut act);
+                left_group(ui, &bar, tl, &mut act);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -126,7 +217,7 @@ impl App {
     }
 }
 
-fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut Vec<Deferred>) {
+fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), SEEK_H),
@@ -135,7 +226,7 @@ fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut 
     let grow = ui.ctx().animate_bool_with_time(
         resp.id.with("grow"),
         resp.hovered() || resp.dragged(),
-        0.1,
+        style::motion(0.1),
     );
     let painter = ui.painter();
     // Margen para que el tirador no se salga por los lados.
@@ -144,34 +235,40 @@ fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut 
         egui::vec2((rect.width() - 14.0).max(8.0), 3.0 + 3.0 * grow),
     );
     painter.rect_filled(track, 3, style::panel_hi());
-    if hi <= lo {
+    if tl.hi <= tl.lo {
         return;
     }
-    let frac = ((pos - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-    let filled = egui::Rect::from_min_max(
-        track.min,
-        egui::pos2(track.left() + track.width() * frac, track.bottom()),
-    );
-    painter.rect_filled(filled, 3, style::accent());
+    let buf_x = track.left() + track.width() * tl.buf_start_frac;
+    let pos_x = track.left() + track.width() * tl.pos_frac;
+    if bar.live && track.right() > buf_x {
+        let available = egui::Rect::from_min_max(egui::pos2(buf_x, track.top()), track.max);
+        painter.rect_filled(available, 3, style::border_hi());
+    }
+    if pos_x > buf_x {
+        let filled = egui::Rect::from_min_max(
+            egui::pos2(buf_x, track.top()),
+            egui::pos2(pos_x, track.bottom()),
+        );
+        painter.rect_filled(filled, 3, style::accent());
+    }
     painter.circle_filled(
-        egui::pos2(filled.right(), track.center().y),
+        egui::pos2(pos_x, track.center().y),
         3.0 + 3.5 * grow,
         Color32::WHITE,
     );
-    let at =
-        |x: f32| lo + f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0)) * (hi - lo);
+    let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0);
     if let Some(ptr) = resp.interact_pointer_pos()
         && (resp.clicked() || resp.drag_stopped())
     {
-        let target = at(ptr.x);
+        let target = tl.seek_target(frac_at(ptr.x));
         act.push(Box::new(move |a| a.seek_absolute(idx, target)));
     }
     if resp.hovered()
         && let Some(ptr) = resp.hover_pos()
     {
-        let t = at(ptr.x);
+        let t = tl.time_at(frac_at(ptr.x));
         let tip = if bar.live {
-            format!("-{}", widgets::clock((hi - t).max(0.0)))
+            format!("-{}", widgets::clock((tl.hi - t).max(0.0)))
         } else {
             widgets::clock(t)
         };
@@ -179,7 +276,7 @@ fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut 
     }
 }
 
-fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut Vec<Deferred>) {
+fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
     let (idx, p) = (bar.idx, &bar.props);
     let play = if p.pause { "▶" } else { "⏸" };
     if ui
@@ -222,14 +319,13 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mu
         ui.add_space(6.0);
     }
     if bar.live {
-        let behind = (hi - pos).max(0.0);
-        let at_live = hi <= 0.0 || behind < 6.0;
-        let txt = if at_live {
+        let behind = (tl.hi - tl.pos).max(0.0);
+        let txt = if tl.at_live {
             RichText::new("● EN DIRECTO").color(style::LIVE)
         } else {
             RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
         };
-        let hint = if at_live {
+        let hint = if tl.at_live {
             "Estás al día con el directo"
         } else {
             "Vas por detrás: pulsa para ir al directo (L)"
@@ -242,9 +338,13 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mu
             act.push(Box::new(move |a| a.go_live(idx)));
         }
     } else {
-        let _ = lo;
         ui.label(
-            widgets::dim(format!("{} / {}", widgets::clock(pos), widgets::clock(hi))).size(12.5),
+            widgets::dim(format!(
+                "{} / {}",
+                widgets::clock(tl.pos),
+                widgets::clock(tl.hi)
+            ))
+            .size(12.5),
         );
     }
     if p.buffering {
@@ -433,5 +533,106 @@ mod tests {
         assert_eq!(quality_label("best"), "Auto");
         assert_eq!(quality_label("audio_only"), "Sólo audio");
         assert_eq!(quality_label("720p60,720p,best"), "720p60");
+    }
+
+    #[test]
+    fn live_timeline_at_edge_snaps_to_one() {
+        let p = Props {
+            cache: Some((0.0, 400.0)),
+            time_pos: Some(398.5),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.pos_frac, 1.0);
+        assert!(tl.at_live);
+        assert_eq!(tl.lo, 100.0);
+        assert_eq!(tl.hi, 400.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+    }
+
+    #[test]
+    fn live_timeline_with_30s_buffer_at_edge_snaps_to_one_and_marks_buffer_start() {
+        let p = Props {
+            cache: Some((0.0, 30.0)),
+            time_pos: Some(28.5),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.pos_frac, 1.0);
+        assert!(tl.at_live);
+        assert_eq!(tl.lo, -270.0);
+        assert_eq!(tl.hi, 30.0);
+        assert!(
+            (tl.buf_start_frac - 0.9).abs() < 1e-5,
+            "got {}",
+            tl.buf_start_frac
+        );
+    }
+
+    #[test]
+    fn live_timeline_rewound_60s_in_300s_window_returns_expected_fraction() {
+        let p_full = Props {
+            cache: Some((0.0, 400.0)),
+            time_pos: Some(340.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p_full, true, 5);
+        assert!(!tl.at_live);
+        assert!((tl.pos_frac - 0.8).abs() < 1e-5, "got {}", tl.pos_frac);
+        assert_eq!(tl.buf_start_frac, 0.0);
+
+        // Con búfer parcial de 120 s dentro de la ventana de 300 s y retroceso de 60 s.
+        let p_partial = Props {
+            cache: Some((0.0, 120.0)),
+            time_pos: Some(60.0),
+            ..Props::default()
+        };
+        let tl_partial = compute_timeline(&p_partial, true, 5);
+        assert!(!tl_partial.at_live);
+        assert!((tl_partial.buf_start_frac - 0.6).abs() < 1e-5);
+        assert!((tl_partial.pos_frac - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_timeline_click_before_buffer_clamps_to_buffer_start() {
+        let p = Props {
+            cache: Some((10.0, 40.0)),
+            time_pos: Some(39.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        // Ventana [-260, 40], búfer [10, 40] (desde frac 0.9 hasta 1.0).
+        assert_eq!(tl.seek_target(0.2), 10.0);
+        assert_eq!(tl.seek_target(0.0), 10.0);
+        assert!((tl.seek_target(0.95) - 25.0).abs() < 1e-5);
+        assert_eq!(tl.seek_target(1.0), 40.0);
+    }
+
+    #[test]
+    fn vod_timeline_behavior_is_unchanged() {
+        let p = Props {
+            duration: Some(120.0),
+            time_pos: Some(30.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, false, 5);
+        assert_eq!(tl.lo, 0.0);
+        assert_eq!(tl.hi, 120.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+        assert!((tl.pos_frac - 0.25).abs() < 1e-5);
+        assert!(!tl.at_live);
+        assert!((tl.seek_target(0.5) - 60.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_timeline_without_cache_or_pos_is_empty() {
+        let p = Props {
+            cache: None,
+            time_pos: Some(10.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert!(tl.hi <= tl.lo);
+        assert!(tl.at_live);
     }
 }
