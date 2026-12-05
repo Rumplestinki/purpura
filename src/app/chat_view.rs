@@ -88,6 +88,7 @@ impl App {
 
     pub(super) fn draw_chat_contents(&mut self, ui: &mut egui::Ui) {
         let Some(login) = self.focused_chat_login() else {
+            self.clear_all_chat_pauses();
             widgets::empty_state(
                 ui,
                 "💬",
@@ -96,7 +97,11 @@ impl App {
             );
             return;
         };
-        let Some(mut chat) = self.chats.remove(&login) else {
+        self.draw_focused_chat(ui, &login);
+    }
+
+    pub(super) fn draw_focused_chat(&mut self, ui: &mut egui::Ui, login: &str) {
+        let Some(mut chat) = self.chats.remove(login) else {
             widgets::loading(ui);
             return;
         };
@@ -153,9 +158,12 @@ impl App {
 
         match chat.tab {
             ChatTab::Chat => self.draw_chat_tab(ui, &mut chat),
-            ChatTab::Moments => self.draw_moments_tab(ui, &mut chat),
+            ChatTab::Moments => {
+                self.resume_chat_and_others(&mut chat);
+                self.draw_moments_tab(ui, &mut chat);
+            }
         }
-        self.chats.insert(login, chat);
+        self.chats.insert(login.to_string(), chat);
     }
 
     /// Nombre visible del canal (el de la API si ya se conoce).
@@ -177,6 +185,7 @@ impl App {
         // entrada, que debe seguir visible.
         let list_h = (ui.available_height() - input_h).max(30.0);
         let actions = if chat.user_card.is_some() {
+            self.resume_chat_and_others(chat);
             self.draw_user_card(ui, chat, list_h)
         } else {
             self.draw_chat_list(ui, chat, list_h)
