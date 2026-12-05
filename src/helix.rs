@@ -797,6 +797,16 @@ fn top_streams_query(game_id: Option<&str>, language: Option<&str>) -> Vec<(&'st
     query
 }
 
+/// Decide si conviene reintentar una petición cuando la sesión en `store` cambió respecto a la
+/// versión observada: solo se reintenta si sigue siendo la misma cuenta (`user_id`).
+fn resolve_changed_session(store: &SessionStore, prev_user_id: &str) -> anyhow::Result<bool> {
+    match store.get() {
+        Some(current) if current.user_id == prev_user_id => Ok(true),
+        Some(_) => bail!("la sesión cambió; vuelve a intentarlo"),
+        None => bail!("la sesión caducó; vuelve a iniciar sesión"),
+    }
+}
+
 /// Coordina el refresco de token para que varios 401 simultáneos disparen como mucho un
 /// único refresco. Devuelve `Ok(true)` si la sesión en `store` quedó renovada (por esta
 /// tarea o por otra anterior) y conviene reintentar la petición.
@@ -813,23 +823,27 @@ where
 {
     let _guard = lock.lock().await;
     if store.version() != seen_version {
-        if store.get().is_some() {
-            return Ok(true);
-        }
-        bail!("la sesión caducó; vuelve a iniciar sesión");
+        return resolve_changed_session(store, &session.user_id);
     }
     let Some(refresh_token) = session.refresh_token.as_deref() else {
-        store.set(None);
+        store.set_if_version(seen_version, None);
         bail!("la sesión caducó; vuelve a iniciar sesión");
     };
     match do_refresh(&session.client_id, refresh_token).await {
         Ok(new) => {
-            log::info!("token renovado para {}", new.login);
-            store.set(Some(new));
-            Ok(true)
+            let login = new.login.clone();
+            if store.set_if_version(seen_version, Some(new)) {
+                log::info!("token renovado para {login}");
+                Ok(true)
+            } else {
+                log::debug!(
+                    "renovación de token descartada para {login}: la sesión cambió durante el refresco"
+                );
+                resolve_changed_session(store, &session.user_id)
+            }
         }
         Err(err) if err.is_invalid() => {
-            store.set(None);
+            store.set_if_version(seen_version, None);
             Err(anyhow::Error::new(err).context("la sesión caducó; vuelve a iniciar sesión"))
         }
         Err(err) => Err(anyhow::Error::new(err).context("no se pudo renovar la sesión")),
@@ -1104,6 +1118,156 @@ mod tests {
         assert!(r2.expect("tarea 2").is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(store.get().is_none());
+    }
+
+    fn test_session_for_user(
+        user_id: &str,
+        login: &str,
+        access: &str,
+        refresh: Option<&str>,
+    ) -> auth::Session {
+        auth::Session {
+            client_id: "client-1".into(),
+            access_token: access.into(),
+            refresh_token: refresh.map(str::to_string),
+            login: login.into(),
+            user_id: user_id.into(),
+            scopes: vec!["chat:read".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_during_logout_does_not_revive_session() {
+        let initial = test_session_for_user("1", "alice", "expired", Some("ref-old"));
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+        let store_in_fut = store.clone();
+
+        let res = refresh_single_flight(&store, &lock, &initial, seen, |_cid, _rt| async move {
+            // El usuario cierra sesión mientras la petición de refresco está en vuelo.
+            store_in_fut.set(None);
+            Ok(test_session_for_user(
+                "1",
+                "alice",
+                "revived-token",
+                Some("ref-new"),
+            ))
+        })
+        .await;
+
+        assert!(res.is_err(), "tras cerrar sesión no debe reintentar");
+        assert!(
+            store.get().is_none(),
+            "renovar el token no debe revivir la sesión cerrada"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_during_account_switch_preserves_new_account_and_errors() {
+        let account_a = test_session_for_user("1", "alice", "expired-a", Some("ref-a"));
+        let account_b = test_session_for_user("2", "bob", "fresh-b", Some("ref-b"));
+        let store = SessionStore::in_memory(Some(account_a.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+        let store_in_fut = store.clone();
+        let account_b_in_fut = account_b.clone();
+
+        let res = refresh_single_flight(&store, &lock, &account_a, seen, |_cid, _rt| async move {
+            store_in_fut.set(Some(account_b_in_fut));
+            Ok(test_session_for_user(
+                "1",
+                "alice",
+                "refreshed-a",
+                Some("ref-a2"),
+            ))
+        })
+        .await;
+
+        assert!(
+            res.is_err(),
+            "no debe reintentar una petición de la cuenta A con la cuenta B"
+        );
+        assert_eq!(store.get(), Some(account_b));
+    }
+
+    #[tokio::test]
+    async fn refresh_during_same_account_update_preserves_new_session_and_retries() {
+        let initial = test_session_for_user("1", "alice", "old-a", Some("ref-a"));
+        let mut upgraded = test_session_for_user("1", "alice", "upgraded-a", Some("ref-upgraded"));
+        upgraded.scopes.push("moderator:read:followers".into());
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+        let store_in_fut = store.clone();
+        let upgraded_in_fut = upgraded.clone();
+
+        let res = refresh_single_flight(&store, &lock, &initial, seen, |_cid, _rt| async move {
+            store_in_fut.set(Some(upgraded_in_fut));
+            Ok(test_session_for_user(
+                "1",
+                "alice",
+                "stale-refresh-a",
+                Some("ref-stale"),
+            ))
+        })
+        .await;
+
+        assert!(
+            matches!(res, Ok(true)),
+            "misma cuenta actualizada debe permitir reintentar con el token nuevo"
+        );
+        assert_eq!(store.get(), Some(upgraded));
+    }
+
+    #[tokio::test]
+    async fn invalid_refresh_after_relogin_does_not_clear_new_session() {
+        let initial = test_session_for_user("1", "alice", "old-a", Some("ref-revoked"));
+        let relogin = test_session_for_user("2", "bob", "fresh-b", Some("ref-b"));
+        let store = SessionStore::in_memory(Some(initial.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+        let store_in_fut = store.clone();
+        let relogin_in_fut = relogin.clone();
+
+        let res = refresh_single_flight(&store, &lock, &initial, seen, |_cid, _rt| async move {
+            store_in_fut.set(Some(relogin_in_fut));
+            Err(auth::AuthError::new(
+                auth::AuthErrorKind::Invalid,
+                "HTTP 400 Invalid refresh token",
+            ))
+        })
+        .await;
+
+        assert!(res.is_err());
+        assert_eq!(
+            store.get(),
+            Some(relogin),
+            "un rechazo del refresh anterior no debe borrar el nuevo inicio de sesión"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_await_account_switch_does_not_retry_request_under_other_user() {
+        let account_a = test_session_for_user("1", "alice", "expired-a", Some("ref-a"));
+        let account_b = test_session_for_user("2", "bob", "fresh-b", Some("ref-b"));
+        let store = SessionStore::in_memory(Some(account_a.clone()));
+        let lock = tokio::sync::Mutex::new(());
+        let seen = store.version();
+
+        // Antes de llegar a `refresh_single_flight`, la cuenta ya cambió a B.
+        store.set(Some(account_b.clone()));
+
+        let res = refresh_single_flight(&store, &lock, &account_a, seen, |_cid, _rt| async {
+            panic!("no debe invocar do_refresh si la versión ya cambió");
+        })
+        .await;
+
+        assert!(
+            res.is_err(),
+            "si la cuenta cambió antes del refresco, no debe reintentar con la cuenta B"
+        );
+        assert_eq!(store.get(), Some(account_b));
     }
 
     #[test]
