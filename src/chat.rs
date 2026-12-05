@@ -6,8 +6,8 @@ use chrono::{DateTime, Local};
 use tokio::sync::mpsc;
 use twitch_irc::login::StaticLoginCredentials;
 use twitch_irc::message::{
-    ClearChatAction, FollowersOnlyMode, PrivmsgMessage, ServerMessage, UserNoticeEvent,
-    UserNoticeMessage,
+    ClearChatAction, FollowersOnlyMode, IRCMessage, IRCTags, PrivmsgMessage, ServerMessage,
+    UserNoticeEvent, UserNoticeMessage,
 };
 use twitch_irc::{ClientConfig, SecureTCPTransport, TwitchIRCClient};
 
@@ -221,6 +221,14 @@ pub fn format_notice(notice: &ChatNotice) -> String {
     }
 }
 
+/// Mensaje al que se va a responder en el chat (identificador, autor y texto original).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatLine {
     pub id: String,
@@ -352,6 +360,26 @@ fn new_client(
     Client::new(config)
 }
 
+/// Construye el mensaje IRC `PRIVMSG` saliente (normal, `/me` o respuesta con
+/// `reply-parent-msg-id`) siguiendo exactamente el formato de `twitch-irc`.
+pub(crate) fn build_say_irc(channel: &str, text: &str, reply_to: Option<&str>) -> IRCMessage {
+    let mut tags = IRCTags::new();
+    if let Some(id) = reply_to.filter(|id| !id.is_empty()) {
+        tags.0
+            .insert("reply-parent-msg-id".to_owned(), id.to_owned());
+    }
+    let body = match text.strip_prefix("/me ") {
+        Some(action) => format!("/me {action}"),
+        None => format!(". {text}"),
+    };
+    IRCMessage::new(
+        tags,
+        None,
+        "PRIVMSG".to_owned(),
+        vec![format!("#{channel}"), body],
+    )
+}
+
 async fn run(mut rx: mpsc::UnboundedReceiver<ChatCmd>, on_event: impl Fn(ChatEvent) + Send + Sync) {
     let mut creds: Option<(String, String)> = None;
     let mut channels: HashSet<String> = HashSet::new();
@@ -392,12 +420,8 @@ async fn run(mut rx: mpsc::UnboundedReceiver<ChatCmd>, on_event: impl Fn(ChatEve
                                 });
                                 continue;
                             }
-                            let result = match (reply_to, text.strip_prefix("/me ")) {
-                                (Some(id), _) => client.say_in_reply_to(&(channel.clone(), id), text).await,
-                                (None, Some(action)) => client.me(channel.clone(), action.to_string()).await,
-                                (None, None) => client.say(channel.clone(), text).await,
-                            };
-                            if let Err(err) = result {
+                            let irc = build_say_irc(&channel, &text, reply_to.as_deref());
+                            if let Err(err) = client.send_message(irc).await {
                                 on_event(ChatEvent::Notice {
                                     channel: Some(channel),
                                     text: format!("No se pudo enviar: {err}"),
@@ -1260,6 +1284,57 @@ mod tests {
         assert_eq!(
             other.notice,
             Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()))
+        );
+    }
+
+    #[test]
+    fn build_say_irc_sets_reply_parent_msg_id_tag_and_handles_me() {
+        use twitch_irc::message::AsRawIRC;
+
+        let plain = build_say_irc("canal", "hola", None);
+        assert_eq!(plain.tags.0.get("reply-parent-msg-id"), None);
+        assert_eq!(plain.as_raw_irc(), "PRIVMSG #canal :. hola");
+
+        let action = build_say_irc("canal", "/me saluda", None);
+        assert_eq!(action.tags.0.get("reply-parent-msg-id"), None);
+        assert_eq!(action.as_raw_irc(), "PRIVMSG #canal :/me saluda");
+
+        let reply = build_say_irc("canal", "gracias", Some("msg-42"));
+        assert_eq!(
+            reply.tags.0.get("reply-parent-msg-id").map(String::as_str),
+            Some("msg-42")
+        );
+        assert_eq!(
+            reply.as_raw_irc(),
+            "@reply-parent-msg-id=msg-42 PRIVMSG #canal :. gracias"
+        );
+
+        let reply_me = build_say_irc("canal", "/me aplaude", Some("msg-42"));
+        assert_eq!(
+            reply_me
+                .tags
+                .0
+                .get("reply-parent-msg-id")
+                .map(String::as_str),
+            Some("msg-42")
+        );
+        assert_eq!(
+            reply_me.as_raw_irc(),
+            "@reply-parent-msg-id=msg-42 PRIVMSG #canal :/me aplaude"
+        );
+    }
+
+    #[test]
+    fn privmsg_with_reply_parent_preserves_author_and_original_text() {
+        let raw = "@badge-info=;badges=;color=;display-name=Luis;emotes=;flags=;id=reply-1;mod=0;reply-parent-display-name=Ana;reply-parent-msg-body=hola\\smundo;reply-parent-msg-id=parent-99;reply-parent-user-id=10;reply-parent-user-login=ana;room-id=1;subscriber=0;tmi-sent-ts=1700000000000;turbo=0;user-id=20;user-type= :luis!luis@luis.tmi.twitch.tv PRIVMSG #canal :@Ana qué tal";
+        let irc = twitch_irc::message::IRCMessage::parse(raw).expect("IRC válido");
+        let server = ServerMessage::try_from(irc).expect("ServerMessage válido");
+        let ChatEvent::Line(line) = convert(server).expect("ChatEvent esperado") else {
+            panic!("se esperaba ChatEvent::Line");
+        };
+        assert_eq!(
+            line.reply_to,
+            Some(("Ana".to_string(), "hola mundo".to_string()))
         );
     }
 }

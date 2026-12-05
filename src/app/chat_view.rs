@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Sense};
 use super::chat_store::ChannelChat;
 use super::moderation::{ChatCommand, Moderation, PendingKind, normalize_me, parse_command};
 use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
-use crate::chat::{ChatCmd, ChatLine, ChatNotice, LineKind, Token};
+use crate::chat::{ChatCmd, ChatLine, ChatNotice, LineKind, ReplyTarget, Token};
 use crate::images::{ImageCache, ImgKind};
 
 pub(super) enum LineAction {
@@ -14,6 +14,7 @@ pub(super) enum LineAction {
     OpenChannel(String),
     Unban(String),
     Reply(String, String),
+    ReplyMessage(ReplyTarget),
     Mention(String),
     Delete(String),
     Timeout(String, String, u32),
@@ -180,7 +181,7 @@ impl App {
         self.draw_pending(ui, chat);
 
         // Mensajes, o la tarjeta del usuario elegido en su lugar.
-        let input_h = 64.0 + if chat.reply_to.is_some() { 22.0 } else { 0.0 };
+        let input_h = 64.0 + if chat.reply_to.is_some() { 44.0 } else { 0.0 };
         // Con poco sitio (chat debajo y una confirmación abierta) la lista cede antes que la
         // entrada, que debe seguir visible.
         let list_h = (ui.available_height() - input_h).max(30.0);
@@ -197,13 +198,10 @@ impl App {
 
         // Entrada.
         ui.add_space(4.0);
-        if let Some((_, name)) = chat.reply_to.clone() {
-            ui.horizontal(|ui| {
-                ui.label(widgets::dim(format!("↩ Respondiendo a @{name}")).size(12.0));
-                if ui.small_button("✕").clicked() {
-                    chat.reply_to = None;
-                }
-            });
+        if let Some(target) = chat.reply_to.clone()
+            && draw_reply_banner(ui, &target, chat.picker.open)
+        {
+            chat.reply_to = None;
         }
         let logged = self.logged_in();
         let input_id = egui::Id::unique(("chat_input", chat.login.as_str()));
@@ -302,11 +300,13 @@ impl App {
         } else {
             None
         };
+        let focused_channel = self.tiles.get(self.focused).and_then(|t| t.chat_login());
+        let can_reply = can_reply_to_line(line, focused_channel, tag);
         let frame = egui::Frame::new()
             .fill(bg.unwrap_or(Color32::TRANSPARENT))
             .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(4, margin));
-        frame.show(ui, |ui| {
+        let row_resp = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(sys) = &line.system_text {
                 ui.label(
@@ -331,13 +331,13 @@ impl App {
                     widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
                 }
                 if let Some((who, text)) = &line.reply_to {
-                    ui.label(
-                        widgets::dim(format!(
-                            "↩ @{who}: {}",
-                            text.chars().take(40).collect::<String>()
-                        ))
-                        .size(font - 3.0),
-                    );
+                    let snippet = truncate_reply_preview(text, 40);
+                    let reply_label = if snippet.is_empty() {
+                        format!("↩ @{who}")
+                    } else {
+                        format!("↩ @{who}: {snippet}")
+                    };
+                    ui.label(widgets::dim(reply_label).size(font - 3.0));
                     ui.end_row();
                 }
                 if self.cfg.show_badges {
@@ -367,13 +367,13 @@ impl App {
                 if name.clicked() {
                     action = LineAction::Card(Box::new(UserCard::from_line(line)));
                 }
-                // En el chat combinado sólo se responde a mensajes del canal en el que se escribe.
-                let can_reply = tag.is_none()
-                    || self.tiles.get(self.focused).and_then(|t| t.chat_login())
-                        == Some(line.channel.as_str());
                 name.context_menu(|ui| {
                     if can_reply && ui.button("↩ Responder").clicked() {
-                        action = LineAction::Reply(line.id.clone(), line.display.clone());
+                        action = LineAction::ReplyMessage(ReplyTarget {
+                            id: line.id.clone(),
+                            author: line.display.clone(),
+                            text: line.text.clone(),
+                        });
                         ui.close();
                     }
                     if ui.button("@ Mencionar").clicked() {
@@ -424,6 +424,12 @@ impl App {
                 }
             });
         });
+        if matches!(action, LineAction::None)
+            && let Some(target) =
+                draw_hover_reply_button(ui, row_resp.response.rect, line, can_reply)
+        {
+            action = LineAction::ReplyMessage(target);
+        }
         action
     }
 
@@ -433,7 +439,11 @@ impl App {
             LineAction::Card(card) => self.open_user_card(chat, *card),
             LineAction::OpenChannel(login) => self.navigate(super::Page::Channel(login)),
             LineAction::Unban(login) => self.moderate(chat, Moderation::Unban(login)),
-            LineAction::Reply(id, name) => chat.reply_to = Some((id, name)),
+            LineAction::Reply(id, name) => {
+                let target = resolve_reply_from_chat(chat, id, name);
+                set_reply_target(chat, target);
+            }
+            LineAction::ReplyMessage(target) => set_reply_target(chat, target),
             LineAction::Mention(name) => {
                 if !chat.input.is_empty() && !chat.input.ends_with(' ') {
                     chat.input.push(' ');
@@ -531,53 +541,18 @@ impl App {
                 }
             }
         }
-        let reply = chat.reply_to.take();
-        let _ = self.chat_tx.send(ChatCmd::Say {
-            channel: chat.login.clone(),
-            text: text.clone(),
-            reply_to: reply.as_ref().map(|(id, _)| id.clone()),
-        });
+        let session = self.session().map(|s| (s.user_id, s.login));
+        let (cmd, own_line) = prepare_outgoing_chat(
+            chat,
+            text,
+            session
+                .as_ref()
+                .map(|(uid, login)| (uid.as_str(), login.as_str())),
+            &self.global_emotes,
+        );
+        let _ = self.chat_tx.send(cmd);
         // Twitch no reenvía nuestros propios mensajes: se añaden localmente.
-        if let Some(s) = self.session() {
-            let (is_action, body) = match text.strip_prefix("/me ") {
-                Some(b) => (true, b.to_string()),
-                None => (false, text),
-            };
-            let (twitch_emotes, tokens) = tokenize_own_message(
-                &body,
-                &chat.twitch_emotes,
-                &chat.emotes,
-                &self.global_emotes,
-            );
-            let line = ChatLine {
-                id: format!(
-                    "own-{}",
-                    chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-                ),
-                channel: chat.login.clone(),
-                user_id: s.user_id.clone(),
-                login: s.login.clone(),
-                display: s.login.clone(),
-                color: None,
-                badges: Vec::new(),
-                text: body,
-                twitch_emotes,
-                kind: if is_action {
-                    LineKind::Action
-                } else {
-                    LineKind::Normal
-                },
-                system_text: None,
-                notice: None,
-                time: chrono::Local::now(),
-                reply_to: reply.map(|(_, name)| (name, String::new())),
-                bits: None,
-                tokens,
-                deleted: false,
-                mention: false,
-                highlight: false,
-                historical: false,
-            };
+        if let Some(line) = own_line {
             chat.push_chat_line(line);
         }
     }
@@ -680,6 +655,194 @@ impl App {
             self.save_clip(i, Some(t));
         }
     }
+}
+
+/// Regla única que decide si se puede responder a `line` (menú contextual y botón al pasar
+/// el ratón): excluye tarjetas de aviso/sistema, mensajes borrados, mensajes sin id y, en el
+/// chat combinado, los mensajes de otros canales distintos al enfocado.
+fn can_reply_to_line(line: &ChatLine, focused_channel: Option<&str>, tag: Option<&str>) -> bool {
+    if line.kind == LineKind::System || line.notice.is_some() || line.deleted || line.id.is_empty()
+    {
+        return false;
+    }
+    tag.is_none() || focused_channel == Some(line.channel.as_str())
+}
+
+/// Colapsa saltos de línea/espacios repetidos en una sola línea y recorta con «…» si supera
+/// `max_chars` caracteres.
+fn truncate_reply_preview(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut cut: String = collapsed.chars().take(keep).collect();
+    let trimmed = cut.trim_end().len();
+    cut.truncate(trimmed);
+    cut.push('…');
+    cut
+}
+
+fn hover_reply_button_rect(row_rect: egui::Rect) -> egui::Rect {
+    let size = egui::vec2(24.0, 20.0);
+    let x = (row_rect.right() - size.x - 3.0).max(row_rect.left());
+    let y = row_rect.top() + ((row_rect.height() - size.y).max(0.0) * 0.5).min(4.0);
+    egui::Rect::from_min_size(egui::pos2(x, y), size)
+}
+
+/// Muestra el botón «↩» a la derecha únicamente en la fila bajo el ratón (sin desplazar el
+/// texto de la línea). Devuelve el objetivo de respuesta si se pulsa.
+fn draw_hover_reply_button(
+    ui: &mut egui::Ui,
+    row_rect: egui::Rect,
+    line: &ChatLine,
+    can_reply: bool,
+) -> Option<ReplyTarget> {
+    if !can_reply || !ui.rect_contains_pointer(row_rect) {
+        return None;
+    }
+    let btn_rect = hover_reply_button_rect(row_rect);
+    let button = egui::Button::new(RichText::new("↩").size(12.0).color(style::TEXT))
+        .fill(style::panel_hi())
+        .stroke(egui::Stroke::new(1.0, style::border()))
+        .corner_radius(4);
+    let clicked = ui
+        .push_id(("hover_reply", line.id.as_str()), |ui| {
+            ui.put(btn_rect, button)
+                .on_hover_text("Responder")
+                .clicked()
+        })
+        .inner;
+    clicked.then(|| ReplyTarget {
+        id: line.id.clone(),
+        author: line.display.clone(),
+        text: line.text.clone(),
+    })
+}
+
+/// Aviso de respuesta encima del campo de entrada: «Respuesta a @nombre:», una línea con el
+/// texto original recortado con «…» y cancelación con ✕ o Esc. Devuelve `true` si se cancela.
+fn draw_reply_banner(ui: &mut egui::Ui, target: &ReplyTarget, picker_open: bool) -> bool {
+    let mut cancelled = !picker_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let frame = egui::Frame::new()
+        .fill(style::panel_hi())
+        .stroke(egui::Stroke::new(1.0, style::border()))
+        .corner_radius(4)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 6,
+            top: 4,
+            bottom: 4,
+        });
+    let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Respuesta a @{}:", target.author))
+                    .size(11.5)
+                    .family(style::bold())
+                    .color(style::accent_soft()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Cancelar respuesta (Esc)")
+                    .clicked()
+                {
+                    cancelled = true;
+                }
+            });
+        });
+        let preview = truncate_reply_preview(&target.text, 90);
+        if !preview.is_empty() {
+            ui.add(egui::Label::new(widgets::dim(preview).size(11.5)).truncate());
+        }
+    });
+    let rect = resp.response.rect;
+    let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 2.5, rect.max.y));
+    ui.painter().rect_filled(
+        bar,
+        egui::CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        },
+        style::accent(),
+    );
+    cancelled
+}
+
+fn set_reply_target(chat: &mut ChannelChat, target: ReplyTarget) {
+    chat.reply_to = Some(target);
+}
+
+fn resolve_reply_from_chat(chat: &ChannelChat, id: String, author: String) -> ReplyTarget {
+    let text = chat
+        .lines
+        .iter()
+        .rev()
+        .find(|l| l.id == id)
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    ReplyTarget { id, author, text }
+}
+
+/// Prepara la orden IRC y la línea local propia al enviar un mensaje, consumiendo `chat.reply_to`
+/// y conservando tanto el id para `reply-parent-msg-id` como el texto original respondido.
+fn prepare_outgoing_chat(
+    chat: &mut ChannelChat,
+    text: String,
+    session: Option<(&str, &str)>,
+    global_emotes: &crate::emotes::EmoteMap,
+) -> (ChatCmd, Option<ChatLine>) {
+    let reply = chat.reply_to.take();
+    let cmd = ChatCmd::Say {
+        channel: chat.login.clone(),
+        text: text.clone(),
+        reply_to: reply.as_ref().map(|r| r.id.clone()),
+    };
+    let own_line = session.map(|(user_id, login)| {
+        let (is_action, body) = match text.strip_prefix("/me ") {
+            Some(b) => (true, b.to_string()),
+            None => (false, text),
+        };
+        let (twitch_emotes, tokens) =
+            tokenize_own_message(&body, &chat.twitch_emotes, &chat.emotes, global_emotes);
+        ChatLine {
+            id: format!(
+                "own-{}",
+                chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+            ),
+            channel: chat.login.clone(),
+            user_id: user_id.to_string(),
+            login: login.to_string(),
+            display: login.to_string(),
+            color: None,
+            badges: Vec::new(),
+            text: body,
+            twitch_emotes,
+            kind: if is_action {
+                LineKind::Action
+            } else {
+                LineKind::Normal
+            },
+            system_text: None,
+            notice: None,
+            time: chrono::Local::now(),
+            reply_to: reply.map(|r| (r.author, r.text)),
+            bits: None,
+            tokens,
+            deleted: false,
+            mention: false,
+            highlight: false,
+            historical: false,
+        }
+    });
+    (cmd, own_line)
 }
 
 /// Aspecto visual de una tarjeta de aviso de Twitch (icono y color de acento).
@@ -1590,5 +1753,315 @@ mod tests {
             texts.iter().any(|t| t == "Sorteo en 5 minutos"),
             "texto del anuncio: {texts:?}"
         );
+    }
+
+    #[test]
+    fn can_reply_to_line_excludes_notices_deleted_and_other_combined_channels() {
+        let mut line = super::super::chat_store::make_system_line("mi_canal", "");
+        line.id = "msg-1".into();
+        line.kind = LineKind::Normal;
+        line.system_text = None;
+
+        assert!(can_reply_to_line(&line, Some("mi_canal"), None));
+        assert!(can_reply_to_line(&line, Some("mi_canal"), Some("mi_canal")));
+        let mut other_channel = line.clone();
+        other_channel.channel = "otro".into();
+        assert!(!can_reply_to_line(
+            &other_channel,
+            Some("mi_canal"),
+            Some("otro")
+        ));
+
+        let mut deleted = line.clone();
+        deleted.deleted = true;
+        assert!(!can_reply_to_line(&deleted, Some("mi_canal"), None));
+
+        let mut no_id = line.clone();
+        no_id.id.clear();
+        assert!(!can_reply_to_line(&no_id, Some("mi_canal"), None));
+
+        let mut system = line.clone();
+        system.kind = LineKind::System;
+        assert!(!can_reply_to_line(&system, Some("mi_canal"), None));
+
+        let mut notice_line = line.clone();
+        notice_line.notice = Some(ChatNotice::Raid { viewers: 10 });
+        assert!(!can_reply_to_line(&notice_line, Some("mi_canal"), None));
+    }
+
+    #[test]
+    fn truncate_reply_preview_collapses_newlines_and_adds_ellipsis() {
+        assert_eq!(truncate_reply_preview("hola mundo", 40), "hola mundo");
+        assert_eq!(
+            truncate_reply_preview("hola\nmundo\r\n  extra   espacios", 40),
+            "hola mundo extra espacios"
+        );
+        let cut = truncate_reply_preview("este es un mensaje bastante largo para una línea", 20);
+        assert!(cut.ends_with('…'), "debe terminar en …: {cut:?}");
+        assert!(cut.chars().count() <= 20, "longitud excesiva: {cut:?}");
+    }
+
+    #[test]
+    fn reply_hover_button_only_shows_on_hovered_eligible_row_and_triggers_reply() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut line_a = super::super::chat_store::make_system_line("canal", "");
+        line_a.id = "id-a".into();
+        line_a.display = "Ana".into();
+        line_a.text = "primer mensaje".into();
+        line_a.kind = LineKind::Normal;
+        line_a.system_text = None;
+
+        let mut line_b = line_a.clone();
+        line_b.id = "id-b".into();
+        line_b.display = "Luis".into();
+        line_b.text = "segundo mensaje".into();
+
+        // Fotograma 1: sin puntero encima, no aparece el botón ↩.
+        let mut rect_a = egui::Rect::NOTHING;
+        let mut rect_b = egui::Rect::NOTHING;
+        let mut out_idle = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r1 = ui.allocate_rect(
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(260.0, 24.0)),
+                Sense::hover(),
+            );
+            rect_a = r1.rect;
+            let _ = draw_hover_reply_button(ui, rect_a, &line_a, true);
+
+            let r2 = ui.allocate_rect(
+                egui::Rect::from_min_size(egui::pos2(0.0, 28.0), egui::vec2(260.0, 24.0)),
+                Sense::hover(),
+            );
+            rect_b = r2.rect;
+            let _ = draw_hover_reply_button(ui, rect_b, &line_b, true);
+        });
+        out_idle.textures_delta.clear();
+        let reply_glyphs = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::Pos2> {
+            shapes
+                .iter()
+                .filter_map(|clipped| {
+                    if let egui::Shape::Text(ts) = &clipped.shape
+                        && ts.galley.job.text == "↩"
+                    {
+                        Some(ts.pos)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        assert!(
+            reply_glyphs(&out_idle.shapes).is_empty(),
+            "sin hover no debe pintarse ningún botón ↩"
+        );
+
+        // Fotograma 2: puntero sobre la fila A → ↩ sólo aparece dentro de la fila A.
+        let mut hover_input = egui::RawInput::default();
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect_a.center()));
+        let mut out_hover = ctx.run_ui(hover_input, |ui| {
+            let _ = draw_hover_reply_button(ui, rect_a, &line_a, true);
+            let _ = draw_hover_reply_button(ui, rect_b, &line_b, true);
+            // Aunque el puntero esté encima de rect_a, si can_reply es false no se dibuja.
+            let _ = draw_hover_reply_button(ui, rect_a, &line_a, false);
+        });
+        out_hover.textures_delta.clear();
+        let positions = reply_glyphs(&out_hover.shapes);
+        assert_eq!(
+            positions.len(),
+            1,
+            "sólo debe pintarse un botón ↩: {positions:?}"
+        );
+        assert!(
+            rect_a.contains(positions[0]),
+            "el botón debe quedar dentro de la fila A ({rect_a:?}), no en {:?}",
+            positions[0]
+        );
+
+        // Fotograma 3: clic en el botón ↩ de la fila A → devuelve ReplyMessage con texto original.
+        let btn_center = hover_reply_button_rect(rect_a).center();
+        let mut click_input = egui::RawInput::default();
+        click_input
+            .events
+            .push(egui::Event::PointerMoved(btn_center));
+        click_input.events.push(egui::Event::PointerButton {
+            pos: btn_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_input.events.push(egui::Event::PointerButton {
+            pos: btn_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut triggered = None;
+        let mut out_click = ctx.run_ui(click_input, |ui| {
+            triggered = draw_hover_reply_button(ui, rect_a, &line_a, true);
+        });
+        out_click.textures_delta.clear();
+        assert_eq!(
+            triggered,
+            Some(crate::chat::ReplyTarget {
+                id: "id-a".into(),
+                author: "Ana".into(),
+                text: "primer mensaje".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn reply_banner_shows_author_and_truncated_text_and_cancels_on_escape() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let target = crate::chat::ReplyTarget {
+            id: "m1".into(),
+            author: "Ana".into(),
+            text: "Este es un mensaje original suficientemente largo como para que deba recortarse con puntos suspensivos en el aviso de respuesta".into(),
+        };
+
+        let mut cancelled = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cancelled = draw_reply_banner(ui, &target, false);
+        });
+        out.textures_delta.clear();
+        assert!(!cancelled);
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    Some(ts.galley.job.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Respuesta a @Ana:"),
+            "debe mostrar 'Respuesta a @Ana:': {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Este es un mensaje") && t.ends_with('…')),
+            "debe mostrar el mensaje original en una línea cortado con …: {texts:?}"
+        );
+
+        // Pulsar Escape cancela la respuesta.
+        let mut esc_input = egui::RawInput::default();
+        esc_input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out_esc = ctx.run_ui(esc_input, |ui| {
+            cancelled = draw_reply_banner(ui, &target, false);
+        });
+        out_esc.textures_delta.clear();
+        assert!(cancelled, "Escape debe cancelar la respuesta");
+
+        // Pulsar el botón ✕ también cancela la respuesta.
+        let x_pos = out
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape
+                    && ts.galley.job.text == "✕"
+                {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("botón ✕ en el aviso de respuesta");
+        let mut click_x = egui::RawInput::default();
+        click_x.events.push(egui::Event::PointerMoved(x_pos));
+        click_x.events.push(egui::Event::PointerButton {
+            pos: x_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_x.events.push(egui::Event::PointerButton {
+            pos: x_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out_x = ctx.run_ui(click_x, |ui| {
+            cancelled = draw_reply_banner(ui, &target, false);
+        });
+        out_x.textures_delta.clear();
+        assert!(cancelled, "el botón ✕ debe cancelar la respuesta");
+    }
+
+    #[test]
+    fn own_reply_preserves_original_text_in_state_cmd_and_inserted_line() {
+        let mut chat = super::super::chat_store::ChannelChat::new("canal", 1.0);
+        let mut orig = super::super::chat_store::make_system_line("canal", "");
+        orig.id = "parent-77".into();
+        orig.display = "Ana".into();
+        orig.text = "¿A qué hora empieza el torneo?".into();
+        orig.kind = LineKind::Normal;
+        orig.system_text = None;
+        chat.lines.push_back(orig);
+
+        // 1) Estado de respuesta vía ReplyMessage conserva el texto original.
+        set_reply_target(
+            &mut chat,
+            crate::chat::ReplyTarget {
+                id: "parent-77".into(),
+                author: "Ana".into(),
+                text: "¿A qué hora empieza el torneo?".into(),
+            },
+        );
+        assert_eq!(
+            chat.reply_to,
+            Some(crate::chat::ReplyTarget {
+                id: "parent-77".into(),
+                author: "Ana".into(),
+                text: "¿A qué hora empieza el torneo?".into(),
+            })
+        );
+
+        // 2) Enviar genera ChatCmd::Say con reply_to = Some("parent-77") y línea propia con texto original.
+        let empty = crate::emotes::EmoteMap::new();
+        let (cmd, own_line) = prepare_outgoing_chat(
+            &mut chat,
+            "A las 20:00".into(),
+            Some(("u-1", "mi_usuario")),
+            &empty,
+        );
+        let own_line = own_line.expect("con sesión debe crearse la línea propia");
+        assert!(chat.reply_to.is_none(), "tras enviar se limpia reply_to");
+        match cmd {
+            ChatCmd::Say {
+                channel,
+                text,
+                reply_to,
+            } => {
+                assert_eq!(channel, "canal");
+                assert_eq!(text, "A las 20:00");
+                assert_eq!(reply_to.as_deref(), Some("parent-77"));
+            }
+            other => panic!("se esperaba ChatCmd::Say, recibido {other:?}"),
+        }
+        assert_eq!(
+            own_line.reply_to,
+            Some(("Ana".into(), "¿A qué hora empieza el torneo?".into()))
+        );
+
+        // 3) Ruta heredada (user_card) con sólo (id, author) también recupera el texto original de chat.lines.
+        let resolved = resolve_reply_from_chat(&chat, "parent-77".into(), "Ana".into());
+        assert_eq!(resolved.text, "¿A qué hora empieza el torneo?");
     }
 }

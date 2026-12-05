@@ -36,7 +36,7 @@ pub struct ChannelChat {
     pub detector: crate::moments::MomentDetector,
     pub joined_at: Instant,
     pub input: String,
-    pub reply_to: Option<(String, String)>,
+    pub reply_to: Option<chat::ReplyTarget>,
     pub user_card: Option<UserCard>,
     pub tab: ChatTab,
     pub chatters: VecDeque<String>,
