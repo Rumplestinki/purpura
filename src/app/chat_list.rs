@@ -458,11 +458,29 @@ fn draw_paused_banner(
     new_count: usize,
 ) -> egui::Response {
     let label = paused_button_label(new_count);
-    let pos = egui::pos2(rect.center().x - 80.0, rect.bottom() - 20.0);
+    let pos = egui::pos2(rect.center().x, rect.bottom() - 8.0);
     egui::Area::new(egui::Id::unique(("chat_paused", login)))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(pos)
+        .constrain_to(rect)
+        .fade_in(false)
         .show(ctx, |ui| ui.add(widgets::accent_button(&label)))
         .inner
+}
+
+/// Pide al `ScrollArea` saltar al fondo con coordenadas finitas (en egui 0.38 un desplazamiento
+/// gigante como `f32::MAX / 4.0` desborda el resorte elástico en `inf`/`NaN` y acaba en `0.0`).
+fn scroll_to_bottom(ui: &egui::Ui) {
+    let r = ui.min_rect();
+    let bottom = r.bottom();
+    ui.scroll_to_rect(
+        egui::Rect::from_min_max(
+            egui::pos2(r.left(), bottom),
+            egui::pos2(r.left(), bottom + 1000.0),
+        ),
+        Some(egui::Align::BOTTOM),
+    );
 }
 
 struct ChatScrollPlan {
@@ -559,7 +577,13 @@ fn run_chat_scroll_plan(
         .id_salt(scroll_salt)
         .max_height(list_h);
     if jump {
-        area = area.vertical_scroll_offset(f32::MAX / 4.0);
+        let scroll_id = ui.make_persistent_id(egui::IdSalt::new(scroll_salt));
+        if let Some(prev) = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+            && prev.overscroll().y != 0.0
+        {
+            area = area.vertical_scroll_offset(prev.clamped_offset().y);
+        }
+        area = area.animated(false);
     } else if let Some(offset_y) = plan.compensated_offset {
         area = area.vertical_scroll_offset(offset_y);
     }
@@ -569,10 +593,13 @@ fn run_chat_scroll_plan(
         .stick_to_bottom(true)
         .show(ui, |ui| {
             render_rows(ui, chat, others, slice, &mut heights);
+            if jump {
+                scroll_to_bottom(ui);
+            }
         });
     let current_offset = out.state.clamped_offset().y;
     let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
-    let scrolled_up = current_offset < max_offset - PAUSED_SCROLL_MARGIN;
+    let scrolled_up = !jump && current_offset < max_offset - PAUSED_SCROLL_MARGIN;
 
     if let Some(mut pv) = plan.pause_view {
         pv.update_heights(&plan.paused_resolved, &heights);
@@ -588,6 +615,8 @@ fn run_chat_scroll_plan(
             Some((out.inner_rect, new_count))
         } else {
             clear_pause(chat, others);
+            chat.jump_bottom = true;
+            ui.ctx().request_repaint();
             None
         }
     } else if scrolled_up {
@@ -1335,6 +1364,546 @@ mod tests {
         assert!(
             (y2 - y0).abs() <= 0.5,
             "m-220 saltó tras descartar filas antiguas: y0={y0}, y2={y2}"
+        );
+    }
+
+    #[test]
+    fn clicking_jump_bottom_button_resumes_at_latest_message_and_trims_buffer() {
+        let ctx = egui::Context::default();
+        let mut chat = ChannelChat::new("canal", 1.0);
+        let mut cache = CombinedLinesCache::default();
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        for n in 0..200 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+
+        #[derive(Default)]
+        struct FrameInfo {
+            paused_rect: Option<egui::Rect>,
+            new_count: usize,
+            btn_rect: Option<egui::Rect>,
+            clicked: bool,
+            last_rendered: Option<String>,
+            scroll_offset: f32,
+            max_offset: f32,
+        }
+
+        let step = |chat: &mut ChannelChat,
+                    cache: &mut CombinedLinesCache,
+                    time: f64,
+                    events: Vec<egui::Event>|
+         -> FrameInfo {
+            let mut info = FrameInfo::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(420.0, 320.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let jump = std::mem::take(&mut chat.jump_bottom);
+                    let paused = chat_scroll_view(
+                        ui,
+                        chat,
+                        &mut [],
+                        cache,
+                        &filter,
+                        200.0,
+                        jump,
+                        |ui, chat, others, slice, heights| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &(src, idx) in slice {
+                                let y0 = ui.cursor().top();
+                                if let Some(l) = line_at(chat, others, src, idx) {
+                                    ui.label(&l.text);
+                                    info.last_rendered = Some(l.text.clone());
+                                }
+                                heights.push((ui.cursor().top() - y0).max(0.0));
+                            }
+                        },
+                    );
+                    let id = ui.make_persistent_id(egui::IdSalt::new((
+                        "chat_scroll",
+                        chat.login.as_str(),
+                        false,
+                    )));
+                    if let Some(st) = egui::scroll_area::State::load(ui.ctx(), id) {
+                        info.scroll_offset = st.clamped_offset().y;
+                    }
+                    if let Some((r, new_count)) = paused {
+                        info.paused_rect = Some(r);
+                        info.new_count = new_count;
+                        let btn = draw_paused_banner(ui.ctx(), r, &chat.login, new_count);
+                        info.btn_rect = Some(btn.rect);
+                        if btn.clicked() {
+                            info.clicked = true;
+                            chat.jump_bottom = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    info.max_offset = info.scroll_offset;
+                });
+            });
+            out.textures_delta.clear();
+            info
+        };
+
+        // Estabilizar al final.
+        for i in 0..4 {
+            step(&mut chat, &mut cache, i as f64 * 0.05, vec![]);
+        }
+        // Subir para pausar.
+        let center = egui::pos2(150.0, 100.0);
+        step(
+            &mut chat,
+            &mut cache,
+            0.25,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        step(
+            &mut chat,
+            &mut cache,
+            0.30,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 500.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut s = FrameInfo::default();
+        for i in 1..=10 {
+            s = step(&mut chat, &mut cache, 0.30 + i as f64 * 0.05, vec![]);
+        }
+        assert!(s.paused_rect.is_some(), "debe estar pausado tras subir");
+
+        // Acumular 1600 mensajes nuevos (supera MAX_CHAT_LINES = 1500, dentro de 2 * MAX_CHAT_LINES).
+        for n in 200..1800 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        assert_eq!(chat.lines.len(), 1800);
+        // Dos fotogramas para que el área del botón conozca su tamaño final con el nuevo texto.
+        step(&mut chat, &mut cache, 0.90, vec![]);
+        s = step(&mut chat, &mut cache, 0.95, vec![]);
+        assert_eq!(s.new_count, 1600);
+        let paused_rect = s.paused_rect.expect("zona pausada");
+        let btn_rect = s.btn_rect.expect("rect del botón");
+        assert!(
+            btn_rect.bottom() <= paused_rect.bottom() + 0.5,
+            "el botón ({btn_rect:?}) no debe salirse por debajo de la lista ({paused_rect:?})"
+        );
+
+        // Pulsar «ir al final».
+        let click_pos = btn_rect.center();
+        step(
+            &mut chat,
+            &mut cache,
+            1.00,
+            vec![egui::Event::PointerMoved(click_pos)],
+        );
+        step(
+            &mut chat,
+            &mut cache,
+            1.05,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let release = step(
+            &mut chat,
+            &mut cache,
+            1.10,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(release.clicked, "el clic en «ir al final» debe registrarse");
+
+        for k in 0..4 {
+            s = step(&mut chat, &mut cache, 1.15 + k as f64 * 0.05, vec![]);
+        }
+        assert!(
+            s.paused_rect.is_none(),
+            "tras pulsar «ir al final» no debe seguir en pausa"
+        );
+        assert!(!chat.paused);
+        assert_eq!(
+            chat.lines.len(),
+            super::super::chat_store::MAX_CHAT_LINES,
+            "al reanudar debe recortar al tope normal MAX_CHAT_LINES"
+        );
+        assert_eq!(s.last_rendered.as_deref(), Some("m-1799"));
+        assert!(
+            s.scroll_offset > 100.0,
+            "debe estar al final, no arriba en 0.0 (offset={})",
+            s.scroll_offset
+        );
+
+        // Siguen llegando mensajes: stick_to_bottom debe seguir pegado al fondo.
+        for n in 1800..1810 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        for k in 0..3 {
+            s = step(&mut chat, &mut cache, 1.40 + k as f64 * 0.05, vec![]);
+        }
+        assert!(
+            s.paused_rect.is_none(),
+            "stick_to_bottom debe seguir activo tras reanudar"
+        );
+        assert_eq!(s.last_rendered.as_deref(), Some("m-1809"));
+    }
+
+    #[test]
+    fn scrolling_manually_to_bottom_resumes_synchronizes_and_trims_buffer() {
+        let ctx = egui::Context::default();
+        let mut chat = ChannelChat::new("canal", 1.0);
+        let mut cache = CombinedLinesCache::default();
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        for n in 0..200 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+
+        let step = |chat: &mut ChannelChat,
+                    cache: &mut CombinedLinesCache,
+                    time: f64,
+                    events: Vec<egui::Event>|
+         -> (Option<(egui::Rect, usize)>, Option<String>) {
+            let mut paused = None;
+            let mut last_rendered = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let jump = std::mem::take(&mut chat.jump_bottom);
+                    paused = chat_scroll_view(
+                        ui,
+                        chat,
+                        &mut [],
+                        cache,
+                        &filter,
+                        200.0,
+                        jump,
+                        |ui, chat, others, slice, heights| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &(src, idx) in slice {
+                                let y0 = ui.cursor().top();
+                                if let Some(l) = line_at(chat, others, src, idx) {
+                                    ui.label(&l.text);
+                                    last_rendered = Some(l.text.clone());
+                                }
+                                heights.push((ui.cursor().top() - y0).max(0.0));
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (paused, last_rendered)
+        };
+
+        for i in 0..4 {
+            step(&mut chat, &mut cache, i as f64 * 0.05, vec![]);
+        }
+        let center = egui::pos2(150.0, 100.0);
+        step(
+            &mut chat,
+            &mut cache,
+            0.25,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        // Subir para pausar.
+        step(
+            &mut chat,
+            &mut cache,
+            0.30,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step(&mut chat, &mut cache, 0.30 + i as f64 * 0.05, vec![]);
+        }
+
+        // Acumular mensajes más largos (varias líneas) para que el contenido al sincronizar sea más alto.
+        for n in 200..1800 {
+            chat.push_chat_line(line(
+                "ana",
+                &format!("m-{n} texto largo acumulado mientras el chat estaba pausado en directo"),
+                false,
+            ));
+        }
+        assert_eq!(chat.lines.len(), 1800);
+        let (paused, _) = step(&mut chat, &mut cache, 0.90, vec![]);
+        assert_eq!(paused.map(|(_, c)| c), Some(1600));
+
+        // Bajar a mano con la rueda hasta el fondo.
+        step(
+            &mut chat,
+            &mut cache,
+            0.95,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -600.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut paused_after = None;
+        let mut last = None;
+        for i in 1..=12 {
+            let (p, l) = step(&mut chat, &mut cache, 0.95 + i as f64 * 0.05, vec![]);
+            paused_after = p;
+            last = l;
+        }
+        assert!(
+            paused_after.is_none(),
+            "bajar a mano hasta el final debe reanudar sin quedarse atascado en pausa"
+        );
+        assert!(!chat.paused);
+        assert_eq!(chat.lines.len(), super::super::chat_store::MAX_CHAT_LINES);
+        assert!(
+            last.as_deref().is_some_and(|t| t.starts_with("m-1799")),
+            "debe mostrar el último mensaje acumulado, obtuvo {last:?}"
+        );
+
+        // Siguen llegando mensajes: stick_to_bottom debe seguir pegado al fondo.
+        for n in 1800..1810 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        for i in 0..3 {
+            let (p, l) = step(&mut chat, &mut cache, 1.65 + i as f64 * 0.05, vec![]);
+            paused_after = p;
+            last = l;
+        }
+        assert!(
+            paused_after.is_none(),
+            "stick_to_bottom debe reactivarse al bajar a mano"
+        );
+        assert_eq!(last.as_deref(), Some("m-1809"));
+    }
+
+    #[test]
+    fn clicking_jump_bottom_in_combined_chat_resumes_and_trims_all_channels() {
+        let ctx = egui::Context::default();
+        let mut chat_a = ChannelChat::new("canal_a", 1.0);
+        let mut others = vec![ChannelChat::new("canal_b", 1.0)];
+        let mut cache = CombinedLinesCache::default();
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        let base = chrono::Local::now();
+        for n in 0..100 {
+            let mut la = line("ana", &format!("a-{n}"), false);
+            la.time = base + chrono::Duration::milliseconds((n * 2) as i64);
+            chat_a.push_chat_line(la);
+            let mut lb = line("luis", &format!("b-{n}"), false);
+            lb.time = base + chrono::Duration::milliseconds((n * 2 + 1) as i64);
+            others[0].push_chat_line(lb);
+        }
+
+        let step = |chat: &mut ChannelChat,
+                    others: &mut [ChannelChat],
+                    cache: &mut CombinedLinesCache,
+                    time: f64,
+                    events: Vec<egui::Event>|
+         -> (Option<(egui::Rect, usize)>, Option<egui::Rect>, bool) {
+            let mut paused = None;
+            let mut btn_rect = None;
+            let mut clicked = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(420.0, 320.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let jump = std::mem::take(&mut chat.jump_bottom);
+                    paused = chat_scroll_view(
+                        ui,
+                        chat,
+                        others,
+                        cache,
+                        &filter,
+                        200.0,
+                        jump,
+                        |ui, chat, others, slice, heights| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &(src, idx) in slice {
+                                let y0 = ui.cursor().top();
+                                if let Some(l) = line_at(chat, others, src, idx) {
+                                    ui.label(&l.text);
+                                }
+                                heights.push((ui.cursor().top() - y0).max(0.0));
+                            }
+                        },
+                    );
+                    if let Some((r, new_count)) = paused {
+                        let btn = draw_paused_banner(ui.ctx(), r, &chat.login, new_count);
+                        btn_rect = Some(btn.rect);
+                        if btn.clicked() {
+                            clicked = true;
+                            chat.jump_bottom = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            (paused, btn_rect, clicked)
+        };
+
+        for i in 0..4 {
+            step(
+                &mut chat_a,
+                &mut others,
+                &mut cache,
+                i as f64 * 0.05,
+                vec![],
+            );
+        }
+        let center = egui::pos2(150.0, 100.0);
+        step(
+            &mut chat_a,
+            &mut others,
+            &mut cache,
+            0.25,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        step(
+            &mut chat_a,
+            &mut others,
+            &mut cache,
+            0.30,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 500.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step(
+                &mut chat_a,
+                &mut others,
+                &mut cache,
+                0.30 + i as f64 * 0.05,
+                vec![],
+            );
+        }
+        assert!(chat_a.paused && others[0].paused);
+
+        for n in 100..1700 {
+            let mut la = line("ana", &format!("a-{n}"), false);
+            la.time = base + chrono::Duration::milliseconds((n * 2) as i64);
+            chat_a.push_chat_line(la);
+            let mut lb = line("luis", &format!("b-{n}"), false);
+            lb.time = base + chrono::Duration::milliseconds((n * 2 + 1) as i64);
+            others[0].push_chat_line(lb);
+        }
+        assert_eq!(chat_a.lines.len(), 1700);
+        assert_eq!(others[0].lines.len(), 1700);
+        let (_, btn_rect, _) = step(&mut chat_a, &mut others, &mut cache, 0.90, vec![]);
+        let (paused, btn_rect2, _) = step(&mut chat_a, &mut others, &mut cache, 0.95, vec![]);
+        assert_eq!(paused.map(|(_, c)| c), Some(3200));
+        let click_pos = btn_rect2.or(btn_rect).expect("rect del botón").center();
+
+        step(
+            &mut chat_a,
+            &mut others,
+            &mut cache,
+            1.00,
+            vec![egui::Event::PointerMoved(click_pos)],
+        );
+        step(
+            &mut chat_a,
+            &mut others,
+            &mut cache,
+            1.05,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, _, clicked) = step(
+            &mut chat_a,
+            &mut others,
+            &mut cache,
+            1.10,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(clicked);
+
+        let mut last_paused = None;
+        for k in 0..4 {
+            let (p, _, _) = step(
+                &mut chat_a,
+                &mut others,
+                &mut cache,
+                1.15 + k as f64 * 0.05,
+                vec![],
+            );
+            last_paused = p;
+        }
+        assert!(last_paused.is_none());
+        assert!(!chat_a.paused && !others[0].paused);
+        assert_eq!(chat_a.lines.len(), super::super::chat_store::MAX_CHAT_LINES);
+        assert_eq!(
+            others[0].lines.len(),
+            super::super::chat_store::MAX_CHAT_LINES
         );
     }
 }
