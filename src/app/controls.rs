@@ -19,9 +19,6 @@ const QUALITY_MENU_ANIM_SECS: f32 = 0.12;
 const QUALITY_MENU_W: f32 = 220.0;
 /// Alto máximo de la lista desplazable del menú de calidad (puntos).
 const QUALITY_MENU_MAX_H: f32 = 300.0;
-/// Aviso al pie del menú de calidad cuando ni HEVC (`h265`) ni `av1` están activos.
-const HEVC_HINT_TEXT: &str =
-    "¿Buscas 1440p? Activa HEVC en Ajustes → Reproducción → Códecs de vídeo.";
 /// Velocidades de los vídeos y clips (se recorren con cada clic).
 pub const SPEEDS: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -210,7 +207,6 @@ impl App {
                     qualities: &qualities,
                     others: others.as_deref(),
                     open: show_quality,
-                    show_hevc_hint: needs_hevc_hint(&self.cfg.codecs),
                 };
                 right_group(ui, &bar, menu, &mut act);
             });
@@ -361,7 +357,6 @@ struct QualityMenuData<'a> {
     qualities: &'a [String],
     others: Option<&'a str>,
     open: bool,
-    show_hevc_hint: bool,
 }
 
 /// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
@@ -455,7 +450,6 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
         menu.qualities,
         &bar.quality,
         menu.others,
-        menu.show_hevc_hint,
         menu.open,
         style::motion_enabled(),
     );
@@ -481,14 +475,6 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
             }
             QualityMenuAction::SetSecondary(q) => {
                 act.push(Box::new(move |a| a.set_secondary_quality(q)));
-            }
-            QualityMenuAction::OpenSettings => {
-                act.push(Box::new(|a| {
-                    if a.fullscreen {
-                        a.toggle_fullscreen(&a.bridge.ctx.clone());
-                    }
-                    a.navigate(Page::Settings);
-                }));
             }
         }
     }
@@ -546,47 +532,6 @@ fn quality_menu_anim_duration(open: bool, motion_enabled: bool) -> f32 {
 enum QualityMenuAction {
     SetPrimary(String),
     SetSecondary(&'static str),
-    OpenSettings,
-}
-
-/// Indica si conviene mostrar el aviso de 1440p/HEVC (cuando `codecs` no incluye `h265` ni `av1`).
-fn needs_hevc_hint(codecs: &str) -> bool {
-    !codecs.split(',').any(|c| {
-        let c = c.trim();
-        c.eq_ignore_ascii_case("h265") || c.eq_ignore_ascii_case("av1")
-    })
-}
-
-/// Pie clicable y tenue del menú de calidad que lleva a Ajustes para activar HEVC (1440p).
-fn hevc_hint_row(ui: &mut egui::Ui) -> egui::Response {
-    let margin = egui::Margin::symmetric(6, 4);
-    let wrap_w = (QUALITY_MENU_W - margin.sum().x).max(80.0);
-    let font = egui::FontId::proportional(11.5);
-    let galley = ui.painter().layout(
-        HEVC_HINT_TEXT.to_string(),
-        font.clone(),
-        style::TEXT_FAINT,
-        wrap_w,
-    );
-    let size = egui::vec2(QUALITY_MENU_W, galley.size().y + margin.sum().y);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let pos = egui::pos2(
-            rect.left() + f32::from(margin.left),
-            rect.top() + f32::from(margin.top),
-        );
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(style::R_TAG), style::hover());
-            let hover_galley =
-                ui.painter()
-                    .layout(HEVC_HINT_TEXT.to_string(), font, style::TEXT_DIM, wrap_w);
-            ui.painter().galley(pos, hover_galley, style::TEXT_DIM);
-        } else {
-            ui.painter().galley(pos, galley, style::TEXT_FAINT);
-        }
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Fila clicable del menú vertical de calidad con marca «✓» en la selección actual.
@@ -642,7 +587,6 @@ fn draw_quality_menu(
     qualities: &[String],
     current: &str,
     others: Option<&str>,
-    show_hevc_hint: bool,
     external_open: bool,
     motion_enabled: bool,
 ) -> (bool, Option<QualityMenuAction>, Option<egui::Rect>) {
@@ -721,15 +665,6 @@ fn draw_quality_menu(
                             }
                         }
                     });
-                if show_hevc_hint {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-                    if hevc_hint_row(ui).clicked() {
-                        action = Some(QualityMenuAction::OpenSettings);
-                        ui.close();
-                    }
-                }
             });
         });
 
@@ -933,7 +868,6 @@ mod tests {
                             &qualities,
                             current,
                             Some("480p"),
-                            false,
                             ext_open,
                             motion,
                         );
@@ -1042,96 +976,5 @@ mod tests {
             Some(QualityMenuAction::SetPrimary("1080p60".into()))
         );
         assert!(!open, "elegir una calidad debe cerrar el menú");
-    }
-
-    #[test]
-    fn hevc_hint_shown_only_when_h265_and_av1_are_absent() {
-        assert!(needs_hevc_hint("h264"));
-        assert!(needs_hevc_hint(""));
-        assert!(needs_hevc_hint("H264"));
-        assert!(!needs_hevc_hint("h264,h265"));
-        assert!(!needs_hevc_hint("h264,h265,av1"));
-        assert!(!needs_hevc_hint("av1"));
-        assert!(!needs_hevc_hint("h264, H265"));
-    }
-
-    #[test]
-    fn quality_menu_hevc_hint_opens_settings_and_closes_when_clicked() {
-        let qualities = vec!["1080p60".to_string(), "720p60".to_string()];
-
-        let run_case = |show_hint: bool| {
-            let ctx = egui::Context::default();
-            let mut ext_open = false;
-            let mut run = |time: f64, events: Vec<egui::Event>| {
-                ctx.global_style_mut(|s| s.animation_time = 0.0);
-                let mut btn_rect = egui::Rect::NOTHING;
-                let mut open = false;
-                let mut action = None;
-                let mut menu_rect = None;
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::pos2(0.0, 0.0),
-                        egui::vec2(800.0, 600.0),
-                    )),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    egui::Panel::bottom("test_bar_hint").show(ui, |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let resp = ui.button("⚙ Auto");
-                            btn_rect = resp.rect;
-                            let (o, a, r) = draw_quality_menu(
-                                &resp, &qualities, "best", None, show_hint, ext_open, false,
-                            );
-                            open = o;
-                            action = a;
-                            menu_rect = r;
-                        });
-                    });
-                });
-                ext_open = open;
-                out.textures_delta.clear();
-                (btn_rect, open, action, menu_rect)
-            };
-            let click = |pos: egui::Pos2| {
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]
-            };
-            let (btn_rect, _, _, _) = run(0.0, vec![]);
-            let _ = run(0.05, vec![]);
-            let (_, open, _, _) = run(0.1, click(btn_rect.center()));
-            assert!(open);
-            let _ = run(0.15, vec![]);
-            let (_, open, _, menu_rect) = run(0.2, vec![]);
-            assert!(open);
-            let rect = menu_rect.expect("rectángulo del menú");
-            let footer_pt = egui::pos2(rect.center().x, rect.bottom() - 16.0);
-            let (_, open_after, action, _) = run(0.25, click(footer_pt));
-            (rect.height(), open_after, action)
-        };
-
-        let (h_without, _, _) = run_case(false);
-        let (h_with, open_after, action) = run_case(true);
-        assert!(
-            h_with > h_without + 20.0,
-            "con el aviso de 1440p el menú debe crecer ({h_with} vs {h_without})"
-        );
-        assert_eq!(action, Some(QualityMenuAction::OpenSettings));
-        assert!(!open_after, "pulsar el aviso debe cerrar el menú");
     }
 }
