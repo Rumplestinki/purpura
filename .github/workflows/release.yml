@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Compilar y subir paquete Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Validar versión del tag contra Cargo.toml
+        id: version
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG_NAME
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            Write-Host "::error::El tag de la release está vacío."
+            exit 1
+          }
+
+          $versionTag = $tag -replace '^v', ''
+          $inPackage = $false
+          $cargoVersion = $null
+
+          foreach ($line in Get-Content -Path 'Cargo.toml' -Encoding UTF8) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inPackage = ($matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $matches[1]
+              break
+            }
+          }
+
+          if (-not $cargoVersion) {
+            Write-Host "::error::No se encontró 'version = \"...\"' en [package] dentro de Cargo.toml."
+            exit 1
+          }
+
+          if ($versionTag -ne $cargoVersion) {
+            Write-Host "::error::La versión del tag '$tag' ('$versionTag') no coincide con Cargo.toml ('$cargoVersion')."
+            exit 1
+          }
+
+          Write-Host "Versión verificada: $cargoVersion (tag $tag)"
+          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Instalar Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: "1.100.1"
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Compilar binario de release
+        run: cargo build --release
+
+      - name: Empaquetar Purpura-<versión>-windows-x64.zip
+        id: empaquetar
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_VERSION
+          $zipName = "Purpura-$version-windows-x64.zip"
+          $staging = Join-Path $env:RUNNER_TEMP "purpura-staging-$version"
+
+          if (Test-Path $staging) {
+            Remove-Item -Path $staging -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+          Copy-Item -Path 'target\release\purpura.exe' -Destination (Join-Path $staging 'Purpura.exe') -Force
+          Copy-Item -Path 'Instalar.cmd' -Destination (Join-Path $staging 'Instalar.cmd') -Force
+          Copy-Item -Path 'instalar.ps1' -Destination (Join-Path $staging 'instalar.ps1') -Force
+          Copy-Item -Path 'README.md' -Destination (Join-Path $staging 'README.md') -Force
+
+          if (Test-Path $zipName) {
+            Remove-Item -Path $zipName -Force
+          }
+          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zipName -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipName).Path)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object -CaseSensitive)
+          } finally {
+            $archive.Dispose()
+          }
+
+          $expected = @('Instalar.cmd', 'Purpura.exe', 'README.md', 'instalar.ps1') | Sort-Object -CaseSensitive
+          if (($entries -join ',') -cne ($expected -join ',')) {
+            Write-Host "::error::Contenido inesperado en $zipName. Esperado: $($expected -join ', '). Obtenido: $($entries -join ', ')."
+            exit 1
+          }
+
+          Write-Host "Paquete generado y verificado: $zipName ($($entries -join ', '))"
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Subir paquete a la release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          ZIP_FILE: ${{ steps.empaquetar.outputs.zip_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release upload "$env:TAG_NAME" "$env:ZIP_FILE" --clobber
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
