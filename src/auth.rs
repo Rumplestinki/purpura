@@ -6,7 +6,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -93,6 +93,7 @@ enum Persist {
 pub struct SessionStore {
     inner: Arc<RwLock<Option<Session>>>,
     version: Arc<AtomicU64>,
+    disk_lock: Arc<Mutex<u64>>,
     persist: Persist,
 }
 
@@ -101,6 +102,7 @@ impl Default for SessionStore {
         Self {
             inner: Arc::new(RwLock::new(None)),
             version: Arc::new(AtomicU64::new(0)),
+            disk_lock: Arc::new(Mutex::new(0)),
             persist: Persist::Default,
         }
     }
@@ -112,6 +114,7 @@ impl SessionStore {
         Self {
             inner: Arc::new(RwLock::new(session)),
             version: Arc::new(AtomicU64::new(0)),
+            disk_lock: Arc::new(Mutex::new(0)),
             persist: Persist::Memory,
         }
     }
@@ -121,6 +124,7 @@ impl SessionStore {
         Self {
             inner: Arc::new(RwLock::new(session)),
             version: Arc::new(AtomicU64::new(0)),
+            disk_lock: Arc::new(Mutex::new(0)),
             persist: Persist::Path(path),
         }
     }
@@ -139,10 +143,45 @@ impl SessionStore {
 
     /// Actualiza la sesión en memoria y en disco solo si ha cambiado respecto a la actual.
     pub fn set(&self, session: Option<Session>) {
-        if !self.replace_in_memory(session.clone()) {
+        if !self.replace_in_memory(session) {
             return;
         }
-        self.sync_disk(session.as_ref());
+        self.sync_disk();
+    }
+
+    /// Actualiza la sesión en memoria y en disco solo si la versión actual coincide con `expected`.
+    /// Devuelve `false` sin cambiar nada si otra operación modificó la sesión entre medias.
+    pub fn set_if_version(&self, expected: u64, session: Option<Session>) -> bool {
+        {
+            let Ok(mut guard) = self.inner.write() else {
+                return false;
+            };
+            if self.version.load(Ordering::SeqCst) != expected {
+                return false;
+            }
+            if *guard == session {
+                return true;
+            }
+            *guard = session;
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
+        self.sync_disk();
+        true
+    }
+
+    /// Borra `session.bin` en disco solo si la versión sigue siendo `expected` y no hay sesión
+    /// cargada en memoria.
+    pub fn delete_disk_if_version(&self, expected: u64) -> bool {
+        let Ok(mut last_synced) = self.disk_lock.lock() else {
+            return false;
+        };
+        let (latest, latest_ver) = self.snapshot();
+        if latest_ver != expected || latest.is_some() {
+            return false;
+        }
+        self.write_disk(None);
+        *last_synced = latest_ver;
+        true
     }
 
     /// Carga en memoria una sesión ya persistida en disco sin reescribir `session.bin`.
@@ -166,7 +205,21 @@ impl SessionStore {
         true
     }
 
-    fn sync_disk(&self, session: Option<&Session>) {
+    /// Sincroniza en disco la última versión en memoria respetando siempre el orden
+    /// `disk_lock -> inner.read()` para evitar bloqueos mutuos y escrituras fuera de orden.
+    fn sync_disk(&self) {
+        let Ok(mut last_synced) = self.disk_lock.lock() else {
+            return;
+        };
+        let (latest, latest_ver) = self.snapshot();
+        if latest_ver == *last_synced {
+            return;
+        }
+        self.write_disk(latest.as_ref());
+        *last_synced = latest_ver;
+    }
+
+    fn write_disk(&self, session: Option<&Session>) {
         match &self.persist {
             Persist::Default => match session {
                 Some(s) => {
@@ -750,6 +803,143 @@ mod tests {
         assert!(!path.exists());
         store.set(None);
         assert_eq!(store.version(), 3);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn set_if_version_updates_only_on_matching_version_and_skips_noop_disk_write() {
+        let path = temp_session_path("set-if-version");
+        let s1 = sample_session("tok-1", Some("ref-1"));
+        let s2 = sample_session("tok-2", Some("ref-2"));
+        let s3 = sample_session("tok-3", Some("ref-3"));
+        let store = SessionStore::with_path(path.clone(), None);
+
+        // Con versión correcta aplica el cambio, sube versión y escribe en disco.
+        assert!(store.set_if_version(0, Some(s1.clone())));
+        assert_eq!(store.version(), 1);
+        assert_eq!(store.get().as_ref(), Some(&s1));
+        assert_eq!(load_session_from(&path).as_ref(), Some(&s1));
+
+        // Con versión vieja devuelve false y no cambia memoria, disco ni versión.
+        assert!(!store.set_if_version(0, Some(s2.clone())));
+        assert_eq!(store.version(), 1);
+        assert_eq!(store.get().as_ref(), Some(&s1));
+        assert_eq!(load_session_from(&path).as_ref(), Some(&s1));
+
+        // Con versión correcta y el mismo valor devuelve true sin subir versión ni reescribir disco.
+        let _ = std::fs::remove_file(&path);
+        assert!(store.set_if_version(1, Some(s1.clone())));
+        assert_eq!(store.version(), 1);
+        assert_eq!(store.get().as_ref(), Some(&s1));
+        assert!(
+            !path.exists(),
+            "un valor idéntico no debe volver a escribir en disco"
+        );
+
+        // Un cambio posterior con versión correcta sí escribe en disco.
+        assert!(store.set_if_version(1, Some(s3.clone())));
+        assert_eq!(store.version(), 2);
+        assert_eq!(load_session_from(&path).as_ref(), Some(&s3));
+
+        // Un set_if_version(None) con versión vieja no borra la sesión actual ni su archivo.
+        assert!(!store.set_if_version(1, None));
+        assert_eq!(store.version(), 2);
+        assert_eq!(store.get().as_ref(), Some(&s3));
+        assert_eq!(load_session_from(&path).as_ref(), Some(&s3));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn late_sync_disk_after_logout_does_not_revive_session_file() {
+        let path = temp_session_path("disk-order");
+        let s1 = sample_session("tok-1", Some("ref-1"));
+        let s2 = sample_session("tok-2", Some("ref-2"));
+        let store = SessionStore::with_path(path.clone(), None);
+
+        // Sesión inicial persistida en disco.
+        store.set(Some(s1));
+        assert!(path.exists());
+
+        // Simula una actualización en memoria cuya escritura a disco se retrasa hasta
+        // después de un `set(None)` (cierre de sesión).
+        assert!(store.replace_in_memory(Some(s2)));
+        store.set(None);
+        assert!(!path.exists());
+
+        // La sincronización tardía del cambio anterior no debe hacer reaparecer `session.bin`.
+        store.sync_disk();
+        assert!(store.get().is_none());
+        assert!(
+            !path.exists(),
+            "una sincronización retrasada no debe recrear session.bin tras cerrar sesión"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn blocked_disk_write_from_older_set_flushes_newer_logout_state() {
+        let path = temp_session_path("disk-lock-race");
+        let s1 = sample_session("tok-1", Some("ref-1"));
+        let s2 = sample_session("tok-2", Some("ref-2"));
+        let store = SessionStore::with_path(path.clone(), None);
+        store.set(Some(s1));
+        assert!(path.exists());
+
+        // Retenemos `disk_lock` para bloquear deterministamente el `sync_disk` de otro hilo.
+        let disk_guard = store.disk_lock.lock().expect("disk_lock");
+        let store_bg = store.clone();
+        let s2_bg = s2.clone();
+        let handle = std::thread::spawn(move || {
+            store_bg.set(Some(s2_bg));
+        });
+
+        // Esperamos a que el hilo actualice memoria y suelte el RwLock antes de bloquearse en disco.
+        while store.version() < 2 {
+            std::thread::yield_now();
+        }
+        assert_eq!(store.get().as_ref(), Some(&s2));
+
+        // Mientras el hilo sigue esperando `disk_lock`, el usuario cierra sesión en memoria.
+        assert!(store.replace_in_memory(None));
+        drop(disk_guard);
+
+        handle.join().expect("hilo de escritura");
+        // Finaliza la sincronización del cierre; debe ser idempotente y sin archivo en disco.
+        store.sync_disk();
+        assert!(store.get().is_none());
+        assert!(
+            !path.exists(),
+            "el hilo antiguo al liberar disk_lock debe sincronizar el estado final None"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn delete_disk_if_version_respects_current_version_and_memory() {
+        let path = temp_session_path("delete-if-version");
+        let old = sample_session("tok-old", None);
+        let manual = sample_session("tok-manual", Some("ref-manual"));
+        save_session_to(&path, &old).expect("escribir sesión previa");
+
+        // Caso 1: versión y memoria vacía coinciden -> borra el archivo en disco.
+        let store_empty = SessionStore::with_path(path.clone(), None);
+        assert!(store_empty.delete_disk_if_version(0));
+        assert!(!path.exists());
+
+        // Caso 2: el usuario ya inició sesión -> versión distinta, NO debe borrar `session.bin`.
+        let store_manual = SessionStore::with_path(path.clone(), None);
+        store_manual.set(Some(manual.clone()));
+        assert!(path.exists());
+        assert!(!store_manual.delete_disk_if_version(0));
+        assert_eq!(load_session_from(&path).as_ref(), Some(&manual));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("bin.tmp"));

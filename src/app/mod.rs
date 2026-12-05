@@ -478,10 +478,14 @@ impl App {
         });
         // Sesión guardada.
         if let Some(saved) = auth::load_session() {
+            let expected_version = self.store.version();
             let (b, http) = (self.bridge.clone(), self.http.clone());
             self.bridge.spawn(async move {
-                let restored = auth::restore(&http, saved).await;
-                b.send(Event::Auth(AuthEvent::Restored(restored)));
+                let outcome = auth::restore(&http, saved).await;
+                b.send(Event::Auth(AuthEvent::Restored {
+                    expected_version,
+                    outcome,
+                }));
             });
         } else {
             self.session_checked = true;

@@ -24,7 +24,10 @@ pub enum AuthEvent {
         attempt: u64,
         result: Result<Session, String>,
     },
-    Restored(auth::RestoreOutcome),
+    Restored {
+        expected_version: u64,
+        outcome: auth::RestoreOutcome,
+    },
 }
 
 /// Mensajes de las tareas en segundo plano hacia la interfaz.

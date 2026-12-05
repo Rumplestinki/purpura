@@ -47,6 +47,77 @@ fn should_navigate_to_following(had_prev_session: bool, on_settings: bool) -> bo
     !had_prev_session && on_settings
 }
 
+/// Solo aplica el resultado de la restauración al arrancar si nadie cambió la sesión entre medias.
+fn should_apply_restored(expected_version: u64, current_version: u64) -> bool {
+    expected_version == current_version
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoredEffect {
+    /// El evento quedó obsoleto por un cambio manual previo; se ignora por completo.
+    Ignored,
+    /// Sesión restaurada y aplicada al `store`.
+    Applied { migrated_moderation: bool },
+    /// Sesión guardada confirmada como inválida y eliminada de disco.
+    Invalidated,
+}
+
+fn apply_restored_outcome(
+    store: &auth::SessionStore,
+    moderation_tools: &mut Option<bool>,
+    expected_version: u64,
+    outcome: auth::RestoreOutcome,
+) -> RestoredEffect {
+    let current_version = store.version();
+    if !should_apply_restored(expected_version, current_version) {
+        log::debug!(
+            "restauración tardía ignorada (versión esperada {expected_version} != {current_version})"
+        );
+        return RestoredEffect::Ignored;
+    }
+    match outcome {
+        auth::RestoreOutcome::Valid { session, changed } => {
+            let login = session.login.clone();
+            let scopes = session.scopes.clone();
+            if changed {
+                if !store.set_if_version(expected_version, Some(session)) {
+                    log::debug!(
+                        "restauración tardía ignorada para {login}: la sesión cambió antes de aplicarla"
+                    );
+                    return RestoredEffect::Ignored;
+                }
+            } else {
+                store.set_loaded(session);
+            }
+            log::info!("sesión restaurada: {login}");
+            let migrated_moderation = migrate_moderation_pref(moderation_tools, &scopes);
+            RestoredEffect::Applied {
+                migrated_moderation,
+            }
+        }
+        auth::RestoreOutcome::Unchecked { session, reason } => {
+            log::warn!(
+                "no se pudo comprobar la sesión al arrancar ({reason}); se conserva la guardada"
+            );
+            let migrated_moderation = migrate_moderation_pref(moderation_tools, &session.scopes);
+            store.set_loaded(session);
+            RestoredEffect::Applied {
+                migrated_moderation,
+            }
+        }
+        auth::RestoreOutcome::Invalid(reason) => {
+            if !store.delete_disk_if_version(expected_version) {
+                log::debug!(
+                    "borrado de sesión inválida ignorado: la sesión cambió antes de aplicarlo"
+                );
+                return RestoredEffect::Ignored;
+            }
+            log::warn!("sesión guardada rechazada por Twitch: {reason}");
+            RestoredEffect::Invalidated
+        }
+    }
+}
+
 impl App {
     pub fn start_login(&mut self) {
         let active_client_id = self.session().map(|s| s.client_id);
@@ -189,36 +260,27 @@ impl App {
                 }
             }
             AuthEvent::Done { result: Err(e), .. } => self.login_state = LoginState::Failed(e),
-            AuthEvent::Restored(outcome) => {
+            AuthEvent::Restored {
+                expected_version,
+                outcome,
+            } => {
                 self.session_checked = true;
-                match outcome {
-                    auth::RestoreOutcome::Valid { session, changed } => {
-                        log::info!("sesión restaurada: {}", session.login);
-                        if migrate_moderation_pref(&mut self.cfg.moderation_tools, &session.scopes)
-                        {
+                match apply_restored_outcome(
+                    &self.store,
+                    &mut self.cfg.moderation_tools,
+                    expected_version,
+                    outcome,
+                ) {
+                    RestoredEffect::Ignored => {}
+                    RestoredEffect::Applied {
+                        migrated_moderation,
+                    } => {
+                        if migrated_moderation {
                             self.mark_dirty();
                         }
                         self.start_session_epoch();
-                        if changed {
-                            self.store.set(Some(session));
-                        } else {
-                            self.store.set_loaded(session);
-                        }
                     }
-                    auth::RestoreOutcome::Unchecked { session, reason } => {
-                        log::warn!(
-                            "no se pudo comprobar la sesión al arrancar ({reason}); se conserva la guardada"
-                        );
-                        if migrate_moderation_pref(&mut self.cfg.moderation_tools, &session.scopes)
-                        {
-                            self.mark_dirty();
-                        }
-                        self.start_session_epoch();
-                        self.store.set_loaded(session);
-                    }
-                    auth::RestoreOutcome::Invalid(reason) => {
-                        log::warn!("sesión guardada rechazada por Twitch: {reason}");
-                        auth::delete_session();
+                    RestoredEffect::Invalidated => {
                         self.notice("La sesión guardada caducó; vuelve a iniciar sesión.");
                     }
                 }
@@ -345,5 +407,211 @@ mod tests {
         );
         assert!(!super::should_navigate_to_following(false, false));
         assert!(!super::should_navigate_to_following(true, false));
+    }
+
+    fn temp_session_path(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "purpura-session-test-{label}-{}-{nanos}.bin",
+            std::process::id()
+        ))
+    }
+
+    fn make_session(user_id: &str, login: &str, access: &str) -> crate::auth::Session {
+        crate::auth::Session {
+            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            access_token: access.into(),
+            refresh_token: Some("ref-tok".into()),
+            login: login.into(),
+            user_id: user_id.into(),
+            scopes: vec!["chat:read".into()],
+        }
+    }
+
+    #[test]
+    fn should_apply_restored_requires_matching_version() {
+        assert!(super::should_apply_restored(0, 0));
+        assert!(super::should_apply_restored(3, 3));
+        assert!(!super::should_apply_restored(0, 1));
+        assert!(!super::should_apply_restored(2, 3));
+    }
+
+    #[test]
+    fn stale_restored_outcomes_after_manual_login_are_ignored_completely() {
+        let path = temp_session_path("stale-restored");
+        let store = crate::auth::SessionStore::with_path(path.clone(), None);
+        let expected_version = store.version();
+
+        // El usuario inicia sesión a mano antes de que acabe la restauración del arranque.
+        let manual = make_session("200", "manual_user", "manual-token");
+        store.set(Some(manual.clone()));
+        assert!(path.exists());
+        let manual_bytes = std::fs::read(&path).expect("leer session.bin manual");
+        let version_after_manual = store.version();
+
+        let old = make_session("100", "old_user", "old-token");
+        let mut mod_pref = None;
+
+        // 1) Valid { changed: true }
+        let effect = super::apply_restored_outcome(
+            &store,
+            &mut mod_pref,
+            expected_version,
+            crate::auth::RestoreOutcome::Valid {
+                session: old.clone(),
+                changed: true,
+            },
+        );
+        assert_eq!(effect, super::RestoredEffect::Ignored);
+        assert_eq!(store.get(), Some(manual.clone()));
+        assert_eq!(store.version(), version_after_manual);
+        assert_eq!(mod_pref, None);
+        assert_eq!(
+            std::fs::read(&path).expect("session.bin tras Valid changed"),
+            manual_bytes
+        );
+
+        // 2) Valid { changed: false }
+        let effect = super::apply_restored_outcome(
+            &store,
+            &mut mod_pref,
+            expected_version,
+            crate::auth::RestoreOutcome::Valid {
+                session: old.clone(),
+                changed: false,
+            },
+        );
+        assert_eq!(effect, super::RestoredEffect::Ignored);
+        assert_eq!(store.get(), Some(manual.clone()));
+        assert_eq!(store.version(), version_after_manual);
+        assert_eq!(mod_pref, None);
+        assert_eq!(
+            std::fs::read(&path).expect("session.bin tras Valid unchanged"),
+            manual_bytes
+        );
+
+        // 3) Unchecked
+        let effect = super::apply_restored_outcome(
+            &store,
+            &mut mod_pref,
+            expected_version,
+            crate::auth::RestoreOutcome::Unchecked {
+                session: old,
+                reason: "sin red".into(),
+            },
+        );
+        assert_eq!(effect, super::RestoredEffect::Ignored);
+        assert_eq!(store.get(), Some(manual.clone()));
+        assert_eq!(store.version(), version_after_manual);
+        assert_eq!(mod_pref, None);
+        assert_eq!(
+            std::fs::read(&path).expect("session.bin tras Unchecked"),
+            manual_bytes
+        );
+
+        // 4) Invalid: no debe borrar el `session.bin` de la sesión manual.
+        let effect = super::apply_restored_outcome(
+            &store,
+            &mut mod_pref,
+            expected_version,
+            crate::auth::RestoreOutcome::Invalid("HTTP 401".into()),
+        );
+        assert_eq!(effect, super::RestoredEffect::Ignored);
+        assert_eq!(store.get(), Some(manual));
+        assert_eq!(store.version(), version_after_manual);
+        assert!(
+            path.exists(),
+            "un Restored::Invalid tardío no debe borrar session.bin de la sesión manual"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("session.bin tras Invalid"),
+            manual_bytes
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn matching_restored_outcomes_apply_and_delete_when_invalid() {
+        let path_valid = temp_session_path("valid-changed");
+        let store_valid = crate::auth::SessionStore::with_path(path_valid.clone(), None);
+        let renewed = make_session("100", "restored_user", "renewed-token");
+        let mut mod_pref = None;
+
+        let effect = super::apply_restored_outcome(
+            &store_valid,
+            &mut mod_pref,
+            0,
+            crate::auth::RestoreOutcome::Valid {
+                session: renewed.clone(),
+                changed: true,
+            },
+        );
+        assert_eq!(
+            effect,
+            super::RestoredEffect::Applied {
+                migrated_moderation: true
+            }
+        );
+        assert_eq!(store_valid.get(), Some(renewed));
+        assert!(path_valid.exists());
+
+        let path_unchecked = temp_session_path("unchecked");
+        let store_unchecked = crate::auth::SessionStore::with_path(path_unchecked.clone(), None);
+        let cached = make_session("101", "cached_user", "cached-token");
+        let mut mod_pref_u = Some(false);
+        let effect = super::apply_restored_outcome(
+            &store_unchecked,
+            &mut mod_pref_u,
+            0,
+            crate::auth::RestoreOutcome::Unchecked {
+                session: cached.clone(),
+                reason: "timeout".into(),
+            },
+        );
+        assert_eq!(
+            effect,
+            super::RestoredEffect::Applied {
+                migrated_moderation: false
+            }
+        );
+        assert_eq!(store_unchecked.get(), Some(cached));
+        assert!(!path_unchecked.exists());
+
+        let path_invalid = temp_session_path("invalid");
+        std::fs::write(&path_invalid, b"stale-session").expect("escribir archivo previo");
+        let store_invalid = crate::auth::SessionStore::with_path(path_invalid.clone(), None);
+        let mut mod_pref_i = None;
+        let effect = super::apply_restored_outcome(
+            &store_invalid,
+            &mut mod_pref_i,
+            0,
+            crate::auth::RestoreOutcome::Invalid("HTTP 401".into()),
+        );
+        assert_eq!(effect, super::RestoredEffect::Invalidated);
+        assert!(store_invalid.get().is_none());
+        assert!(!path_invalid.exists());
+
+        let _ = std::fs::remove_file(&path_valid);
+        let _ = std::fs::remove_file(path_valid.with_extension("bin.tmp"));
+        let _ = std::fs::remove_file(&path_unchecked);
+        let _ = std::fs::remove_file(&path_invalid);
+    }
+
+    #[test]
+    fn restored_auth_event_carries_expected_version() {
+        let ev = super::AuthEvent::Restored {
+            expected_version: 7,
+            outcome: crate::auth::RestoreOutcome::Invalid("caducó".into()),
+        };
+        match ev {
+            super::AuthEvent::Restored {
+                expected_version, ..
+            } => assert_eq!(expected_version, 7),
+            _ => panic!("se esperaba AuthEvent::Restored con expected_version"),
+        }
     }
 }
