@@ -4,9 +4,9 @@ use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::chat_store::ChannelChat;
 use super::moderation::{ChatCommand, Moderation, PendingKind, normalize_me, parse_command};
-use super::{App, ChatTab, UserCard, layout, style, widgets};
-use crate::chat::{ChatCmd, ChatLine, LineKind, Token};
-use crate::images::ImgKind;
+use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
+use crate::chat::{ChatCmd, ChatLine, ChatNotice, LineKind, Token};
+use crate::images::{ImageCache, ImgKind};
 
 pub(super) enum LineAction {
     None,
@@ -281,13 +281,24 @@ impl App {
         margin: i8,
         tag: Option<&str>,
     ) -> LineAction {
+        if let Some(notice) = &line.notice {
+            let ctx = NoticeRenderCtx {
+                font,
+                show_timestamps: self.cfg.show_timestamps,
+                show_badges: self.cfg.show_badges,
+                tag,
+                channel_badges: self.channel_badges.get(&line.channel),
+                global_badges: &self.global_badges,
+            };
+            return draw_notice_card(ui, line, notice, &ctx, &mut self.images);
+        }
         let mut action = LineAction::None;
         let bg = if line.mention {
             Some(style::MENTION_BG)
         } else if line.highlight {
             Some(style::highlight_bg())
         } else if line.kind == LineKind::System {
-            Some(Color32::from_rgb(30, 26, 44))
+            Some(tint_surface(style::accent(), 0.10))
         } else {
             None
         };
@@ -302,8 +313,11 @@ impl App {
                     RichText::new(sys)
                         .italics()
                         .size(font - 1.0)
-                        .color(style::accent()),
+                        .color(style::accent_soft()),
                 );
+            }
+            if line.kind == LineKind::System && line.text.trim().is_empty() {
+                return;
             }
             if line.text.is_empty() && line.display.is_empty() {
                 return;
@@ -327,26 +341,14 @@ impl App {
                     ui.end_row();
                 }
                 if self.cfg.show_badges {
-                    for (set, ver) in &line.badges {
-                        let key = (set.clone(), ver.clone());
-                        let found = self
-                            .channel_badges
-                            .get(&line.channel)
-                            .and_then(|m| m.get(&key))
-                            .or_else(|| self.global_badges.get(&key))
-                            .cloned();
-                        if let Some((url, title)) = found
-                            && let Some(r) = widgets::inline_image(
-                                ui,
-                                &mut self.images,
-                                &url,
-                                ImgKind::Badge,
-                                font + 2.0,
-                            )
-                        {
-                            r.on_hover_text(title);
-                        }
-                    }
+                    draw_badges(
+                        ui,
+                        &line.badges,
+                        self.channel_badges.get(&line.channel),
+                        &self.global_badges,
+                        &mut self.images,
+                        font + 2.0,
+                    );
                 }
                 let color = line
                     .color
@@ -412,52 +414,7 @@ impl App {
                 } else {
                     style::TEXT
                 };
-                let emote_h = (font * 2.0).round();
-                for tok in &line.tokens {
-                    match tok {
-                        Token::Text(t) => {
-                            ui.label(RichText::new(t).size(font).color(text_color));
-                        }
-                        Token::Emote {
-                            code, url, source, ..
-                        } => {
-                            match widgets::inline_image(
-                                ui,
-                                &mut self.images,
-                                url,
-                                ImgKind::Emote,
-                                emote_h,
-                            ) {
-                                Some(r) => {
-                                    r.on_hover_text(format!("{code} ({source})"));
-                                }
-                                None => {
-                                    ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
-                                }
-                            }
-                        }
-                        Token::Link(url) => {
-                            let target = crate::chat::link_target(url);
-                            let tip = target.as_deref().unwrap_or("Abrir en el navegador");
-                            if ui
-                                .link(RichText::new(url).size(font))
-                                .on_hover_text(tip)
-                                .clicked()
-                                && let Some(target) = target
-                            {
-                                let _ = open::that(target);
-                            }
-                        }
-                        Token::Mention(m) => {
-                            ui.label(
-                                RichText::new(m)
-                                    .size(font)
-                                    .family(style::bold())
-                                    .color(style::TEXT),
-                            );
-                        }
-                    }
-                }
+                draw_tokens(ui, &line.tokens, font, text_color, &mut self.images);
                 if let Some(bits) = line.bits {
                     ui.label(
                         RichText::new(format!("💎 {bits}"))
@@ -611,6 +568,7 @@ impl App {
                     LineKind::Normal
                 },
                 system_text: None,
+                notice: None,
                 time: chrono::Local::now(),
                 reply_to: reply.map(|(_, name)| (name, String::new())),
                 bits: None,
@@ -722,6 +680,292 @@ impl App {
             self.save_clip(i, Some(t));
         }
     }
+}
+
+/// Aspecto visual de una tarjeta de aviso de Twitch (icono y color de acento).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NoticeVisual {
+    icon: &'static str,
+    accent: Color32,
+}
+
+fn notice_visual(notice: &ChatNotice) -> NoticeVisual {
+    match notice {
+        ChatNotice::Sub { .. }
+        | ChatNotice::Resub { .. }
+        | ChatNotice::GiftPaidUpgrade
+        | ChatNotice::PrimePaidUpgrade { .. } => NoticeVisual {
+            icon: "👑",
+            accent: style::accent(),
+        },
+        ChatNotice::SubGift { .. } | ChatNotice::SubMysteryGift { .. } => NoticeVisual {
+            icon: "🎁",
+            accent: style::accent(),
+        },
+        ChatNotice::Raid { .. } => NoticeVisual {
+            icon: "⚡",
+            accent: style::accent(),
+        },
+        ChatNotice::Announcement { color } => {
+            let accent = match color.as_deref() {
+                Some("BLUE") => Color32::from_rgb(59, 130, 246),
+                Some("GREEN") => Color32::from_rgb(34, 197, 94),
+                Some("ORANGE") => Color32::from_rgb(249, 115, 22),
+                Some("PURPLE") => Color32::from_rgb(139, 92, 246),
+                _ => style::accent(),
+            };
+            NoticeVisual {
+                icon: "📣", accent
+            }
+        }
+        ChatNotice::Other(_) => NoticeVisual {
+            icon: "",
+            accent: style::accent(),
+        },
+    }
+}
+
+/// Tiñe suavemente la superficie del tema con `accent` (`amount` en 0..1).
+fn tint_surface(accent: Color32, amount: f32) -> Color32 {
+    let base = style::surface();
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
+    Color32::from_rgb(
+        mix(base.r(), accent.r()),
+        mix(base.g(), accent.g()),
+        mix(base.b(), accent.b()),
+    )
+}
+
+struct NoticeRenderCtx<'a> {
+    font: f32,
+    show_timestamps: bool,
+    show_badges: bool,
+    tag: Option<&'a str>,
+    channel_badges: Option<&'a BadgeMap>,
+    global_badges: &'a BadgeMap,
+}
+
+fn draw_badges(
+    ui: &mut egui::Ui,
+    badges: &[(String, String)],
+    channel_badges: Option<&BadgeMap>,
+    global_badges: &BadgeMap,
+    images: &mut ImageCache,
+    height: f32,
+) {
+    for (set, ver) in badges {
+        let key = (set.clone(), ver.clone());
+        let found = channel_badges
+            .and_then(|m| m.get(&key))
+            .or_else(|| global_badges.get(&key));
+        if let Some((url, title)) = found
+            && let Some(r) = widgets::inline_image(ui, images, url, ImgKind::Badge, height)
+        {
+            r.on_hover_text(title.as_str());
+        }
+    }
+}
+
+/// Dibuja una lista de tokens del chat (texto, emotes, enlaces y menciones).
+fn draw_tokens(
+    ui: &mut egui::Ui,
+    tokens: &[Token],
+    font: f32,
+    text_color: Color32,
+    images: &mut ImageCache,
+) {
+    let emote_h = (font * 2.0).round();
+    for tok in tokens {
+        match tok {
+            Token::Text(t) => {
+                ui.label(RichText::new(t).size(font).color(text_color));
+            }
+            Token::Emote {
+                code, url, source, ..
+            } => match widgets::inline_image(ui, images, url, ImgKind::Emote, emote_h) {
+                Some(r) => {
+                    r.on_hover_text(format!("{code} ({source})"));
+                }
+                None => {
+                    ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
+                }
+            },
+            Token::Link(url) => {
+                let target = crate::chat::link_target(url);
+                let tip = target.as_deref().unwrap_or("Abrir en el navegador");
+                if ui
+                    .link(RichText::new(url).size(font))
+                    .on_hover_text(tip)
+                    .clicked()
+                    && let Some(target) = target
+                {
+                    let _ = open::that(target);
+                }
+            }
+            Token::Mention(m) => {
+                ui.label(
+                    RichText::new(m)
+                        .size(font)
+                        .family(style::bold())
+                        .color(style::TEXT),
+                );
+            }
+        }
+    }
+}
+
+/// Dibuja una tarjeta de aviso de Twitch (`USERNOTICE`) con borde izquierdo de acento,
+/// fondo tintado suave, icono, texto en español y mensaje opcional del usuario dentro.
+fn draw_notice_card(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    notice: &ChatNotice,
+    ctx: &NoticeRenderCtx<'_>,
+    images: &mut ImageCache,
+) -> LineAction {
+    let mut action = LineAction::None;
+    let vis = notice_visual(notice);
+    let font = ctx.font;
+    let is_announcement = matches!(notice, ChatNotice::Announcement { .. });
+    let is_other = matches!(notice, ChatNotice::Other(_));
+    let text_es = crate::chat::format_notice(notice);
+    let has_body = !line.tokens.is_empty() || !line.text.trim().is_empty();
+
+    if is_other {
+        let frame = egui::Frame::new()
+            .fill(tint_surface(vis.accent, 0.10))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 5));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !text_es.is_empty() {
+                ui.label(
+                    RichText::new(&text_es)
+                        .italics()
+                        .size(font - 1.0)
+                        .color(style::accent_soft()),
+                );
+            }
+            if has_body {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                    draw_tokens(ui, &line.tokens, font, style::TEXT, images);
+                });
+            }
+        });
+        return action;
+    }
+
+    let bg = tint_surface(vis.accent, 0.14);
+    let frame = egui::Frame::new()
+        .fill(bg)
+        .corner_radius(4)
+        .inner_margin(egui::Margin {
+            left: 11,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        });
+    let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let author_color = line
+            .color
+            .map(style::readable)
+            .unwrap_or_else(|| style::name_color(&line.login));
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
+            if ctx.show_timestamps {
+                ui.label(widgets::dim(line.time.format("%H:%M").to_string()).size(font - 3.0));
+            }
+            if let Some(channel) = ctx.tag {
+                widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
+            }
+            if !vis.icon.is_empty() {
+                ui.label(RichText::new(vis.icon).size(font));
+            }
+            if notice.shows_sender_in_header() && !line.display.is_empty() {
+                let name = ui.add(
+                    egui::Label::new(author_label_job(
+                        &line.display,
+                        author_color,
+                        font,
+                        false,
+                        ui.text_valign(),
+                    ))
+                    .sense(Sense::click()),
+                );
+                if name.clicked() {
+                    action = LineAction::Card(Box::new(UserCard::from_line(line)));
+                }
+            }
+            if is_announcement {
+                ui.label(
+                    RichText::new(&text_es)
+                        .size(font - 1.0)
+                        .family(style::bold())
+                        .color(vis.accent),
+                );
+            } else {
+                ui.label(RichText::new(&text_es).size(font).color(style::TEXT));
+            }
+        });
+
+        if has_body {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                if is_announcement {
+                    if ctx.show_badges {
+                        draw_badges(
+                            ui,
+                            &line.badges,
+                            ctx.channel_badges,
+                            ctx.global_badges,
+                            images,
+                            font + 2.0,
+                        );
+                    }
+                    if !line.display.is_empty() {
+                        let name = ui.add(
+                            egui::Label::new(author_label_job(
+                                &line.display,
+                                author_color,
+                                font,
+                                true,
+                                ui.text_valign(),
+                            ))
+                            .sense(Sense::click()),
+                        );
+                        if name.clicked() {
+                            action = LineAction::Card(Box::new(UserCard::from_line(line)));
+                        }
+                    }
+                }
+                if !line.tokens.is_empty() {
+                    draw_tokens(ui, &line.tokens, font, style::TEXT, images);
+                } else {
+                    ui.label(RichText::new(&line.text).size(font).color(style::TEXT));
+                }
+            });
+        }
+    });
+
+    // Borde izquierdo de color acento, al estilo de las tarjetas de aviso de Twitch.
+    let rect = resp.response.rect;
+    let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 3.0, rect.max.y));
+    ui.painter().rect_filled(
+        bar,
+        egui::CornerRadius {
+            nw: 4,
+            sw: 4,
+            ne: 0,
+            se: 0,
+        },
+        vis.accent,
+    );
+    action
 }
 
 /// Construye el `LayoutJob` del nombre de usuario en el chat, pegando `:` en fuente normal
@@ -1030,6 +1274,321 @@ mod tests {
         assert!(
             (name_y - msg_y).abs() <= 0.5,
             "el autor (y={name_y}) debe quedar alineado con el mensaje (y={msg_y})"
+        );
+    }
+
+    #[test]
+    fn notice_visual_maps_icons_and_announcement_colors() {
+        use crate::chat::{ChatNotice, SubPlan};
+
+        assert_eq!(
+            notice_visual(&ChatNotice::Sub {
+                plan: SubPlan::Prime
+            })
+            .icon,
+            "👑"
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::Resub {
+                plan: SubPlan::Tier1,
+                cumulative_months: 3,
+                streak_months: None,
+            })
+            .icon,
+            "👑"
+        );
+        assert_eq!(notice_visual(&ChatNotice::GiftPaidUpgrade).icon, "👑");
+        assert_eq!(
+            notice_visual(&ChatNotice::PrimePaidUpgrade {
+                plan: SubPlan::Tier1
+            })
+            .icon,
+            "👑"
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::SubGift {
+                plan: SubPlan::Tier1,
+                recipient: "Pepe".into(),
+                anonymous: false,
+            })
+            .icon,
+            "🎁"
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 5,
+                anonymous: true,
+            })
+            .icon,
+            "🎁"
+        );
+        assert_eq!(notice_visual(&ChatNotice::Raid { viewers: 500 }).icon, "⚡");
+        let ann_blue = notice_visual(&ChatNotice::Announcement {
+            color: Some("BLUE".into()),
+        });
+        assert_eq!(ann_blue.icon, "📣");
+        assert_eq!(ann_blue.accent, Color32::from_rgb(59, 130, 246));
+        assert_eq!(
+            notice_visual(&ChatNotice::Announcement {
+                color: Some("GREEN".into()),
+            })
+            .accent,
+            Color32::from_rgb(34, 197, 94)
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::Announcement {
+                color: Some("ORANGE".into()),
+            })
+            .accent,
+            Color32::from_rgb(249, 115, 22)
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::Announcement {
+                color: Some("PURPLE".into()),
+            })
+            .accent,
+            Color32::from_rgb(139, 92, 246)
+        );
+    }
+
+    #[test]
+    fn notice_icons_have_real_glyphs_in_purpura_fonts() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let icons = ["👑", "🎁", "⚡", "📣", "↩", "✕"];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for icon in icons {
+                ui.label(RichText::new(icon).size(14.0));
+            }
+        });
+        out.textures_delta.clear();
+
+        for icon in icons {
+            let found = out.shapes.iter().find_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape
+                    && ts.galley.job.text == icon
+                {
+                    let row = ts.galley.rows.first()?;
+                    let g = row.glyphs.first()?;
+                    return Some((g.chr, g.advance_width));
+                }
+                None
+            });
+            let (chr, width) = found.unwrap_or_else(|| panic!("no se encontró glifo para {icon}"));
+            assert_eq!(
+                chr,
+                icon.chars().next().unwrap(),
+                "el icono {icon} se sustituyó por {chr:?}"
+            );
+            assert!(
+                width > 0.0,
+                "el icono {icon} debe tener ancho positivo (obtenido {width})"
+            );
+        }
+    }
+
+    #[test]
+    fn notice_card_without_message_has_no_empty_author_row() {
+        use crate::chat::{ChatNotice, SubPlan};
+
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.display = "Ana".into();
+        line.login = "ana".into();
+        line.notice = Some(ChatNotice::Sub {
+            plan: SubPlan::Prime,
+        });
+        line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let notice_ctx = NoticeRenderCtx {
+            font: 14.0,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_notice_card(
+                ui,
+                &line,
+                line.notice.as_ref().unwrap(),
+                &notice_ctx,
+                &mut images,
+            );
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    Some(ts.galley.job.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "👑"),
+            "debe pintar icono 👑: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Ana"),
+            "debe pintar autor en negrita sin dos puntos: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Ana:"),
+            "no debe aparecer una línea vacía con 'Ana:': {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "se ha suscrito con Prime."),
+            "debe pintar el texto en español: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn notice_card_with_resub_message_renders_message_inside_card() {
+        use crate::chat::{ChatNotice, SubPlan};
+
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.display = "Luis".into();
+        line.login = "luis".into();
+        line.text = "vamos equipo".into();
+        line.tokens = vec![Token::Text("vamos equipo".into())];
+        line.notice = Some(ChatNotice::Resub {
+            plan: SubPlan::Tier1,
+            cumulative_months: 4,
+            streak_months: Some(2),
+        });
+        line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let notice_ctx = NoticeRenderCtx {
+            font: 14.0,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_notice_card(
+                ui,
+                &line,
+                line.notice.as_ref().unwrap(),
+                &notice_ctx,
+                &mut images,
+            );
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    Some(ts.galley.job.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "se ha suscrito con Nivel 1. ¡Lleva 4 meses! Racha de 2 meses."),
+            "cabecera resub esperada en {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "vamos equipo"),
+            "mensaje del usuario esperado dentro de la tarjeta: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn announcement_card_renders_header_author_and_body() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.display = "Mod".into();
+        line.login = "mod".into();
+        line.text = "Sorteo en 5 minutos".into();
+        line.tokens = vec![Token::Text("Sorteo en 5 minutos".into())];
+        line.notice = Some(ChatNotice::Announcement {
+            color: Some("PURPLE".into()),
+        });
+        line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let notice_ctx = NoticeRenderCtx {
+            font: 14.0,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_notice_card(
+                ui,
+                &line,
+                line.notice.as_ref().unwrap(),
+                &notice_ctx,
+                &mut images,
+            );
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    Some(ts.galley.job.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "📣"), "icono 📣: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Anuncio"),
+            "etiqueta Anuncio: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Mod:"),
+            "autor en cuerpo: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Sorteo en 5 minutos"),
+            "texto del anuncio: {texts:?}"
         );
     }
 }

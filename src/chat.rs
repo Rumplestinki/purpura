@@ -6,7 +6,8 @@ use chrono::{DateTime, Local};
 use tokio::sync::mpsc;
 use twitch_irc::login::StaticLoginCredentials;
 use twitch_irc::message::{
-    ClearChatAction, FollowersOnlyMode, PrivmsgMessage, ServerMessage, UserNoticeMessage,
+    ClearChatAction, FollowersOnlyMode, PrivmsgMessage, ServerMessage, UserNoticeEvent,
+    UserNoticeMessage,
 };
 use twitch_irc::{ClientConfig, SecureTCPTransport, TwitchIRCClient};
 
@@ -36,6 +37,190 @@ pub enum LineKind {
     System,
 }
 
+/// Plan de suscripción de Twitch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubPlan {
+    Prime,
+    Tier1,
+    Tier2,
+    Tier3,
+    Other(String),
+}
+
+impl SubPlan {
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("prime") {
+            Self::Prime
+        } else {
+            match raw {
+                "1000" => Self::Tier1,
+                "2000" => Self::Tier2,
+                "3000" => Self::Tier3,
+                other => Self::Other(other.to_string()),
+            }
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Prime => "Prime",
+            Self::Tier1 => "Nivel 1",
+            Self::Tier2 => "Nivel 2",
+            Self::Tier3 => "Nivel 3",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
+}
+
+/// Datos estructurados de un aviso de Twitch (`USERNOTICE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatNotice {
+    Sub {
+        plan: SubPlan,
+    },
+    Resub {
+        plan: SubPlan,
+        cumulative_months: u64,
+        streak_months: Option<u64>,
+    },
+    SubGift {
+        plan: SubPlan,
+        recipient: String,
+        anonymous: bool,
+    },
+    SubMysteryGift {
+        plan: SubPlan,
+        count: u64,
+        anonymous: bool,
+    },
+    GiftPaidUpgrade,
+    PrimePaidUpgrade {
+        plan: SubPlan,
+    },
+    Raid {
+        viewers: u64,
+    },
+    Announcement {
+        color: Option<String>,
+    },
+    Other(String),
+}
+
+impl ChatNotice {
+    /// Indica si el nombre del autor se muestra en negrita delante del texto en la cabecera.
+    pub fn shows_sender_in_header(&self) -> bool {
+        !matches!(
+            self,
+            Self::SubGift {
+                anonymous: true,
+                ..
+            } | Self::SubMysteryGift {
+                anonymous: true,
+                ..
+            } | Self::Announcement { .. }
+                | Self::Other(_)
+        )
+    }
+}
+
+/// Formatea un entero con separador de miles con punto (estilo español): `1234` → `"1.234"`.
+pub fn format_thousands_es(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Construye en español el texto de un aviso estructurado de Twitch (sin usar `system-msg`,
+/// salvo como respaldo para eventos desconocidos).
+pub fn format_notice(notice: &ChatNotice) -> String {
+    match notice {
+        ChatNotice::Sub { plan } => format!("se ha suscrito con {}.", plan.label()),
+        ChatNotice::Resub {
+            plan,
+            cumulative_months,
+            streak_months,
+        } => {
+            let months_word = if *cumulative_months == 1 {
+                "mes"
+            } else {
+                "meses"
+            };
+            let mut text = format!(
+                "se ha suscrito con {}. ¡Lleva {cumulative_months} {months_word}!",
+                plan.label()
+            );
+            if let Some(streak) = streak_months.filter(|&s| s > 0) {
+                let streak_word = if streak == 1 { "mes" } else { "meses" };
+                text.push_str(&format!(" Racha de {streak} {streak_word}."));
+            }
+            text
+        }
+        ChatNotice::SubGift {
+            plan,
+            recipient,
+            anonymous,
+        } => {
+            if *anonymous {
+                format!(
+                    "Un anónimo ha regalado una suscripción de {} a {recipient}.",
+                    plan.label()
+                )
+            } else {
+                format!(
+                    "ha regalado una suscripción de {} a {recipient}.",
+                    plan.label()
+                )
+            }
+        }
+        ChatNotice::SubMysteryGift {
+            plan,
+            count,
+            anonymous,
+        } => {
+            let noun = if *count == 1 {
+                "suscripción"
+            } else {
+                "suscripciones"
+            };
+            if *anonymous {
+                format!(
+                    "Un anónimo va a regalar {count} {noun} de {} a la comunidad.",
+                    plan.label()
+                )
+            } else {
+                format!(
+                    "va a regalar {count} {noun} de {} a la comunidad.",
+                    plan.label()
+                )
+            }
+        }
+        ChatNotice::GiftPaidUpgrade => "sigue con la suscripción que le regalaron.".to_string(),
+        ChatNotice::PrimePaidUpgrade { plan } => {
+            format!("ha pasado de Prime a {}.", plan.label())
+        }
+        ChatNotice::Raid { viewers } => {
+            let noun = if *viewers == 1 {
+                "espectador"
+            } else {
+                "espectadores"
+            };
+            format!(
+                "llega con una raid de {} {noun}.",
+                format_thousands_es(*viewers)
+            )
+        }
+        ChatNotice::Announcement { .. } => "Anuncio".to_string(),
+        ChatNotice::Other(sys) => sys.clone(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatLine {
     pub id: String,
@@ -50,6 +235,8 @@ pub struct ChatLine {
     pub twitch_emotes: Vec<(usize, usize, String)>,
     pub kind: LineKind,
     pub system_text: Option<String>,
+    /// Datos estructurados de `USERNOTICE` (suscripciones, regalos, raids, anuncios…).
+    pub notice: Option<ChatNotice>,
     pub time: DateTime<Local>,
     pub reply_to: Option<(String, String)>,
     pub bits: Option<u64>,
@@ -267,6 +454,7 @@ fn from_privmsg(m: PrivmsgMessage) -> ChatLine {
             LineKind::Normal
         },
         system_text: None,
+        notice: None,
         time: m.server_timestamp.with_timezone(&Local),
         reply_to: m
             .reply_parent
@@ -280,7 +468,85 @@ fn from_privmsg(m: PrivmsgMessage) -> ChatLine {
     }
 }
 
+fn notice_from_usernotice(m: &UserNoticeMessage) -> ChatNotice {
+    match &m.event {
+        UserNoticeEvent::SubOrResub {
+            is_resub: false,
+            sub_plan,
+            ..
+        } => ChatNotice::Sub {
+            plan: SubPlan::parse(sub_plan),
+        },
+        UserNoticeEvent::SubOrResub {
+            is_resub: true,
+            cumulative_months,
+            streak_months,
+            sub_plan,
+            ..
+        } => ChatNotice::Resub {
+            plan: SubPlan::parse(sub_plan),
+            cumulative_months: *cumulative_months,
+            streak_months: *streak_months,
+        },
+        UserNoticeEvent::SubGift {
+            is_sender_anonymous,
+            recipient,
+            sub_plan,
+            ..
+        } => ChatNotice::SubGift {
+            plan: SubPlan::parse(sub_plan),
+            recipient: recipient.name.clone(),
+            anonymous: *is_sender_anonymous,
+        },
+        UserNoticeEvent::SubMysteryGift {
+            mass_gift_count,
+            sub_plan,
+            ..
+        } => ChatNotice::SubMysteryGift {
+            plan: SubPlan::parse(sub_plan),
+            count: *mass_gift_count,
+            anonymous: false,
+        },
+        UserNoticeEvent::AnonSubMysteryGift {
+            mass_gift_count,
+            sub_plan,
+        } => ChatNotice::SubMysteryGift {
+            plan: SubPlan::parse(sub_plan),
+            count: *mass_gift_count,
+            anonymous: true,
+        },
+        UserNoticeEvent::GiftPaidUpgrade { .. } | UserNoticeEvent::AnonGiftPaidUpgrade { .. } => {
+            ChatNotice::GiftPaidUpgrade
+        }
+        UserNoticeEvent::Raid { viewer_count, .. } => ChatNotice::Raid {
+            viewers: *viewer_count,
+        },
+        UserNoticeEvent::Announcement { color } => ChatNotice::Announcement {
+            color: color.clone(),
+        },
+        _ if m.event_id == "primepaidupgrade" => {
+            let plan = m
+                .source
+                .tags
+                .0
+                .get("msg-param-sub-plan")
+                .map(String::as_str)
+                .unwrap_or("1000");
+            ChatNotice::PrimePaidUpgrade {
+                plan: SubPlan::parse(plan),
+            }
+        }
+        _ => ChatNotice::Other(m.system_message.clone()),
+    }
+}
+
 fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
+    let notice = notice_from_usernotice(&m);
+    let system_text = Some(format_notice(&notice));
+    let text = m
+        .message_text
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_default();
     ChatLine {
         id: m.message_id,
         channel: m.channel_login,
@@ -290,9 +556,10 @@ fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
         color: color(m.name_color),
         badges: badges(&m.badges),
         twitch_emotes: emote_ranges(&m.emotes),
-        text: m.message_text.unwrap_or_default(),
+        text,
         kind: LineKind::System,
-        system_text: Some(m.system_message),
+        system_text,
+        notice: Some(notice),
         time: m.server_timestamp.with_timezone(&Local),
         reply_to: None,
         bits: None,
@@ -755,5 +1022,244 @@ mod tests {
             r"javascript:alert(1) file:///C:/x http:// www. WWW.\\servidor\x http://localhost";
         let tokens = tokenize(text, &[], |w| m.get(w));
         assert_eq!(tokens, vec![Token::Text(text.into())]);
+    }
+
+    #[test]
+    fn sub_plan_labels_match_spanish_tiers() {
+        assert_eq!(SubPlan::parse("Prime").label(), "Prime");
+        assert_eq!(SubPlan::parse("1000").label(), "Nivel 1");
+        assert_eq!(SubPlan::parse("2000").label(), "Nivel 2");
+        assert_eq!(SubPlan::parse("3000").label(), "Nivel 3");
+        assert_eq!(SubPlan::parse("Custom").label(), "Custom");
+    }
+
+    #[test]
+    fn format_notice_renders_every_event_in_spanish() {
+        assert_eq!(
+            format_notice(&ChatNotice::Sub {
+                plan: SubPlan::Prime
+            }),
+            "se ha suscrito con Prime."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Sub {
+                plan: SubPlan::Tier2
+            }),
+            "se ha suscrito con Nivel 2."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::Resub {
+                plan: SubPlan::Tier1,
+                cumulative_months: 4,
+                streak_months: None,
+            }),
+            "se ha suscrito con Nivel 1. ¡Lleva 4 meses!"
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Resub {
+                plan: SubPlan::Tier1,
+                cumulative_months: 1,
+                streak_months: Some(1),
+            }),
+            "se ha suscrito con Nivel 1. ¡Lleva 1 mes! Racha de 1 mes."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Resub {
+                plan: SubPlan::Tier3,
+                cumulative_months: 12,
+                streak_months: Some(2),
+            }),
+            "se ha suscrito con Nivel 3. ¡Lleva 12 meses! Racha de 2 meses."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::SubGift {
+                plan: SubPlan::Tier1,
+                recipient: "Carlos".into(),
+                anonymous: false,
+            }),
+            "ha regalado una suscripción de Nivel 1 a Carlos."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::SubGift {
+                plan: SubPlan::Tier2,
+                recipient: "Lucía".into(),
+                anonymous: true,
+            }),
+            "Un anónimo ha regalado una suscripción de Nivel 2 a Lucía."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 5,
+                anonymous: false,
+            }),
+            "va a regalar 5 suscripciones de Nivel 1 a la comunidad."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 1,
+                anonymous: false,
+            }),
+            "va a regalar 1 suscripción de Nivel 1 a la comunidad."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 5,
+                anonymous: true,
+            }),
+            "Un anónimo va a regalar 5 suscripciones de Nivel 1 a la comunidad."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier3,
+                count: 1,
+                anonymous: true,
+            }),
+            "Un anónimo va a regalar 1 suscripción de Nivel 3 a la comunidad."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::GiftPaidUpgrade),
+            "sigue con la suscripción que le regalaron."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::PrimePaidUpgrade {
+                plan: SubPlan::Tier1
+            }),
+            "ha pasado de Prime a Nivel 1."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::Raid { viewers: 1234 }),
+            "llega con una raid de 1.234 espectadores."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Raid { viewers: 1 }),
+            "llega con una raid de 1 espectador."
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Raid { viewers: 1_000_000 }),
+            "llega con una raid de 1.000.000 espectadores."
+        );
+
+        assert_eq!(
+            format_notice(&ChatNotice::Announcement {
+                color: Some("PURPLE".into())
+            }),
+            "Anuncio"
+        );
+        assert_eq!(
+            format_notice(&ChatNotice::Other("Mensaje cualquiera".into())),
+            "Mensaje cualquiera"
+        );
+    }
+
+    fn parse_usernotice(raw: &str) -> ChatLine {
+        let irc = twitch_irc::message::IRCMessage::parse(raw).expect("IRC válido");
+        let server = ServerMessage::try_from(irc).expect("ServerMessage válido");
+        match convert(server).expect("ChatEvent esperado") {
+            ChatEvent::Line(line) => *line,
+            other => panic!("se esperaba ChatEvent::Line, recibido: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_usernotice_extracts_structured_events_ignoring_english_system_msg() {
+        let sub = parse_usernotice(
+            "@badge-info=subscriber/0;badges=subscriber/0,premium/1;color=#8A2BE2;display-name=Ana;emotes=;flags=;id=id-sub;login=ana;mod=0;msg-id=sub;msg-param-cumulative-months=1;msg-param-months=0;msg-param-should-share-streak=0;msg-param-sub-plan-name=Plan;msg-param-sub-plan=Prime;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            sub.notice,
+            Some(ChatNotice::Sub {
+                plan: SubPlan::Prime
+            })
+        );
+        assert_eq!(
+            sub.system_text.as_deref(),
+            Some("se ha suscrito con Prime.")
+        );
+        assert!(sub.text.is_empty());
+
+        let resub = parse_usernotice(
+            "@badge-info=subscriber/4;badges=subscriber/3;color=#FF0000;display-name=Luis;emotes=25:0-4;flags=;id=id-resub;login=luis;mod=0;msg-id=resub;msg-param-cumulative-months=4;msg-param-months=0;msg-param-should-share-streak=1;msg-param-streak-months=2;msg-param-sub-plan-name=Plan;msg-param-sub-plan=1000;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=11;user-type= :tmi.twitch.tv USERNOTICE #canal :Kappa grande!",
+        );
+        assert_eq!(
+            resub.notice,
+            Some(ChatNotice::Resub {
+                plan: SubPlan::Tier1,
+                cumulative_months: 4,
+                streak_months: Some(2),
+            })
+        );
+        assert_eq!(resub.text, "Kappa grande!");
+        assert_eq!(resub.twitch_emotes, vec![(0, 5, "25".to_string())]);
+
+        let subgift = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Marta;emotes=;flags=;id=id-gift;login=marta;mod=0;msg-id=subgift;msg-param-gift-months=1;msg-param-months=1;msg-param-recipient-display-name=Pepe;msg-param-recipient-id=20;msg-param-recipient-user-name=pepe;msg-param-sub-plan-name=Plan;msg-param-sub-plan=1000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=12;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            subgift.notice,
+            Some(ChatNotice::SubGift {
+                plan: SubPlan::Tier1,
+                recipient: "Pepe".into(),
+                anonymous: false,
+            })
+        );
+
+        let mystery_anon = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=AnAnonymousGifter;emotes=;flags=;id=id-mg;login=ananonymousgifter;mod=0;msg-id=submysterygift;msg-param-mass-gift-count=5;msg-param-sub-plan=1000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=274598607;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            mystery_anon.notice,
+            Some(ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 5,
+                anonymous: true,
+            })
+        );
+
+        let gift_upgrade = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-gpu;login=eva;mod=0;msg-id=giftpaidupgrade;msg-param-sender-login=marta;msg-param-sender-name=Marta;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(gift_upgrade.notice, Some(ChatNotice::GiftPaidUpgrade));
+
+        let prime_upgrade = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Noa;emotes=;flags=;id=id-ppu;login=noa;mod=0;msg-id=primepaidupgrade;msg-param-sub-plan=1000;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=14;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            prime_upgrade.notice,
+            Some(ChatNotice::PrimePaidUpgrade {
+                plan: SubPlan::Tier1
+            })
+        );
+
+        let raid = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Ibai;emotes=;flags=;id=id-raid;login=ibai;mod=0;msg-id=raid;msg-param-displayName=Ibai;msg-param-login=ibai;msg-param-profileImageURL=https://example.com/p.png;msg-param-viewerCount=1234;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=15;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(raid.notice, Some(ChatNotice::Raid { viewers: 1234 }));
+
+        let ann = parse_usernotice(
+            "@badge-info=;badges=moderator/1;color=#00FF00;display-name=Mod;emotes=;flags=;id=id-ann;login=mod;mod=1;msg-id=announcement;msg-param-color=BLUE;room-id=1;subscriber=0;system-msg=;tmi-sent-ts=1700000000000;user-id=16;user-type= :tmi.twitch.tv USERNOTICE #canal :Recordatorio importante",
+        );
+        assert_eq!(
+            ann.notice,
+            Some(ChatNotice::Announcement {
+                color: Some("BLUE".into())
+            })
+        );
+        assert_eq!(ann.text, "Recordatorio importante");
+
+        let other = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Alguien;emotes=;flags=;id=id-other;login=alguien;mod=0;msg-id=bitsbadgetier;msg-param-threshold=1000;room-id=1;subscriber=0;system-msg=Alguien\\sunlocked\\s1000\\sbits\\sbadge;tmi-sent-ts=1700000000000;user-id=17;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            other.notice,
+            Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()))
+        );
     }
 }

@@ -114,6 +114,7 @@ pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
         twitch_emotes: Vec::new(),
         kind: chat::LineKind::System,
         system_text: Some(text.to_string()),
+        notice: None,
         time: chrono::Local::now(),
         reply_to: None,
         bits: None,
