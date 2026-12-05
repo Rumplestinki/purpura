@@ -1,5 +1,7 @@
 //! Panel de chat: mensajes, entrada y momentos (la tarjeta de usuario está en `user_card`).
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::chat_store::ChannelChat;
@@ -180,8 +182,15 @@ impl App {
         // La confirmación de moderación va arriba: así se reserva su sitio antes de medir la lista.
         self.draw_pending(ui, chat);
 
+        let preview_tokens = self.cached_input_preview(ui.ctx(), chat);
+        let preview_h = if preview_tokens.is_some() {
+            (self.cfg.chat_font_size * 2.0).round() + 16.0
+        } else {
+            0.0
+        };
+
         // Mensajes, o la tarjeta del usuario elegido en su lugar.
-        let input_h = 64.0 + if chat.reply_to.is_some() { 44.0 } else { 0.0 };
+        let input_h = 64.0 + if chat.reply_to.is_some() { 44.0 } else { 0.0 } + preview_h;
         // Con poco sitio (chat debajo y una confirmación abierta) la lista cede antes que la
         // entrada, que debe seguir visible.
         let list_h = (ui.available_height() - input_h).max(30.0);
@@ -202,6 +211,9 @@ impl App {
             && draw_reply_banner(ui, &target, chat.picker.open)
         {
             chat.reply_to = None;
+        }
+        if let Some(tokens) = preview_tokens.as_deref() {
+            draw_input_preview(ui, tokens, self.cfg.chat_font_size, &mut self.images);
         }
         let logged = self.logged_in();
         let input_id = egui::Id::unique(("chat_input", chat.login.as_str()));
@@ -557,6 +569,31 @@ impl App {
         }
     }
 
+    /// Obtiene los tokens de vista previa del cuadro de entrada (sólo si contienen algún emote
+    /// conocido), reutilizando la caché en memoria temporal de `egui` para no tokenizar por fotograma.
+    fn cached_input_preview(
+        &self,
+        ctx: &egui::Context,
+        chat: &ChannelChat,
+    ) -> Option<Arc<[Token]>> {
+        if chat.input.trim().is_empty() {
+            return None;
+        }
+        let catalog = InputEmoteCatalog {
+            twitch: &chat.twitch_emotes,
+            twitch_ver: chat.twitch_emotes_ver,
+            channel: &chat.emotes,
+            channel_ver: chat.emotes_ver,
+            global: &self.global_emotes,
+            global_ver: self.global_emotes_ver,
+        };
+        let id = egui::Id::unique(("chat_input_preview", chat.login.as_str()));
+        ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<InputPreviewCache>(id);
+            cache.get_or_build(&chat.input, &catalog)
+        })
+    }
+
     fn draw_moments_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         chat.unread_moments = 0;
         ui.label(
@@ -655,6 +692,93 @@ impl App {
             self.save_clip(i, Some(t));
         }
     }
+}
+
+/// Catálogo de emotes y versiones que invalidan la caché de vista previa del campo de entrada.
+struct InputEmoteCatalog<'a> {
+    twitch: &'a [crate::helix::TwitchEmote],
+    twitch_ver: u64,
+    channel: &'a crate::emotes::EmoteMap,
+    channel_ver: u64,
+    global: &'a crate::emotes::EmoteMap,
+    global_ver: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputPreviewKey {
+    text: String,
+    twitch_ver: u64,
+    channel_ver: u64,
+    global_ver: u64,
+}
+
+/// Caché de tokenización para la vista previa de emotes al escribir: sólo vuelve a tokenizar
+/// cuando cambia el texto o alguna versión de los catálogos de emotes.
+#[derive(Debug, Clone, Default)]
+struct InputPreviewCache {
+    key: Option<InputPreviewKey>,
+    tokens: Arc<[Token]>,
+    has_emote: bool,
+    rebuilds: usize,
+}
+
+impl InputPreviewCache {
+    fn matches(&self, text: &str, catalog: &InputEmoteCatalog<'_>) -> bool {
+        self.key.as_ref().is_some_and(|k| {
+            k.text == text
+                && k.twitch_ver == catalog.twitch_ver
+                && k.channel_ver == catalog.channel_ver
+                && k.global_ver == catalog.global_ver
+        })
+    }
+
+    fn get_or_build(
+        &mut self,
+        text: &str,
+        catalog: &InputEmoteCatalog<'_>,
+    ) -> Option<Arc<[Token]>> {
+        if self.matches(text, catalog) {
+            return self.has_emote.then(|| Arc::clone(&self.tokens));
+        }
+        let body = text.strip_prefix("/me ").unwrap_or(text);
+        let tokens: Arc<[Token]> = if body.trim().is_empty() {
+            Arc::from([])
+        } else {
+            let (_, toks) =
+                tokenize_own_message(body, catalog.twitch, catalog.channel, catalog.global);
+            toks.into()
+        };
+        let has_emote = tokens.iter().any(|t| matches!(t, Token::Emote { .. }));
+        self.key = Some(InputPreviewKey {
+            text: text.to_string(),
+            twitch_ver: catalog.twitch_ver,
+            channel_ver: catalog.channel_ver,
+            global_ver: catalog.global_ver,
+        });
+        self.tokens = Arc::clone(&tokens);
+        self.has_emote = has_emote;
+        self.rebuilds += 1;
+        has_emote.then_some(tokens)
+    }
+}
+
+/// Dibuja la línea de vista previa de emotes encima del cuadro de escritura, usando el mismo
+/// dibujado de tokens que las líneas del chat y una etiqueta tenue «Vista previa».
+fn draw_input_preview(ui: &mut egui::Ui, tokens: &[Token], font: f32, images: &mut ImageCache) {
+    let frame = egui::Frame::new()
+        .fill(style::surface())
+        .stroke(egui::Stroke::new(1.0, style::border()))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 4));
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+            ui.label(widgets::faint("Vista previa").size(11.0));
+            draw_tokens(ui, tokens, font, style::TEXT, images);
+        });
+    });
+    ui.add_space(3.0);
 }
 
 /// Regla única que decide si se puede responder a `line` (menú contextual y botón al pasar
@@ -2063,5 +2187,190 @@ mod tests {
         // 3) Ruta heredada (user_card) con sólo (id, author) también recupera el texto original de chat.lines.
         let resolved = resolve_reply_from_chat(&chat, "parent-77".into(), "Ana".into());
         assert_eq!(resolved.text, "¿A qué hora empieza el torneo?");
+    }
+
+    #[test]
+    fn input_preview_cache_detects_twitch_7tv_bttv_and_ffz_emotes() {
+        use crate::emotes::{EmoteInfo, EmoteMap, Provider};
+
+        let twitch = vec![crate::helix::TwitchEmote {
+            id: "25".into(),
+            name: "Kappa".into(),
+            emote_type: "globals".into(),
+            owner_id: "0".into(),
+        }];
+        let mut channel = EmoteMap::new();
+        channel.insert(
+            "KEKW".into(),
+            EmoteInfo {
+                code: "KEKW".into(),
+                url: "https://cdn.7tv.app/emote/1/1x.webp".into(),
+                provider: Provider::SevenTv,
+                zero_width: false,
+            },
+        );
+        channel.insert(
+            "catJAM".into(),
+            EmoteInfo {
+                code: "catJAM".into(),
+                url: "https://cdn.betterttv.net/emote/2/1x".into(),
+                provider: Provider::Bttv,
+                zero_width: false,
+            },
+        );
+        let mut global = EmoteMap::new();
+        global.insert(
+            "ZrehplaR".into(),
+            EmoteInfo {
+                code: "ZrehplaR".into(),
+                url: "https://cdn.frankerfacez.com/emote/3/1".into(),
+                provider: Provider::Ffz,
+                zero_width: false,
+            },
+        );
+
+        let catalog = InputEmoteCatalog {
+            twitch: &twitch,
+            twitch_ver: 0,
+            channel: &channel,
+            channel_ver: 0,
+            global: &global,
+            global_ver: 0,
+        };
+        let mut cache = InputPreviewCache::default();
+        assert!(cache.get_or_build("", &catalog).is_none());
+        assert!(
+            cache
+                .get_or_build("hola sin emotes aquí", &catalog)
+                .is_none()
+        );
+
+        for (msg, expected_code, expected_src) in [
+            ("hola Kappa", "Kappa", "Twitch"),
+            ("vaya KEKW", "KEKW", "7TV"),
+            ("ritmo catJAM", "catJAM", "BTTV"),
+            ("mira ZrehplaR", "ZrehplaR", "FFZ"),
+        ] {
+            let tokens = cache
+                .get_or_build(msg, &catalog)
+                .unwrap_or_else(|| panic!("debe mostrar vista previa para {msg:?}"));
+            assert!(
+                tokens.iter().any(|t| matches!(
+                    t,
+                    Token::Emote { code, source, .. }
+                        if code == expected_code && *source == expected_src
+                )),
+                "esperado emote {expected_code} ({expected_src}) en {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_preview_cache_reuses_result_until_text_or_catalog_version_changes() {
+        use crate::emotes::{EmoteInfo, EmoteMap, Provider};
+
+        let twitch = vec![crate::helix::TwitchEmote {
+            id: "25".into(),
+            name: "Kappa".into(),
+            emote_type: "globals".into(),
+            owner_id: "0".into(),
+        }];
+        let mut channel = EmoteMap::new();
+        channel.insert(
+            "KEKW".into(),
+            EmoteInfo {
+                code: "KEKW".into(),
+                url: "https://cdn.7tv.app/emote/1/1x.webp".into(),
+                provider: Provider::SevenTv,
+                zero_width: false,
+            },
+        );
+        let global = EmoteMap::new();
+        let make_cat = |tv, cv, gv| InputEmoteCatalog {
+            twitch: &twitch,
+            twitch_ver: tv,
+            channel: &channel,
+            channel_ver: cv,
+            global: &global,
+            global_ver: gv,
+        };
+
+        let mut cache = InputPreviewCache::default();
+        let cat = make_cat(1, 2, 3);
+        let first = cache
+            .get_or_build("hola Kappa", &cat)
+            .expect("debe haber emote");
+        let second = cache
+            .get_or_build("hola Kappa", &cat)
+            .expect("debe reutilizar caché");
+        assert_eq!(cache.rebuilds, 1, "sin cambios no debe retokenizar");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Sin emotes también queda en caché sin retokenizar en el siguiente fotograma.
+        assert!(cache.get_or_build("solo texto", &cat).is_none());
+        assert_eq!(cache.rebuilds, 2);
+        assert!(cache.get_or_build("solo texto", &cat).is_none());
+        assert_eq!(
+            cache.rebuilds, 2,
+            "texto sin emotes tampoco debe retokenizar"
+        );
+
+        // Cambiar versiones del catálogo de emotes invalida la caché.
+        let _ = cache.get_or_build("hola KEKW", &make_cat(1, 2, 3));
+        assert_eq!(cache.rebuilds, 3);
+        let _ = cache.get_or_build("hola KEKW", &make_cat(2, 2, 3));
+        assert_eq!(cache.rebuilds, 4);
+        let _ = cache.get_or_build("hola KEKW", &make_cat(2, 3, 3));
+        assert_eq!(cache.rebuilds, 5);
+        let _ = cache.get_or_build("hola KEKW", &make_cat(2, 3, 4));
+        assert_eq!(cache.rebuilds, 6);
+        let _ = cache.get_or_build("hola KEKW", &make_cat(2, 3, 4));
+        assert_eq!(cache.rebuilds, 6);
+    }
+
+    #[test]
+    fn input_preview_renders_label_and_tokens() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let tokens = vec![
+            Token::Text("hola".into()),
+            Token::Emote {
+                code: "Kappa".into(),
+                url: crate::emotes::twitch_emote_url("25"),
+                zero_width: false,
+                source: "Twitch",
+            },
+        ];
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_input_preview(ui, &tokens, 14.0, &mut images);
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Text(ts) = &clipped.shape {
+                    Some(ts.galley.job.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Vista previa"),
+            "debe mostrar etiqueta 'Vista previa': {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "hola"),
+            "debe dibujar los tokens del mensaje: {texts:?}"
+        );
     }
 }
