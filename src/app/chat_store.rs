@@ -14,6 +14,12 @@ pub struct ChannelChat {
     pub lines: VecDeque<chat::ChatLine>,
     /// Versión que sube al añadir, borrar o retokenizar mensajes (invalida cachés de lista).
     pub(super) lines_version: u64,
+    /// Si el usuario pausó el desplazamiento del chat (permite crecer hasta `PAUSED_MAX_CHAT_LINES`).
+    pub(super) paused: bool,
+    /// Total de líneas descartadas por delante en este canal (índice lógico de `lines[0]`).
+    pub(super) dropped_lines: u64,
+    /// Instantánea congelada de la lista mientras el chat está en pausa.
+    pub(super) pause_view: Option<super::chat_list::PausedView>,
     pub emotes: EmoteMap,
     pub(super) emotes_ver: u64,
     pub is_mod: bool,
@@ -54,6 +60,9 @@ impl ChannelChat {
             room_id: None,
             lines: VecDeque::new(),
             lines_version: 0,
+            paused: false,
+            dropped_lines: 0,
+            pause_view: None,
             emotes: EmoteMap::new(),
             emotes_ver: 0,
             is_mod: false,
@@ -85,6 +94,8 @@ impl ChannelChat {
 }
 
 pub const MAX_CHAT_LINES: usize = 1500;
+/// Tope acotado de memoria mientras el usuario lee el chat en pausa.
+pub const PAUSED_MAX_CHAT_LINES: usize = 2 * MAX_CHAT_LINES;
 
 /// Línea informativa local (avisos del sistema o de moderación).
 pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
@@ -120,13 +131,60 @@ impl ChannelChat {
         self.lines_version = self.lines_version.wrapping_add(1);
     }
 
+    /// Límite vigente de mensajes retenidos en memoria según si el chat está en pausa.
+    pub(super) fn line_limit(&self) -> usize {
+        if self.paused {
+            PAUSED_MAX_CHAT_LINES
+        } else {
+            MAX_CHAT_LINES
+        }
+    }
+
+    /// Índice lógico exclusivo siguiente al último mensaje almacenado.
+    pub(super) fn total_pushed(&self) -> u64 {
+        self.dropped_lines.saturating_add(self.lines.len() as u64)
+    }
+
+    /// Recorta por delante hasta `line_limit()`, actualizando `dropped_lines`.
+    pub(super) fn trim_to_limit(&mut self) -> usize {
+        let limit = self.line_limit();
+        let mut removed = 0;
+        while self.lines.len() > limit {
+            self.lines.pop_front();
+            removed += 1;
+        }
+        self.dropped_lines = self.dropped_lines.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Inserta una línea respetando el límite actual (normal o en pausa) e invalida cachés.
+    pub(super) fn push_chat_line(&mut self, line: chat::ChatLine) -> usize {
+        self.lines.push_back(line);
+        let removed = self.trim_to_limit();
+        self.bump_lines();
+        removed
+    }
+
+    /// Activa o desactiva el modo pausa. Al reanudar recorta al límite normal.
+    pub(super) fn set_paused(&mut self, paused: bool) -> usize {
+        if self.paused == paused {
+            return 0;
+        }
+        self.paused = paused;
+        if !paused {
+            let removed = self.trim_to_limit();
+            if removed > 0 {
+                self.bump_lines();
+            }
+            removed
+        } else {
+            0
+        }
+    }
+
     /// Añade un aviso local a este chat (útil mientras el chat está "prestado" a la vista).
     pub fn local_notice(&mut self, text: &str) {
-        self.lines.push_back(make_system_line(&self.login, text));
-        while self.lines.len() > MAX_CHAT_LINES {
-            self.lines.pop_front();
-        }
-        self.bump_lines();
+        self.push_chat_line(make_system_line(&self.login, text));
     }
 
     /// Registra un momento detectado en este chat, respetando `enabled`, el contador
@@ -218,10 +276,13 @@ impl App {
             }
         }
         let live = std::mem::take(&mut chat.lines);
+        let had_fresh = !fresh.is_empty();
         chat.lines = fresh.into_iter().chain(live).collect();
-        while chat.lines.len() > MAX_CHAT_LINES {
-            chat.lines.pop_front();
+        if had_fresh && chat.pause_view.is_some() {
+            chat.pause_view = None;
+            chat.set_paused(false);
         }
+        chat.trim_to_limit();
         chat.bump_lines();
     }
 
@@ -275,7 +336,11 @@ impl App {
             }
             ChatEvent::ClearAll { channel } => {
                 if let Some(chat) = self.chats.get_mut(&channel) {
+                    let cleared = chat.lines.len();
                     chat.lines.clear();
+                    chat.dropped_lines = chat.dropped_lines.saturating_add(cleared as u64);
+                    chat.pause_view = None;
+                    chat.set_paused(false);
                     chat.bump_lines();
                 }
                 self.system_line(&channel, "Un moderador limpió el chat.");
@@ -437,11 +502,7 @@ impl App {
                 chat.chatters.pop_front();
             }
         }
-        chat.lines.push_back(line);
-        while chat.lines.len() > MAX_CHAT_LINES {
-            chat.lines.pop_front();
-        }
-        chat.bump_lines();
+        chat.push_chat_line(line);
         if let Some(m) = detected {
             self.record_moment(&channel, m);
         }
@@ -508,5 +569,84 @@ mod tests {
         let past_cap = chat.last_moment_at.expect("marca tras el tope");
         assert_eq!(chat.moments.len(), 60);
         assert!(past_cap >= at_cap);
+    }
+
+    fn numbered_line(channel: &str, n: usize) -> crate::chat::ChatLine {
+        let mut l = super::make_system_line(channel, "");
+        l.id = format!("msg-{n}");
+        l.login = "ana".into();
+        l.display = "Ana".into();
+        l.text = format!("mensaje {n}");
+        l.kind = crate::chat::LineKind::Normal;
+        l.system_text = None;
+        l
+    }
+
+    #[test]
+    fn paused_buffer_keeps_lines_up_to_double_cap_and_bounds_memory() {
+        assert_eq!(super::PAUSED_MAX_CHAT_LINES, 2 * super::MAX_CHAT_LINES);
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.set_paused(true);
+
+        let above_normal = super::MAX_CHAT_LINES + 400;
+        for n in 0..above_normal {
+            assert_eq!(chat.push_chat_line(numbered_line("ibai", n)), 0);
+        }
+        assert_eq!(chat.lines.len(), above_normal);
+        assert_eq!(chat.dropped_lines, 0);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-0"));
+
+        // Al superar el límite de pausa se descartan sólo las más antiguas para acotar memoria.
+        let extra = super::PAUSED_MAX_CHAT_LINES - above_normal + 25;
+        let mut total_dropped = 0;
+        for n in above_normal..(above_normal + extra) {
+            total_dropped += chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), super::PAUSED_MAX_CHAT_LINES);
+        assert_eq!(total_dropped, 25);
+        assert_eq!(chat.dropped_lines, 25);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-25"));
+        assert_eq!(
+            chat.total_pushed(),
+            (above_normal + extra) as u64,
+            "total_pushed debe reflejar líneas descartadas más las presentes"
+        );
+    }
+
+    #[test]
+    fn resuming_trims_paused_buffer_back_to_normal_cap() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.set_paused(true);
+        let total = super::MAX_CHAT_LINES + 350;
+        for n in 0..total {
+            chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), total);
+        let version_before = chat.lines_version;
+
+        let trimmed = chat.set_paused(false);
+        assert_eq!(trimmed, 350);
+        assert_eq!(chat.lines.len(), super::MAX_CHAT_LINES);
+        assert_eq!(chat.dropped_lines, 350);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-350"));
+        assert_eq!(
+            chat.lines.back().map(|l| l.id.as_str()),
+            Some(format!("msg-{}", total - 1).as_str())
+        );
+        assert_ne!(
+            chat.lines_version, version_before,
+            "recortar al reanudar debe invalidar la caché de líneas"
+        );
+    }
+
+    #[test]
+    fn unpaused_chat_keeps_normal_cap() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        for n in 0..(super::MAX_CHAT_LINES + 10) {
+            chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), super::MAX_CHAT_LINES);
+        assert_eq!(chat.dropped_lines, 10);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-10"));
     }
 }

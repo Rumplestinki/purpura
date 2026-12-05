@@ -611,10 +611,7 @@ impl App {
                 highlight: false,
                 historical: false,
             };
-            chat.lines.push_back(line);
-            while chat.lines.len() > super::chat_store::MAX_CHAT_LINES {
-                chat.lines.pop_front();
-            }
+            chat.push_chat_line(line);
         }
     }
 

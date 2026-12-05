@@ -15,6 +15,8 @@ use crate::chat::ChatLine;
 const VISIBLE_LINES: usize = 220;
 /// Margen en puntos desde el fondo del chat para considerar que el usuario pausó el desplazamiento.
 const PAUSED_SCROLL_MARGIN: f32 = 40.0;
+/// Tope visual del contador de mensajes nuevos en el botón de chat en pausa.
+const PAUSED_NEW_CAP: usize = 99;
 /// Alto aproximado de una línea de chat, para saber si está a la vista antes de dibujarla.
 /// Generoso a propósito: un mensaje largo que empieza por encima del borde puede tener
 /// emotes a la vista.
@@ -196,11 +198,441 @@ fn line_at<'a>(
     src: usize,
     idx: usize,
 ) -> Option<&'a ChatLine> {
+    channel_at(chat, others, src).and_then(|c| c.lines.get(idx))
+}
+
+fn channel_at<'a>(
+    chat: &'a ChannelChat,
+    others: &'a [ChannelChat],
+    src: usize,
+) -> Option<&'a ChannelChat> {
     if src == 0 {
-        chat.lines.get(idx)
+        Some(chat)
     } else {
-        others.get(src - 1).and_then(|c| c.lines.get(idx))
+        others.get(src - 1)
     }
+}
+
+fn find_channel_src<'a>(
+    chat: &'a ChannelChat,
+    others: &'a [ChannelChat],
+    login: &str,
+) -> Option<(usize, &'a ChannelChat)> {
+    if chat.login == login {
+        Some((0, chat))
+    } else {
+        others
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.login == login)
+            .map(|(i, c)| (i + 1, c))
+    }
+}
+
+/// Texto del botón flotante mientras el chat está en pausa.
+pub(super) fn paused_button_label(new_messages: usize) -> String {
+    match new_messages {
+        0 => "⏸ Chat en pausa · ir al final".to_string(),
+        1 => "⏸ Chat en pausa · 1 nuevo · ir al final".to_string(),
+        2..=PAUSED_NEW_CAP => format!("⏸ Chat en pausa · {new_messages} nuevos · ir al final"),
+        _ => format!("⏸ Chat en pausa · {PAUSED_NEW_CAP}+ nuevos · ir al final"),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PausedRow {
+    chan_idx: usize,
+    seq: u64,
+    height: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PausedChannel {
+    login: String,
+    last_counted_seq: u64,
+}
+
+/// Instantánea congelada de las filas visibles al pausar el chat: mantiene fija la vista
+/// mientras llegan mensajes nuevos y compensa el desplazamiento si se excede el tope de pausa.
+#[derive(Debug, Clone)]
+pub(super) struct PausedView {
+    pub(super) combined: bool,
+    channels: Vec<PausedChannel>,
+    rows: Vec<PausedRow>,
+    pub(super) new_count: usize,
+    evicted_any: bool,
+    last_offset: f32,
+}
+
+impl PausedView {
+    pub(super) fn capture(
+        combined: bool,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        rendered: &[(usize, usize, f32)],
+        last_offset: f32,
+    ) -> Self {
+        let channels = std::iter::once(chat)
+            .chain(others.iter())
+            .map(|c| PausedChannel {
+                login: c.login.clone(),
+                last_counted_seq: c.total_pushed(),
+            })
+            .collect();
+        let rows = rendered
+            .iter()
+            .filter_map(|&(src, idx, height)| {
+                let c = channel_at(chat, others, src)?;
+                Some(PausedRow {
+                    chan_idx: src,
+                    seq: c.dropped_lines.saturating_add(idx as u64),
+                    height,
+                })
+            })
+            .collect();
+        Self {
+            combined,
+            channels,
+            rows,
+            new_count: 0,
+            evicted_any: false,
+            last_offset,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Cuenta los mensajes visibles llegados desde el último fotograma en todos los canales activos.
+    pub(super) fn sync_incoming(
+        &mut self,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        filter: &LineFilter<'_>,
+    ) {
+        for c in std::iter::once(chat).chain(others.iter()) {
+            let total = c.total_pushed();
+            let Some(ch) = self.channels.iter_mut().find(|ch| ch.login == c.login) else {
+                self.channels.push(PausedChannel {
+                    login: c.login.clone(),
+                    last_counted_seq: total,
+                });
+                continue;
+            };
+            if total > ch.last_counted_seq {
+                let start_seq = ch.last_counted_seq.max(c.dropped_lines);
+                let start_idx = (start_seq - c.dropped_lines) as usize;
+                for line in c.lines.iter().skip(start_idx) {
+                    if filter.shows(line) {
+                        self.new_count = self.new_count.saturating_add(1);
+                    }
+                }
+                ch.last_counted_seq = total;
+            }
+        }
+    }
+
+    /// Quita de la instantánea las filas ya expulsadas de memoria y calcula el nuevo
+    /// desplazamiento vertical compensado para que las filas visibles no salten.
+    pub(super) fn prune_evicted_and_offset(
+        &mut self,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        current_offset: f32,
+    ) -> Option<f32> {
+        let mut y = 0.0_f32;
+        let mut removed_above = 0.0_f32;
+        let mut evicted_any = false;
+        let channels = &self.channels;
+        self.rows.retain(|row| {
+            let alive = channels
+                .get(row.chan_idx)
+                .and_then(|ch| find_channel_src(chat, others, &ch.login))
+                .is_some_and(|(_, c)| row.seq >= c.dropped_lines && row.seq < c.total_pushed());
+            let row_y = y;
+            y += row.height;
+            if !alive {
+                evicted_any = true;
+                if row_y < current_offset {
+                    removed_above += row.height;
+                }
+            }
+            alive
+        });
+        if evicted_any {
+            self.evicted_any = true;
+        }
+        (removed_above > 0.0).then(|| (current_offset - removed_above).max(0.0))
+    }
+
+    /// Reancla la vista a las líneas más antiguas aún disponibles si toda la instantánea fue
+    /// expulsada tras superar con creces el límite de pausa.
+    fn refill_from_oldest(
+        &mut self,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        entries: &[(usize, usize)],
+    ) {
+        let count = entries.len().min(VISIBLE_LINES);
+        self.rows.clear();
+        for &(src, idx) in &entries[..count] {
+            let Some(c) = channel_at(chat, others, src) else {
+                continue;
+            };
+            let chan_idx = match self.channels.iter().position(|ch| ch.login == c.login) {
+                Some(i) => i,
+                None => {
+                    self.channels.push(PausedChannel {
+                        login: c.login.clone(),
+                        last_counted_seq: c.total_pushed(),
+                    });
+                    self.channels.len() - 1
+                }
+            };
+            self.rows.push(PausedRow {
+                chan_idx,
+                seq: c.dropped_lines.saturating_add(idx as u64),
+                height: 0.0,
+            });
+        }
+    }
+
+    fn resolve_rows(
+        &self,
+        chat: &ChannelChat,
+        others: &[ChannelChat],
+        filter: &LineFilter<'_>,
+    ) -> Vec<(usize, usize, usize)> {
+        let mut resolved = Vec::with_capacity(self.rows.len());
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            let Some(ch) = self.channels.get(row.chan_idx) else {
+                continue;
+            };
+            let Some((src, c)) = find_channel_src(chat, others, &ch.login) else {
+                continue;
+            };
+            if row.seq < c.dropped_lines {
+                continue;
+            }
+            let idx = (row.seq - c.dropped_lines) as usize;
+            if let Some(line) = c.lines.get(idx)
+                && filter.shows(line)
+            {
+                resolved.push((row_idx, src, idx));
+            }
+        }
+        resolved
+    }
+
+    fn update_heights(&mut self, resolved: &[(usize, usize, usize)], heights: &[f32]) {
+        for row in &mut self.rows {
+            row.height = 0.0;
+        }
+        for (&(row_idx, _, _), &h) in resolved.iter().zip(heights) {
+            if let Some(row) = self.rows.get_mut(row_idx) {
+                row.height = h;
+            }
+        }
+    }
+}
+
+fn clear_pause(chat: &mut ChannelChat, others: &mut [ChannelChat]) {
+    chat.pause_view = None;
+    chat.set_paused(false);
+    for c in others {
+        c.pause_view = None;
+        c.set_paused(false);
+    }
+}
+
+fn draw_paused_banner(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    login: &str,
+    new_count: usize,
+) -> egui::Response {
+    let label = paused_button_label(new_count);
+    let pos = egui::pos2(rect.center().x - 80.0, rect.bottom() - 20.0);
+    egui::Area::new(egui::Id::unique(("chat_paused", login)))
+        .fixed_pos(pos)
+        .show(ctx, |ui| ui.add(widgets::accent_button(&label)))
+        .inner
+}
+
+struct ChatScrollPlan {
+    combined: bool,
+    pause_view: Option<PausedView>,
+    paused_resolved: Vec<(usize, usize, usize)>,
+    paused_slice: Vec<(usize, usize)>,
+    live_entries: Arc<[(usize, usize)]>,
+    live_skip: usize,
+    compensated_offset: Option<f32>,
+}
+
+impl ChatScrollPlan {
+    fn slice(&self) -> &[(usize, usize)] {
+        if self.pause_view.is_some() {
+            &self.paused_slice
+        } else {
+            &self.live_entries[self.live_skip..]
+        }
+    }
+}
+
+fn prepare_chat_scroll(
+    chat: &mut ChannelChat,
+    others: &mut [ChannelChat],
+    cache: &mut CombinedLinesCache,
+    filter: &LineFilter<'_>,
+    jump: bool,
+) -> ChatScrollPlan {
+    let combined = !others.is_empty();
+    if jump
+        || chat
+            .pause_view
+            .as_ref()
+            .is_some_and(|pv| pv.combined != combined)
+    {
+        clear_pause(chat, others);
+    }
+
+    let mut pause_view = chat.pause_view.take();
+    let mut compensated_offset = None;
+    let mut paused_resolved = Vec::new();
+    let mut paused_slice = Vec::new();
+    let mut live_entries = Arc::from([]);
+    let mut live_skip = 0;
+
+    if let Some(pv) = &mut pause_view {
+        pv.sync_incoming(chat, others, filter);
+        compensated_offset = pv.prune_evicted_and_offset(chat, others, pv.last_offset);
+        if pv.is_empty() {
+            let entries = cache.get_or_build(filter, chat, others);
+            pv.refill_from_oldest(chat, others, &entries);
+            compensated_offset = Some(0.0);
+        }
+        paused_resolved = pv.resolve_rows(chat, others, filter);
+        paused_slice = paused_resolved
+            .iter()
+            .map(|&(_, src, idx)| (src, idx))
+            .collect();
+    } else {
+        live_entries = cache.get_or_build(filter, chat, others);
+        live_skip = live_entries.len().saturating_sub(VISIBLE_LINES);
+    }
+
+    ChatScrollPlan {
+        combined,
+        pause_view,
+        paused_resolved,
+        paused_slice,
+        live_entries,
+        live_skip,
+        compensated_offset,
+    }
+}
+
+fn run_chat_scroll_plan(
+    ui: &mut egui::Ui,
+    chat: &mut ChannelChat,
+    others: &mut [ChannelChat],
+    plan: ChatScrollPlan,
+    list_h: f32,
+    jump: bool,
+    mut render_rows: impl FnMut(
+        &mut egui::Ui,
+        &ChannelChat,
+        &[ChannelChat],
+        &[(usize, usize)],
+        &mut Vec<f32>,
+    ),
+) -> Option<(egui::Rect, usize)> {
+    let slice = plan.slice();
+    let scroll_salt = ("chat_scroll", chat.login.as_str(), plan.combined);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(scroll_salt)
+        .max_height(list_h);
+    if jump {
+        area = area.vertical_scroll_offset(f32::MAX / 4.0);
+    } else if let Some(offset_y) = plan.compensated_offset {
+        area = area.vertical_scroll_offset(offset_y);
+    }
+    let mut heights = Vec::with_capacity(slice.len());
+    let out = area
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            render_rows(ui, chat, others, slice, &mut heights);
+        });
+    let current_offset = out.state.clamped_offset().y;
+    let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    let scrolled_up = current_offset < max_offset - PAUSED_SCROLL_MARGIN;
+
+    if let Some(mut pv) = plan.pause_view {
+        pv.update_heights(&plan.paused_resolved, &heights);
+        pv.last_offset = current_offset;
+        let keep_paused = scrolled_up || (max_offset <= 0.0 && pv.evicted_any && pv.new_count > 0);
+        if keep_paused {
+            let new_count = pv.new_count;
+            chat.pause_view = Some(pv);
+            chat.set_paused(true);
+            for c in others.iter_mut() {
+                c.set_paused(true);
+            }
+            Some((out.inner_rect, new_count))
+        } else {
+            clear_pause(chat, others);
+            None
+        }
+    } else if scrolled_up {
+        let rendered: Vec<(usize, usize, f32)> = slice
+            .iter()
+            .zip(heights.iter())
+            .map(|(&(src, idx), &h)| (src, idx, h))
+            .collect();
+        chat.pause_view = Some(PausedView::capture(
+            plan.combined,
+            chat,
+            others,
+            &rendered,
+            current_offset,
+        ));
+        chat.set_paused(true);
+        for c in others.iter_mut() {
+            c.set_paused(true);
+        }
+        Some((out.inner_rect, 0))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn chat_scroll_view(
+    ui: &mut egui::Ui,
+    chat: &mut ChannelChat,
+    others: &mut [ChannelChat],
+    cache: &mut CombinedLinesCache,
+    filter: &LineFilter<'_>,
+    list_h: f32,
+    jump: bool,
+    render_rows: impl FnMut(
+        &mut egui::Ui,
+        &ChannelChat,
+        &[ChannelChat],
+        &[(usize, usize)],
+        &mut Vec<f32>,
+    ),
+) -> Option<(egui::Rect, usize)> {
+    let plan = prepare_chat_scroll(chat, others, cache, filter, jump);
+    run_chat_scroll_plan(ui, chat, others, plan, list_h, jump, render_rows)
 }
 
 /// Filtros que decide el usuario; se aplican al dibujar (quitar un filtro recupera los mensajes).
@@ -256,7 +688,7 @@ impl App {
     ) -> Vec<LineAction> {
         // En el chat combinado se sacan un momento los demás chats del mosaico para poder
         // leer sus mensajes mientras se dibuja (dibujar necesita `&mut self`).
-        let others: Vec<ChannelChat> = if self.combined_chat_active() {
+        let mut others: Vec<ChannelChat> = if self.combined_chat_active() {
             self.mosaic_chat_logins()
                 .into_iter()
                 .filter(|l| *l != chat.login)
@@ -266,18 +698,13 @@ impl App {
             Vec::new()
         };
         let jump = std::mem::take(&mut chat.jump_bottom);
-        let (actions, paused) = self.draw_lines(ui, chat, &others, list_h, jump);
+        let (actions, paused) = self.draw_lines(ui, chat, &mut others, list_h, jump);
         for c in others {
             self.chats.insert(c.login.clone(), c);
         }
-        if let Some(r) = paused {
-            let pos = egui::pos2(r.center().x - 80.0, r.bottom() - 20.0);
-            let btn = egui::Area::new(egui::Id::unique(("chat_paused", chat.login.as_str())))
-                .fixed_pos(pos)
-                .show(ui.ctx(), |ui| {
-                    ui.add(widgets::accent_button("⏸ Chat en pausa · ir al final"))
-                });
-            if btn.inner.clicked() {
+        if let Some((r, new_count)) = paused {
+            let btn = draw_paused_banner(ui.ctx(), r, &chat.login, new_count);
+            if btn.clicked() {
                 chat.jump_bottom = true;
                 ui.ctx().request_repaint();
             }
@@ -285,54 +712,46 @@ impl App {
         actions
     }
 
-    /// Devuelve las acciones y, si el usuario ha subido (chat «en pausa»), la zona visible.
+    /// Devuelve las acciones y, si el usuario ha subido (chat «en pausa»), la zona visible y
+    /// cuántos mensajes nuevos se acumularon.
     fn draw_lines(
         &mut self,
         ui: &mut egui::Ui,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
+        chat: &mut ChannelChat,
+        others: &mut [ChannelChat],
         list_h: f32,
         jump: bool,
-    ) -> (Vec<LineAction>, Option<egui::Rect>) {
-        let me = self.session().map(|s| s.login).unwrap_or_default();
-        let entries = self.cached_visible_entries(chat, others, &me);
+    ) -> (Vec<LineAction>, Option<(egui::Rect, usize)>) {
         let combined = !others.is_empty();
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt(("chat_scroll", chat.login.as_str(), combined))
-            .max_height(list_h);
-        if jump {
-            area = area.vertical_scroll_offset(f32::MAX / 4.0);
-        }
-        let mut actions = Vec::new();
-        let out = area
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                self.render_chat_rows(ui, chat, others, &entries, combined, &mut actions);
-            });
-        let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        let paused = out.state.clamped_offset().y < max_offset - PAUSED_SCROLL_MARGIN;
-        (actions, paused.then_some(out.inner_rect))
-    }
-
-    fn cached_visible_entries(
-        &mut self,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
-        me: &str,
-    ) -> Arc<[(usize, usize)]> {
-        let hidden_words = self.hidden_words_cache.get(&self.cfg.hidden_words);
-        let filter = LineFilter {
-            me,
-            only_mentions: chat.only_mentions,
-            hide_bots: self.cfg.hide_bots,
-            bots: &self.cfg.bot_names,
-            hidden_words,
-            ignored: &self.cfg.ignored_users,
+        let me = self.session().map(|s| s.login).unwrap_or_default();
+        let plan = {
+            let hidden_words = self.hidden_words_cache.get(&self.cfg.hidden_words);
+            let filter = LineFilter {
+                me: &me,
+                only_mentions: chat.only_mentions,
+                hide_bots: self.cfg.hide_bots,
+                bots: &self.cfg.bot_names,
+                hidden_words,
+                ignored: &self.cfg.ignored_users,
+            };
+            prepare_chat_scroll(chat, others, &mut self.combined_chat_cache, &filter, jump)
         };
-        self.combined_chat_cache.get_or_build(&filter, chat, others)
+        let mut actions = Vec::new();
+        let paused = run_chat_scroll_plan(
+            ui,
+            chat,
+            others,
+            plan,
+            list_h,
+            jump,
+            |ui, chat, others, slice, heights| {
+                self.render_chat_rows(ui, chat, others, slice, combined, &mut actions, heights);
+            },
+        );
+        (actions, paused)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_chat_rows(
         &mut self,
         ui: &mut egui::Ui,
@@ -341,6 +760,7 @@ impl App {
         entries: &[(usize, usize)],
         combined: bool,
         actions: &mut Vec<LineAction>,
+        heights: &mut Vec<f32>,
     ) {
         let font = self.cfg.chat_font_size;
         let (gap, margin) = density_spacing(self.cfg.chat_density);
@@ -351,12 +771,13 @@ impl App {
             return;
         }
         let moderation_enabled = self.moderation_enabled();
-        let skip = entries.len().saturating_sub(VISIBLE_LINES);
         let mut prev_historical = false;
-        for &(src, idx) in &entries[skip..] {
+        for &(src, idx) in entries {
             let Some(line) = line_at(chat, others, src, idx) else {
+                heights.push(0.0);
                 continue;
             };
+            let y_before = ui.cursor().top();
             if prev_historical && !line.historical {
                 super::chat_view::history_divider(ui);
             }
@@ -375,6 +796,7 @@ impl App {
             if !matches!(a, LineAction::None) {
                 actions.push(a);
             }
+            heights.push((ui.cursor().top() - y_before).max(0.0));
         }
         self.images.still = false;
     }
@@ -415,6 +837,12 @@ impl App {
                 .clicked()
             {
                 self.cfg.mosaic_chat_combined = !on;
+                chat.pause_view = None;
+                chat.set_paused(false);
+                for c in self.chats.values_mut() {
+                    c.pause_view = None;
+                    c.set_paused(false);
+                }
                 self.mark_dirty();
             }
         }
@@ -630,5 +1058,283 @@ mod tests {
             "al llegar una línea nueva debe reconstruir"
         );
         assert_eq!(&*third, &[(1, 0), (0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn paused_button_label_formats_zero_singular_plural_and_cap() {
+        assert_eq!(paused_button_label(0), "⏸ Chat en pausa · ir al final");
+        assert_eq!(
+            paused_button_label(1),
+            "⏸ Chat en pausa · 1 nuevo · ir al final"
+        );
+        assert_eq!(
+            paused_button_label(37),
+            "⏸ Chat en pausa · 37 nuevos · ir al final"
+        );
+        assert_eq!(
+            paused_button_label(99),
+            "⏸ Chat en pausa · 99 nuevos · ir al final"
+        );
+        assert_eq!(
+            paused_button_label(100),
+            "⏸ Chat en pausa · 99+ nuevos · ir al final"
+        );
+        assert_eq!(
+            paused_button_label(5_000),
+            "⏸ Chat en pausa · 99+ nuevos · ir al final"
+        );
+    }
+
+    #[test]
+    fn paused_view_counts_visible_new_messages_single_and_combined() {
+        let mut chat_a = ChannelChat::new("canal_a", 1.0);
+        let mut chat_b = ChannelChat::new("canal_b", 1.0);
+        chat_a.set_paused(true);
+        chat_b.set_paused(true);
+
+        let mut l0 = line("ana", "inicial a", false);
+        l0.id = "a-0".into();
+        chat_a.push_chat_line(l0);
+        let mut l1 = line("luis", "inicial b", false);
+        l1.id = "b-0".into();
+        chat_b.push_chat_line(l1);
+
+        let bots = vec!["nightbot".to_string()];
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: true,
+            bots: &bots,
+            hidden_words: &[],
+            ignored: &[],
+        };
+
+        let mut pv = PausedView::capture(
+            true,
+            &chat_a,
+            std::slice::from_ref(&chat_b),
+            &[(0, 0, 20.0), (1, 0, 20.0)],
+            0.0,
+        );
+        assert_eq!(pv.new_count, 0);
+
+        // Llegan 2 mensajes visibles (uno en cada canal) y 1 de bot filtrado.
+        chat_a.push_chat_line(line("eva", "nuevo en a", false));
+        chat_a.push_chat_line(line("nightbot", "comando de bot", false));
+        chat_b.push_chat_line(line("pepe", "nuevo en b", false));
+
+        pv.sync_incoming(&chat_a, std::slice::from_ref(&chat_b), &filter);
+        assert_eq!(
+            pv.new_count, 2,
+            "debe contar visibles de ambos canales y omitir bots"
+        );
+
+        // Volver a sincronizar sin mensajes nuevos no duplica la cuenta.
+        pv.sync_incoming(&chat_a, std::slice::from_ref(&chat_b), &filter);
+        assert_eq!(pv.new_count, 2);
+    }
+
+    #[test]
+    fn paused_view_compensates_offset_on_eviction_single_and_combined() {
+        // Caso 1: canal único, se descartan las 2 primeras filas por encima del viewport.
+        let mut chat = ChannelChat::new("canal", 1.0);
+        chat.set_paused(true);
+        for n in 0..5 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        let mut pv = PausedView::capture(
+            false,
+            &chat,
+            &[],
+            &[
+                (0, 0, 20.0),
+                (0, 1, 35.0),
+                (0, 2, 24.0),
+                (0, 3, 24.0),
+                (0, 4, 24.0),
+            ],
+            100.0,
+        );
+        // Simulamos que se descartaron las 2 primeras líneas (heights 20 + 35 = 55).
+        chat.lines.pop_front();
+        chat.lines.pop_front();
+        chat.dropped_lines += 2;
+        let compensated = pv.prune_evicted_and_offset(&chat, &[], 100.0);
+        assert_eq!(compensated, Some(45.0));
+        assert_eq!(pv.row_count(), 3);
+
+        // Si el desplazamiento era menor que lo descartado, nunca baja de 0.0.
+        chat.lines.pop_front();
+        chat.dropped_lines += 1;
+        let clamped = pv.prune_evicted_and_offset(&chat, &[], 10.0);
+        assert_eq!(clamped, Some(0.0));
+
+        // Caso 2: chat combinado, el canal rápido descarta una fila en medio (encima vs debajo).
+        let mut slow = ChannelChat::new("lento", 1.0);
+        let mut fast = ChannelChat::new("rapido", 1.0);
+        slow.set_paused(true);
+        fast.set_paused(true);
+        slow.push_chat_line(line("ana", "lento 0", false));
+        fast.push_chat_line(line("luis", "rapido 0", false));
+        slow.push_chat_line(line("ana", "lento 1", false));
+        fast.push_chat_line(line("luis", "rapido 1", false));
+        let mut pv_comb = PausedView::capture(
+            true,
+            &slow,
+            std::slice::from_ref(&fast),
+            &[
+                (0, 0, 20.0), // y = 0..20
+                (1, 0, 30.0), // y = 20..50 (canal rápido, encima de offset 60)
+                (0, 1, 20.0), // y = 50..70
+                (1, 1, 40.0), // y = 70..110 (canal rápido, debajo de offset 60)
+            ],
+            60.0,
+        );
+        // Descartar rapido 0 (encima del viewport en offset=60): compensa exactamente 30 px.
+        fast.lines.pop_front();
+        fast.dropped_lines += 1;
+        let comp_mid = pv_comb.prune_evicted_and_offset(&slow, std::slice::from_ref(&fast), 60.0);
+        assert_eq!(comp_mid, Some(30.0));
+        assert_eq!(pv_comb.row_count(), 3);
+
+        // Descartar rapido 1 (debajo del viewport en offset=30): no debe mover el viewport.
+        fast.lines.pop_front();
+        fast.dropped_lines += 1;
+        let comp_below = pv_comb.prune_evicted_and_offset(&slow, std::slice::from_ref(&fast), 30.0);
+        assert_eq!(comp_below, None);
+        assert_eq!(pv_comb.row_count(), 2);
+    }
+
+    #[test]
+    fn paused_chat_keeps_read_message_stationary_under_fast_chat_and_eviction() {
+        let ctx = egui::Context::default();
+        let mut chat = ChannelChat::new("rapido", 1.0);
+        let mut cache = CombinedLinesCache::default();
+        let filter = LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        for n in 0..260 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+
+        let run_frame = |chat: &mut ChannelChat,
+                         cache: &mut CombinedLinesCache,
+                         time: f64,
+                         events: Vec<egui::Event>|
+         -> (Option<(egui::Rect, usize)>, Option<f32>) {
+            let mut paused = None;
+            let mut target_y = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paused = chat_scroll_view(
+                        ui,
+                        chat,
+                        &mut [],
+                        cache,
+                        &filter,
+                        200.0,
+                        false,
+                        |ui, chat, others, slice, heights| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &(src, idx) in slice {
+                                let y0 = ui.cursor().top();
+                                if let Some(l) = line_at(chat, others, src, idx) {
+                                    let resp = ui.label(&l.text);
+                                    if l.text == "m-220" {
+                                        target_y = Some(resp.rect.top());
+                                    }
+                                }
+                                heights.push((ui.cursor().top() - y0).max(0.0));
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (paused, target_y)
+        };
+
+        // Estabilizar al final.
+        for i in 0..4 {
+            run_frame(&mut chat, &mut cache, i as f64 * 0.05, vec![]);
+        }
+
+        // Subir con la rueda para pausar leyendo «m-220».
+        let center = egui::pos2(150.0, 100.0);
+        run_frame(
+            &mut chat,
+            &mut cache,
+            0.25,
+            vec![egui::Event::PointerMoved(center)],
+        );
+        run_frame(
+            &mut chat,
+            &mut cache,
+            0.30,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 600.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Dejar terminar la inercia/suavizado de la rueda antes de tomar la referencia.
+        let mut paused0 = None;
+        let mut y0 = None;
+        for step in 1..=12 {
+            let (p, y) = run_frame(&mut chat, &mut cache, 0.30 + step as f64 * 0.05, vec![]);
+            paused0 = p;
+            y0 = y;
+        }
+        assert!(paused0.is_some(), "debe entrar en pausa tras subir");
+        let y0 = y0.expect("m-220 debe seguir dibujado");
+
+        // Llegan 500 mensajes (> VISIBLE_LINES): «m-220» no debe moverse ni desaparecer.
+        for n in 260..760 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        let (paused1, y1) = run_frame(&mut chat, &mut cache, 1.00, vec![]);
+        let (_, new_count) = paused1.expect("debe seguir en pausa");
+        assert_eq!(new_count, 500);
+        let y1 = y1.expect("m-220 no debe desaparecer con 500 mensajes nuevos");
+        assert!(
+            (y1 - y0).abs() <= 0.5,
+            "m-220 se movió de {y0} a {y1} mientras estaba en pausa"
+        );
+
+        // Llegan 2400 mensajes más (total 3160 > PAUSED_MAX_CHAT_LINES = 3000): se descartan
+        // 160 antiguos por delante (incluyendo 120 filas de la ventana pausada m-40..m-160),
+        // pero la compensación de desplazamiento mantiene «m-220» en el mismo píxel.
+        for n in 760..3160 {
+            chat.push_chat_line(line("ana", &format!("m-{n}"), false));
+        }
+        assert_eq!(
+            chat.lines.len(),
+            super::super::chat_store::PAUSED_MAX_CHAT_LINES
+        );
+        assert_eq!(chat.dropped_lines, 160);
+        let (paused2, y2) = run_frame(&mut chat, &mut cache, 1.05, vec![]);
+        let (_, new_count2) = paused2.expect("debe seguir en pausa tras el descarte acotado");
+        assert_eq!(new_count2, 2900);
+        let y2 = y2.expect("m-220 sigue en el búfer y debe seguir dibujado");
+        assert!(
+            (y2 - y0).abs() <= 0.5,
+            "m-220 saltó tras descartar filas antiguas: y0={y0}, y2={y2}"
+        );
     }
 }
