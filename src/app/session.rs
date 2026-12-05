@@ -41,6 +41,12 @@ fn migrate_moderation_pref(cfg: &mut Option<bool>, session_scopes: &[String]) ->
     }
 }
 
+/// Solo navega a «Siguiendo» tras un inicio de sesión nuevo desde Ajustes; si ya había
+/// sesión (cambio de permisos), permanece en Ajustes mostrando el aviso.
+fn should_navigate_to_following(had_prev_session: bool, on_settings: bool) -> bool {
+    !had_prev_session && on_settings
+}
+
 impl App {
     pub fn start_login(&mut self) {
         let active_client_id = self.session().map(|s| s.client_id);
@@ -165,6 +171,7 @@ impl App {
                 ..
             } => {
                 let prev = self.session();
+                let had_prev = prev.is_some();
                 if should_revoke_previous(prev.as_ref(), &session)
                     && let Some(prev) = prev
                 {
@@ -177,7 +184,7 @@ impl App {
                 self.start_session_epoch();
                 self.store.set(Some(session));
                 self.login_state = LoginState::Idle;
-                if self.page == Page::Settings {
+                if should_navigate_to_following(had_prev, self.page == Page::Settings) {
                     self.navigate(Page::Following);
                 }
             }
@@ -324,5 +331,19 @@ mod tests {
             super::AuthEvent::Done { attempt, .. } => assert_eq!(attempt, 3),
             _ => panic!("se esperaba AuthEvent::Done con attempt"),
         }
+    }
+
+    #[test]
+    fn only_fresh_login_from_settings_navigates_to_following() {
+        assert!(
+            super::should_navigate_to_following(false, true),
+            "un inicio de sesión nuevo desde Ajustes debe ir a Siguiendo"
+        );
+        assert!(
+            !super::should_navigate_to_following(true, true),
+            "un cambio de permisos con sesión previa debe quedarse en Ajustes"
+        );
+        assert!(!super::should_navigate_to_following(false, false));
+        assert!(!super::should_navigate_to_following(true, false));
     }
 }

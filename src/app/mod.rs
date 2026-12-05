@@ -524,9 +524,12 @@ impl App {
 
     /// Indica si el usuario tiene activadas las herramientas de moderación.
     pub(super) fn moderation_enabled(&self) -> bool {
+        if let Some(enabled) = self.cfg.moderation_tools {
+            return enabled;
+        }
         let session = self.session();
         crate::config::effective_moderation_tools(
-            self.cfg.moderation_tools,
+            None,
             session.as_ref().map(|s| s.scopes.as_slice()),
         )
     }

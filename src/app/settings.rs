@@ -80,22 +80,13 @@ impl App {
             });
     }
 
-    fn moderation_checkbox(&mut self, ui: &mut egui::Ui) -> bool {
+    fn moderation_checkbox(&mut self, ui: &mut egui::Ui, in_progress: bool) -> bool {
         let mut enabled = self.moderation_enabled();
-        if ui
-            .checkbox(&mut enabled, "Herramientas de moderación")
-            .changed()
-        {
+        if draw_moderation_checkbox(ui, &mut enabled, in_progress).changed() {
             self.cfg.moderation_tools = Some(enabled);
             self.mark_dirty();
+            self.cancel_login();
         }
-        ui.label(
-            widgets::dim(
-                "Pide permisos para banear, borrar mensajes y cambiar los modos del chat. \
-                 Solo sirven en tu canal y donde seas moderador.",
-            )
-            .size(11.0),
-        );
         enabled
     }
 
@@ -118,7 +109,7 @@ impl App {
                     return;
                 }
                 ui.add_space(6.0);
-                let enabled = self.moderation_checkbox(ui);
+                let enabled = self.moderation_checkbox(ui, in_progress);
                 if enabled && !auth::has_all_mod_scopes(&s.scopes) {
                     ui.add_space(4.0);
                     if ui
@@ -176,7 +167,7 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                self.moderation_checkbox(ui);
+                self.moderation_checkbox(ui, in_progress);
             }
             if session.is_none() || !matches!(self.login_state, LoginState::Idle) {
                 ui.add_space(6.0);
@@ -753,6 +744,25 @@ impl App {
     }
 }
 
+fn draw_moderation_checkbox(
+    ui: &mut egui::Ui,
+    enabled: &mut bool,
+    in_progress: bool,
+) -> egui::Response {
+    let resp = ui.add_enabled(
+        !in_progress,
+        egui::Checkbox::new(enabled, "Herramientas de moderación"),
+    );
+    ui.label(
+        widgets::dim(
+            "Pide permisos para banear, borrar mensajes y cambiar los modos del chat. \
+             Solo sirven en tu canal y donde seas moderador.",
+        )
+        .size(11.0),
+    );
+    resp
+}
+
 fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
     let mut changed = false;
     let current = options
@@ -772,4 +782,75 @@ fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str
             }
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::run_ui_once;
+
+    fn click_at(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        enabled: &mut bool,
+        in_progress: bool,
+    ) -> (bool, bool) {
+        let mut widget_enabled = false;
+        let mut changed = false;
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            run_ui_once(ctx, input, |ui| {
+                let resp = draw_moderation_checkbox(ui, enabled, in_progress);
+                widget_enabled = resp.enabled();
+                changed |= resp.changed();
+            });
+        }
+        (widget_enabled, changed)
+    }
+
+    #[test]
+    fn moderation_checkbox_is_disabled_while_login_in_progress() {
+        let ctx = egui::Context::default();
+        let mut enabled = false;
+        let mut rect = egui::Rect::NOTHING;
+        let mut widget_enabled = true;
+
+        run_ui_once(&ctx, egui::RawInput::default(), |ui| {
+            let resp = draw_moderation_checkbox(ui, &mut enabled, true);
+            rect = resp.rect;
+            widget_enabled = resp.enabled();
+        });
+        assert!(
+            !widget_enabled,
+            "con un inicio de sesión en curso la casilla debe quedar deshabilitada"
+        );
+
+        let (still_enabled, changed) = click_at(&ctx, rect.center(), &mut enabled, true);
+        assert!(!still_enabled);
+        assert!(!changed);
+        assert!(
+            !enabled,
+            "pulsar la casilla deshabilitada no debe cambiar el estado"
+        );
+
+        // Al terminar el flujo, la casilla vuelve a habilitarse y responde al clic.
+        run_ui_once(&ctx, egui::RawInput::default(), |ui| {
+            let resp = draw_moderation_checkbox(ui, &mut enabled, false);
+            rect = resp.rect;
+            widget_enabled = resp.enabled();
+        });
+        assert!(widget_enabled);
+
+        let (now_enabled, changed) = click_at(&ctx, rect.center(), &mut enabled, false);
+        assert!(now_enabled);
+        assert!(changed);
+        assert!(enabled);
+    }
 }
