@@ -279,23 +279,46 @@ const FOLLOWER_OPTIONS: [(Option<u32>, &str); 6] = [
     (Some(10_080), "1 sem."),
 ];
 
+const MODERATION_DISABLED_NOTICE: &str =
+    "Activa «Herramientas de moderación» en Ajustes → Cuenta para moderar.";
+
+/// Motivo por el que no se puede ejecutar una acción de moderación, o `None` si está permitida.
+fn moderation_block_reason(
+    logged_in: bool,
+    moderation_enabled: bool,
+    has_scope: bool,
+    scope: &str,
+) -> Option<String> {
+    if !logged_in {
+        return Some("Inicia sesión para moderar.".into());
+    }
+    if !moderation_enabled {
+        return Some(MODERATION_DISABLED_NOTICE.into());
+    }
+    if !has_scope {
+        return Some(format!(
+            "Falta el permiso «{scope}». Pulsa «Conceder permisos» en Ajustes → Cuenta."
+        ));
+    }
+    None
+}
+
 impl App {
     pub(super) fn has_scope(&self, scope: &str) -> bool {
         self.session()
             .is_some_and(|s| s.scopes.iter().any(|have| have == scope))
     }
 
-    /// Avisa en el chat (y devuelve `false`) si falta la sesión o el permiso de la acción.
+    /// Avisa en el chat (y devuelve `false`) si falta la sesión, el ajuste o el permiso de la acción.
     fn can_moderate(&self, chat: &mut ChannelChat, action: &Moderation) -> bool {
-        if !self.logged_in() {
-            chat.local_notice("Inicia sesión para moderar.");
-            return false;
-        }
         let scope = scope_for(action);
-        if !self.has_scope(scope) {
-            chat.local_notice(&format!(
-                "Falta el permiso «{scope}». Cierra sesión y vuelve a entrar (Ajustes → Cuenta) para concederlo."
-            ));
+        if let Some(reason) = moderation_block_reason(
+            self.logged_in(),
+            self.moderation_enabled(),
+            self.has_scope(scope),
+            scope,
+        ) {
+            chat.local_notice(&reason);
             return false;
         }
         true
@@ -386,12 +409,12 @@ impl App {
                         ui.separator();
                         if !self.has_scope("moderator:manage:chat_settings") {
                             ui.label(
-                        RichText::new(
-                            "Para cambiar los modos, vuelve a iniciar sesión: hay permisos nuevos.",
-                        )
-                        .color(style::WARN)
-                        .size(12.0),
-                    );
+                                RichText::new(
+                                    "Activa «Herramientas de moderación» en Ajustes → Cuenta para moderar. Si ya está activada, pulsa «Conceder permisos».",
+                                )
+                                .color(style::WARN)
+                                .size(12.0),
+                            );
                         }
                         ui.label(widgets::overline("MODO LENTO"));
                         ui.horizontal_wrapped(|ui| {
@@ -743,6 +766,8 @@ mod tests {
 
     #[test]
     fn every_action_names_a_requested_scope() {
+        let with_mod = crate::auth::scopes_for(true);
+        let without_mod = crate::auth::scopes_for(false);
         let all = [
             Moderation::Ban(String::new(), String::new(), String::new()),
             Moderation::Timeout(String::new(), String::new(), 60, String::new()),
@@ -756,9 +781,37 @@ mod tests {
         for a in all {
             let scope = scope_for(&a);
             assert!(
-                crate::auth::SCOPES.split_whitespace().any(|s| s == scope),
-                "{scope}"
+                with_mod.split_whitespace().any(|s| s == scope),
+                "falta {scope} en scopes_for(true)"
+            );
+            assert!(
+                !without_mod.split_whitespace().any(|s| s == scope),
+                "{scope} no debe pedirse en scopes_for(false)"
             );
         }
+    }
+
+    #[test]
+    fn moderation_block_reason_checks_login_setting_and_scope() {
+        assert_eq!(
+            moderation_block_reason(false, false, false, "moderator:manage:banned_users")
+                .as_deref(),
+            Some("Inicia sesión para moderar.")
+        );
+        assert_eq!(
+            moderation_block_reason(true, false, true, "moderator:manage:banned_users").as_deref(),
+            Some("Activa «Herramientas de moderación» en Ajustes → Cuenta para moderar.")
+        );
+        let missing = moderation_block_reason(true, true, false, "moderator:manage:banned_users")
+            .expect("debe bloquear si falta el permiso");
+        assert!(
+            missing.contains("moderator:manage:banned_users"),
+            "{missing}"
+        );
+        assert!(missing.contains("Ajustes → Cuenta"), "{missing}");
+        assert_eq!(
+            moderation_block_reason(true, true, true, "moderator:manage:banned_users"),
+            None
+        );
     }
 }

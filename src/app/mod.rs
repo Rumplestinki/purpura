@@ -258,6 +258,8 @@ pub struct App {
     stream_info_polled: Option<Instant>,
 
     pub login_state: LoginState,
+    /// Identificador del intento de inicio de sesión actual para descartar flujos cancelados o sustituidos.
+    login_attempt: u64,
     pub client_id_input: String,
 
     pub chats: HashMap<String, chat_store::ChannelChat>,
@@ -420,6 +422,7 @@ impl App {
             stream_info: HashMap::new(),
             stream_info_polled: None,
             login_state: LoginState::Idle,
+            login_attempt: 0,
             chats: HashMap::new(),
             global_emotes: EmoteMap::new(),
             global_emotes_ver: 0,
@@ -517,6 +520,18 @@ impl App {
 
     pub fn logged_in(&self) -> bool {
         self.store.get().is_some()
+    }
+
+    /// Indica si el usuario tiene activadas las herramientas de moderación.
+    pub(super) fn moderation_enabled(&self) -> bool {
+        if let Some(enabled) = self.cfg.moderation_tools {
+            return enabled;
+        }
+        let session = self.session();
+        crate::config::effective_moderation_tools(
+            None,
+            session.as_ref().map(|s| s.scopes.as_slice()),
+        )
     }
 
     pub fn mark_dirty(&mut self) {

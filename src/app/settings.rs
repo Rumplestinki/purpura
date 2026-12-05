@@ -5,6 +5,7 @@ use eframe::egui::{self, RichText};
 use super::settings_lists::{ListField, edit_list_field};
 use super::{App, LoginState, style, widgets};
 use crate::alerts::AlertRule;
+use crate::auth;
 
 const QUALITIES: &[(&str, &str)] = &[
     ("best", "Automática (la mejor)"),
@@ -53,7 +54,7 @@ impl App {
         match clipboard_text() {
             Some(text) => {
                 self.client_id_input = text;
-                self.login_state = LoginState::Idle;
+                self.cancel_login();
             }
             None => {
                 self.login_state = LoginState::Failed(
@@ -79,9 +80,25 @@ impl App {
             });
     }
 
+    fn moderation_checkbox(&mut self, ui: &mut egui::Ui, in_progress: bool) -> bool {
+        let mut enabled = self.moderation_enabled();
+        if draw_moderation_checkbox(ui, &mut enabled, in_progress).changed() {
+            self.cfg.moderation_tools = Some(enabled);
+            self.mark_dirty();
+            self.cancel_login();
+        }
+        enabled
+    }
+
     fn settings_account(&mut self, ui: &mut egui::Ui) {
         group(ui, "Cuenta de Twitch", |ui| {
-            if let Some(s) = self.session() {
+            let session = self.session();
+            let in_progress = matches!(
+                self.login_state,
+                LoginState::Requesting | LoginState::Waiting(_)
+            );
+            let mut start_login = false;
+            if let Some(s) = &session {
                 ui.horizontal(|ui| {
                     ui.label(format!("Conectado como {}", s.login));
                     ui.label(RichText::new("●").color(style::OK));
@@ -89,57 +106,93 @@ impl App {
                 ui.label(widgets::dim(format!("Permisos: {}", s.scopes.join(", "))).size(11.0));
                 if ui.button("Cerrar sesión").clicked() {
                     self.logout();
+                    return;
                 }
-                return;
-            }
-            ui.label("Para usar la API oficial necesitas un Client ID propio (gratis, 2 minutos):");
-            ui.label(widgets::dim(
-                "1. Entra en dev.twitch.tv/console y pulsa «Register Your Application».",
-            ));
-            ui.label(widgets::dim("2. Nombre: el que quieras · OAuth Redirect URL: http://localhost · Categoría: Application Integration · Client Type: Public."));
-            ui.label(widgets::dim("3. Copia el «Client ID» y pégalo aquí."));
-            if ui.link("Abrir dev.twitch.tv/console").clicked() {
-                let _ = open::that("https://dev.twitch.tv/console/apps/create");
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Client ID:");
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.client_id_input)
-                        .desired_width(300.0)
-                        .hint_text("Ctrl+V o botón «Pegar»"),
+                ui.add_space(6.0);
+                let enabled = self.moderation_checkbox(ui, in_progress);
+                if enabled && !auth::has_all_mod_scopes(&s.scopes) {
+                    ui.add_space(4.0);
+                    if ui
+                        .add_enabled(!in_progress, widgets::accent_button("Conceder permisos"))
+                        .clicked()
+                    {
+                        start_login = true;
+                    }
+                } else if !enabled && auth::has_any_mod_scope(&s.scopes) {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Tu sesión actual aún tiene estos permisos.")
+                            .color(style::WARN)
+                            .size(12.0),
+                    );
+                    if ui
+                        .add_enabled(!in_progress, egui::Button::new("Volver a iniciar sesión"))
+                        .clicked()
+                    {
+                        start_login = true;
+                    }
+                }
+            } else {
+                ui.label(
+                    "Para usar la API oficial necesitas un Client ID propio (gratis, 2 minutos):",
                 );
-                let mut paste = ui
-                    .button("Pegar")
-                    .on_hover_text("Pega lo que copiaste de dev.twitch.tv")
-                    .clicked();
-                field.context_menu(|ui| {
-                    if ui.button("Pegar").clicked() {
-                        paste = true;
-                        ui.close();
+                ui.label(widgets::dim(
+                    "1. Entra en dev.twitch.tv/console y pulsa «Register Your Application».",
+                ));
+                ui.label(widgets::dim("2. Nombre: el que quieras · OAuth Redirect URL: http://localhost · Categoría: Application Integration · Client Type: Public."));
+                ui.label(widgets::dim("3. Copia el «Client ID» y pégalo aquí."));
+                if ui.link("Abrir dev.twitch.tv/console").clicked() {
+                    let _ = open::that("https://dev.twitch.tv/console/apps/create");
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Client ID:");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.client_id_input)
+                            .desired_width(300.0)
+                            .hint_text("Ctrl+V o botón «Pegar»"),
+                    );
+                    let mut paste = ui
+                        .button("Pegar")
+                        .on_hover_text("Pega lo que copiaste de dev.twitch.tv")
+                        .clicked();
+                    field.context_menu(|ui| {
+                        if ui.button("Pegar").clicked() {
+                            paste = true;
+                            ui.close();
+                        }
+                    });
+                    if paste {
+                        self.paste_client_id();
                     }
                 });
-                if paste {
-                    self.paste_client_id();
-                }
-            });
-            ui.add_space(6.0);
+                ui.add_space(6.0);
+                self.moderation_checkbox(ui, in_progress);
+            }
+            if session.is_none() || !matches!(self.login_state, LoginState::Idle) {
+                ui.add_space(6.0);
+            }
+            let mut cancel = false;
             match &self.login_state {
                 LoginState::Idle | LoginState::Failed(_) => {
                     if let LoginState::Failed(e) = &self.login_state {
                         ui.label(RichText::new(e).color(style::WARN));
                     }
-                    if ui
-                        .add(widgets::accent_button("Iniciar sesión con Twitch"))
-                        .clicked()
+                    if session.is_none()
+                        && ui
+                            .add(widgets::accent_button("Iniciar sesión con Twitch"))
+                            .clicked()
                     {
-                        self.start_login();
+                        start_login = true;
                     }
                 }
                 LoginState::Requesting => {
                     ui.horizontal(|ui| {
                         widgets::loading(ui);
                         ui.label("Contactando con Twitch…");
+                        if ui.button("Cancelar").clicked() {
+                            cancel = true;
+                        }
                     });
                 }
                 LoginState::Waiting(code) => {
@@ -158,10 +211,18 @@ impl App {
                         if ui.button("Copiar código").clicked() {
                             ui.ctx().copy_text(code.user_code.clone());
                         }
+                        if ui.button("Cancelar").clicked() {
+                            cancel = true;
+                        }
                         widgets::loading(ui);
                         ui.label(widgets::dim("Esperando la autorización…"));
                     });
                 }
+            }
+            if cancel {
+                self.cancel_login();
+            } else if start_login {
+                self.start_login();
             }
         });
     }
@@ -683,6 +744,25 @@ impl App {
     }
 }
 
+fn draw_moderation_checkbox(
+    ui: &mut egui::Ui,
+    enabled: &mut bool,
+    in_progress: bool,
+) -> egui::Response {
+    let resp = ui.add_enabled(
+        !in_progress,
+        egui::Checkbox::new(enabled, "Herramientas de moderación"),
+    );
+    ui.label(
+        widgets::dim(
+            "Pide permisos para banear, borrar mensajes y cambiar los modos del chat. \
+             Solo sirven en tu canal y donde seas moderador.",
+        )
+        .size(11.0),
+    );
+    resp
+}
+
 fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
     let mut changed = false;
     let current = options
@@ -702,4 +782,75 @@ fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str
             }
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::run_ui_once;
+
+    fn click_at(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        enabled: &mut bool,
+        in_progress: bool,
+    ) -> (bool, bool) {
+        let mut widget_enabled = false;
+        let mut changed = false;
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            run_ui_once(ctx, input, |ui| {
+                let resp = draw_moderation_checkbox(ui, enabled, in_progress);
+                widget_enabled = resp.enabled();
+                changed |= resp.changed();
+            });
+        }
+        (widget_enabled, changed)
+    }
+
+    #[test]
+    fn moderation_checkbox_is_disabled_while_login_in_progress() {
+        let ctx = egui::Context::default();
+        let mut enabled = false;
+        let mut rect = egui::Rect::NOTHING;
+        let mut widget_enabled = true;
+
+        run_ui_once(&ctx, egui::RawInput::default(), |ui| {
+            let resp = draw_moderation_checkbox(ui, &mut enabled, true);
+            rect = resp.rect;
+            widget_enabled = resp.enabled();
+        });
+        assert!(
+            !widget_enabled,
+            "con un inicio de sesión en curso la casilla debe quedar deshabilitada"
+        );
+
+        let (still_enabled, changed) = click_at(&ctx, rect.center(), &mut enabled, true);
+        assert!(!still_enabled);
+        assert!(!changed);
+        assert!(
+            !enabled,
+            "pulsar la casilla deshabilitada no debe cambiar el estado"
+        );
+
+        // Al terminar el flujo, la casilla vuelve a habilitarse y responde al clic.
+        run_ui_once(&ctx, egui::RawInput::default(), |ui| {
+            let resp = draw_moderation_checkbox(ui, &mut enabled, false);
+            rect = resp.rect;
+            widget_enabled = resp.enabled();
+        });
+        assert!(widget_enabled);
+
+        let (now_enabled, changed) = click_at(&ctx, rect.center(), &mut enabled, false);
+        assert!(now_enabled);
+        assert!(changed);
+        assert!(enabled);
+    }
 }
