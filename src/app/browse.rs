@@ -1,11 +1,31 @@
 //! Barra superior y páginas de navegación.
 
+use std::time::Instant;
+
 use eframe::egui::{self, RichText, Sense};
 
 use super::widgets::{self, CardClick, CardData};
 use super::{App, ExploreTab, Loadable, Page, style};
+use crate::config;
 use crate::helix;
 use crate::images::ImgKind;
+
+/// Ancho del desplegable de idioma en Explorar y categorías.
+const LANGUAGE_COMBO_WIDTH: f32 = 168.0;
+
+fn explore_language_text(language: Option<&str>) -> String {
+    format!("Idioma: {}", config::explore_language_label(language))
+}
+
+fn empty_streams_message(in_category: bool, language: Option<&str>) -> Option<&'static str> {
+    if language.is_some() {
+        Some("No hay directos en este idioma ahora mismo.")
+    } else if in_category {
+        Some("No hay directos en esta categoría ahora mismo.")
+    } else {
+        None
+    }
+}
 
 impl App {
     pub(super) fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -352,6 +372,36 @@ impl App {
         });
     }
 
+    /// Desplegable de filtro de idioma; al cambiar persiste la preferencia y carga la nueva clave.
+    fn explore_language_combo(&mut self, ui: &mut egui::Ui, id_salt: &str, game_id: Option<&str>) {
+        let mut changed = false;
+        let selected_text = explore_language_text(self.cfg.explore_language.as_deref());
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_text)
+            .width(LANGUAGE_COMBO_WIDTH)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.cfg.explore_language.is_none(), "Todos")
+                    .clicked()
+                    && self.cfg.explore_language.is_some()
+                {
+                    self.cfg.explore_language = None;
+                    changed = true;
+                }
+                for &(code, label) in config::EXPLORE_LANGUAGES {
+                    let is_selected = self.cfg.explore_language.as_deref() == Some(code);
+                    if ui.selectable_label(is_selected, label).clicked() && !is_selected {
+                        self.cfg.explore_language = Some(code.to_string());
+                        changed = true;
+                    }
+                }
+            });
+        if changed {
+            self.mark_dirty();
+            self.ensure_streams_loaded(game_id, Instant::now());
+        }
+    }
+
     pub(super) fn page_explore(&mut self, ui: &mut egui::Ui) {
         if !self.logged_in() {
             self.login_required(ui, "explorar categorías y directos populares");
@@ -367,6 +417,9 @@ impl App {
                     .clicked()
                 {
                     self.explore_tab = tab;
+                    if tab == ExploreTab::Streams {
+                        self.ensure_streams_loaded(None, Instant::now());
+                    }
                 }
             }
             if ui
@@ -375,7 +428,14 @@ impl App {
                 .clicked()
             {
                 self.load_top_games();
-                self.load_streams("top".into(), None);
+                let lang = self.cfg.explore_language.clone();
+                let key = super::feeds::streams_cache_key(None, lang.as_deref());
+                self.load_streams(key, None, lang);
+            }
+            if self.explore_tab == ExploreTab::Streams {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.explore_language_combo(ui, "explore_language", None);
+                });
             }
         });
         explore_tabs.finish(ui);
@@ -413,7 +473,9 @@ impl App {
                 }
             }
             ExploreTab::Streams => {
-                let streams = match self.streams.get("top") {
+                let key =
+                    super::feeds::streams_cache_key(None, self.cfg.explore_language.as_deref());
+                let streams = match self.streams.get(&key) {
                     Some(Loadable::Ready(s)) => s.clone(),
                     Some(Loadable::Failed(e)) => {
                         ui.label(RichText::new(e).color(style::WARN));
@@ -424,6 +486,12 @@ impl App {
                         return;
                     }
                 };
+                if streams.is_empty()
+                    && let Some(msg) =
+                        empty_streams_message(false, self.cfg.explore_language.as_deref())
+                {
+                    ui.label(widgets::dim(msg));
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.stream_grid(ui, &streams));
@@ -439,10 +507,16 @@ impl App {
         ui.horizontal(|ui| {
             widgets::section_title(ui, name);
             if ui.button("⟳").clicked() {
-                self.load_streams(id.to_string(), Some(id.to_string()));
+                let lang = self.cfg.explore_language.clone();
+                let key = super::feeds::streams_cache_key(Some(id), lang.as_deref());
+                self.load_streams(key, Some(id.to_string()), lang);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.explore_language_combo(ui, "category_language", Some(id));
+            });
         });
-        let streams = match self.streams.get(id) {
+        let key = super::feeds::streams_cache_key(Some(id), self.cfg.explore_language.as_deref());
+        let streams = match self.streams.get(&key) {
             Some(Loadable::Ready(s)) => s.clone(),
             Some(Loadable::Failed(e)) => {
                 ui.label(RichText::new(e).color(style::WARN));
@@ -453,10 +527,10 @@ impl App {
                 return;
             }
         };
-        if streams.is_empty() {
-            ui.label(widgets::dim(
-                "No hay directos en esta categoría ahora mismo.",
-            ));
+        if streams.is_empty()
+            && let Some(msg) = empty_streams_message(true, self.cfg.explore_language.as_deref())
+        {
+            ui.label(widgets::dim(msg));
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -737,5 +811,36 @@ impl App {
         if let Some(c) = clip {
             self.open_clip(&c, login);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_streams_message_distinguishes_language_filter_and_category() {
+        assert_eq!(
+            empty_streams_message(false, Some("es")),
+            Some("No hay directos en este idioma ahora mismo.")
+        );
+        assert_eq!(
+            empty_streams_message(true, Some("es")),
+            Some("No hay directos en este idioma ahora mismo.")
+        );
+        assert_eq!(
+            empty_streams_message(true, None),
+            Some("No hay directos en esta categoría ahora mismo.")
+        );
+        assert_eq!(empty_streams_message(false, None), None);
+    }
+
+    #[test]
+    fn explore_language_text_formats_selected_language_or_todos() {
+        assert_eq!(explore_language_text(None), "Idioma: Todos");
+        assert_eq!(explore_language_text(Some("es")), "Idioma: Español");
+        assert_eq!(explore_language_text(Some("pt")), "Idioma: Português");
+        assert_eq!(explore_language_text(Some("ko")), "Idioma: 한국어");
+        assert_eq!(explore_language_text(Some("invalid")), "Idioma: Todos");
     }
 }

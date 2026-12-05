@@ -32,6 +32,30 @@ pub const MINI_MAX_W: f32 = 960.0;
 /// Tope de volúmenes guardados por canal en `config.json` (mismo límite que `vod_positions`).
 pub const MAX_CHANNEL_VOLUMES: usize = 200;
 
+/// Idiomas permitidos para filtrar directos en Explorar y categorías: `(código ISO, nombre)`.
+pub const EXPLORE_LANGUAGES: &[(&str, &str)] = &[
+    ("es", "Español"),
+    ("en", "English"),
+    ("pt", "Português"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("ru", "Русский"),
+];
+
+/// Nombre legible del idioma seleccionado en Explorar (`"Todos"` si no hay filtro o es desconocido).
+pub fn explore_language_label(code: Option<&str>) -> &'static str {
+    code.and_then(|c| {
+        EXPLORE_LANGUAGES
+            .iter()
+            .find(|(k, _)| *k == c)
+            .map(|(_, label)| *label)
+    })
+    .unwrap_or("Todos")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -131,6 +155,9 @@ pub struct Config {
     pub mosaic_chat_combined: bool,
     /// Vídeos empezados (fila «Continuar viendo»).
     pub vod_history: Vec<VodEntry>,
+    /// Filtro de idioma en Explorar y categorías (`None` = todos los idiomas).
+    #[serde(default)]
+    pub explore_language: Option<String>,
     pub ui_scale: f32,
 }
 
@@ -193,6 +220,7 @@ impl Default for Config {
             chat_density: 1,
             mosaic_chat_combined: false,
             vod_history: Vec::new(),
+            explore_language: None,
             ui_scale: 1.0,
         }
     }
@@ -268,6 +296,13 @@ impl Config {
             self.codecs = defaults.codecs;
         }
         self.client_id = self.client_id.trim().to_string();
+        self.explore_language = self.explore_language.and_then(|lang| {
+            let normalized = lang.trim().to_ascii_lowercase();
+            EXPLORE_LANGUAGES
+                .iter()
+                .any(|(code, _)| *code == normalized)
+                .then_some(normalized)
+        });
         self.recent_channels.truncate(20);
         cap_channel_volumes(&mut self.channel_volumes, &[]);
         self
@@ -633,5 +668,60 @@ mod tests {
             serde_json::from_str(r#"{"client_id":"legacy"}"#).expect("json antiguo");
         assert_eq!(legacy.moderation_tools, None);
         assert_eq!(Config::default().moderation_tools, None);
+    }
+
+    #[test]
+    fn explore_language_defaults_to_none_and_loads_from_legacy_json() {
+        assert_eq!(Config::default().explore_language, None);
+
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy"}"#).expect("json antiguo");
+        assert_eq!(
+            legacy.explore_language, None,
+            "una configuración antigua sin explore_language debe cargar con None"
+        );
+    }
+
+    #[test]
+    fn explore_language_roundtrip_keeps_valid_code() {
+        let cfg = Config {
+            explore_language: Some("es".into()),
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&cfg).expect("serializa");
+        let back = serde_json::from_str::<Config>(&text)
+            .expect("deserializa")
+            .sanitized();
+        assert_eq!(back.explore_language.as_deref(), Some("es"));
+    }
+
+    #[test]
+    fn sanitize_normalizes_valid_explore_language_and_drops_invalid() {
+        let normalized = Config {
+            explore_language: Some(" ES ".into()),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(normalized.explore_language.as_deref(), Some("es"));
+
+        for invalid in ["xx", "", "   ", "es-ES", "123"] {
+            let cfg = Config {
+                explore_language: Some(invalid.into()),
+                ..Config::default()
+            }
+            .sanitized();
+            assert_eq!(
+                cfg.explore_language, None,
+                "el código no permitido «{invalid}» debe sanearse a None"
+            );
+        }
+    }
+
+    #[test]
+    fn explore_language_label_maps_allowed_codes_and_defaults_to_todos() {
+        assert_eq!(explore_language_label(None), "Todos");
+        assert_eq!(explore_language_label(Some("es")), "Español");
+        assert_eq!(explore_language_label(Some("ja")), "日本語");
+        assert_eq!(explore_language_label(Some("desconocido")), "Todos");
     }
 }

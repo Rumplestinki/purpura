@@ -590,11 +590,12 @@ impl Helix {
         Ok(out)
     }
 
-    pub async fn top_streams(&self, game_id: Option<&str>) -> anyhow::Result<Vec<Stream>> {
-        let mut query = vec![("first", "60".to_string())];
-        if let Some(g) = game_id {
-            query.push(("game_id", g.to_string()));
-        }
+    pub async fn top_streams(
+        &self,
+        game_id: Option<&str>,
+        language: Option<&str>,
+    ) -> anyhow::Result<Vec<Stream>> {
+        let query = top_streams_query(game_id, language);
         self.get_list("/streams", &query).await
     }
 
@@ -782,6 +783,18 @@ impl Helix {
             .await?;
         Ok(())
     }
+}
+
+/// Construye los parámetros de consulta para `/streams` con categoría e idioma opcionales.
+fn top_streams_query(game_id: Option<&str>, language: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut query = vec![("first", "60".to_string())];
+    if let Some(g) = game_id {
+        query.push(("game_id", g.to_string()));
+    }
+    if let Some(lang) = language.map(str::trim).filter(|l| !l.is_empty()) {
+        query.push(("language", lang.to_string()));
+    }
+    query
 }
 
 /// Coordina el refresco de token para que varios 401 simultáneos disparen como mucho un
@@ -1091,5 +1104,34 @@ mod tests {
         assert!(r2.expect("tarea 2").is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(store.get().is_none());
+    }
+
+    #[test]
+    fn top_streams_query_includes_optional_game_id_and_language() {
+        assert_eq!(top_streams_query(None, None), vec![("first", "60".into())]);
+        assert_eq!(
+            top_streams_query(Some("123"), None),
+            vec![("first", "60".into()), ("game_id", "123".into())]
+        );
+        assert_eq!(
+            top_streams_query(None, Some("es")),
+            vec![("first", "60".into()), ("language", "es".into())]
+        );
+        assert_eq!(
+            top_streams_query(Some("123"), Some("es")),
+            vec![
+                ("first", "60".into()),
+                ("game_id", "123".into()),
+                ("language", "es".into()),
+            ]
+        );
+        assert_eq!(
+            top_streams_query(None, Some("")),
+            vec![("first", "60".into())]
+        );
+        assert_eq!(
+            top_streams_query(Some("123"), Some("   ")),
+            vec![("first", "60".into()), ("game_id", "123".into())]
+        );
     }
 }
