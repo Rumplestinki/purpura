@@ -368,8 +368,9 @@ impl App {
             self.images.still = !ui.is_rect_visible(probe);
             // Las acciones de moderación sólo valen para el canal en el que se escribe.
             let own_channel = line.channel == chat.login;
+            let is_mod = self.moderation_enabled() && chat.is_mod && own_channel;
             let tag = combined.then_some(line.channel.as_str());
-            let a = self.draw_line(ui, line, font, chat.is_mod && own_channel, margin, tag);
+            let a = self.draw_line(ui, line, font, is_mod, margin, tag);
             if !matches!(a, LineAction::None) {
                 actions.push(a);
             }
@@ -385,7 +386,7 @@ impl App {
         popped: bool,
     ) {
         ui.spacing_mut().item_spacing.x = 2.0;
-        if chat.is_mod {
+        if self.moderation_enabled() && chat.is_mod {
             self.mod_menu(ui, chat);
         }
         let (icon, tip) = if popped {

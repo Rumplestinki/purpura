@@ -16,8 +16,14 @@ use crate::emotes::EmoteMap;
 use crate::helix;
 
 pub enum AuthEvent {
-    Code(DeviceCode),
-    Done(Result<Session, String>),
+    Code {
+        attempt: u64,
+        code: DeviceCode,
+    },
+    Done {
+        attempt: u64,
+        result: Result<Session, String>,
+    },
     Restored(auth::RestoreOutcome),
 }
 

@@ -12,18 +12,43 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-/// Permisos solicitados. Sólo lo necesario para la app.
-pub const SCOPES: &str = "user:read:follows chat:read chat:edit \
-moderator:manage:banned_users moderator:manage:chat_messages \
-moderator:manage:chat_settings moderator:manage:warnings moderator:manage:shield_mode moderator:read:followers";
-/// Permisos añadidos después (modos del chat, advertencias, escudo, seguidores en la tarjeta): una sesión antigua no
-/// los tiene hasta volver a entrar, y todo lo demás funciona igual.
-pub const LATER_SCOPES: &[&str] = &[
+/// Permisos básicos para usar la app (seguidos y chat).
+pub const BASE_SCOPES: &[&str] = &["user:read:follows", "chat:read", "chat:edit"];
+/// Permisos opcionales de moderación (solo se piden si el usuario activa las herramientas de moderación).
+pub const MOD_SCOPES: &[&str] = &[
+    "moderator:manage:banned_users",
+    "moderator:manage:chat_messages",
     "moderator:manage:chat_settings",
     "moderator:manage:warnings",
     "moderator:manage:shield_mode",
     "moderator:read:followers",
 ];
+
+/// Permisos solicitados separados por espacio según si la moderación está activada.
+pub fn scopes_for(moderation: bool) -> String {
+    if moderation {
+        let mut all = Vec::with_capacity(BASE_SCOPES.len() + MOD_SCOPES.len());
+        all.extend_from_slice(BASE_SCOPES);
+        all.extend_from_slice(MOD_SCOPES);
+        all.join(" ")
+    } else {
+        BASE_SCOPES.join(" ")
+    }
+}
+
+/// Indica si la sesión concede al menos un permiso de moderación.
+pub fn has_any_mod_scope(scopes: &[String]) -> bool {
+    MOD_SCOPES
+        .iter()
+        .any(|req| scopes.iter().any(|have| have == req))
+}
+
+/// Indica si la sesión concede todos los permisos de moderación que usa la app.
+pub fn has_all_mod_scopes(scopes: &[String]) -> bool {
+    MOD_SCOPES
+        .iter()
+        .all(|req| scopes.iter().any(|have| have == req))
+}
 
 const ID_BASE: &str = "https://id.twitch.tv/oauth2";
 
@@ -318,11 +343,12 @@ pub fn clean_client_id(raw: &str) -> Result<String, &'static str> {
 pub async fn start_device_flow(
     http: &reqwest::Client,
     client_id: &str,
+    scopes: &str,
 ) -> anyhow::Result<DeviceCode> {
     anyhow::ensure!(!client_id.trim().is_empty(), "falta el Client ID");
     let resp = http
         .post(format!("{ID_BASE}/device"))
-        .form(&[("client_id", client_id.trim()), ("scopes", SCOPES)])
+        .form(&[("client_id", client_id.trim()), ("scopes", scopes)])
         .send()
         .await
         .context("no se pudo contactar con id.twitch.tv")?;
@@ -339,6 +365,7 @@ pub async fn start_device_flow(
 pub async fn poll_device(
     http: &reqwest::Client,
     client_id: &str,
+    scopes: &str,
     code: &DeviceCode,
 ) -> anyhow::Result<TokenResponse> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(code.expires_in.max(30));
@@ -352,7 +379,7 @@ pub async fn poll_device(
             .post(format!("{ID_BASE}/token"))
             .form(&[
                 ("client_id", client_id.trim()),
-                ("scopes", SCOPES),
+                ("scopes", scopes),
                 ("device_code", code.device_code.as_str()),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ])
@@ -726,5 +753,44 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+    }
+
+    #[test]
+    fn scopes_for_false_requests_only_base_scopes_without_moderation() {
+        let scopes = scopes_for(false);
+        let parts: Vec<&str> = scopes.split_whitespace().collect();
+        assert_eq!(parts, BASE_SCOPES);
+        assert_eq!(parts.len(), 3);
+        assert!(
+            parts.iter().all(|s| !s.starts_with("moderator:")),
+            "sin moderación no debe pedirse ningún scope moderator:*: {scopes}"
+        );
+    }
+
+    #[test]
+    fn scopes_for_true_requests_all_base_and_moderation_scopes() {
+        let scopes = scopes_for(true);
+        let parts: Vec<&str> = scopes.split_whitespace().collect();
+        assert_eq!(parts.len(), 9);
+        for req in BASE_SCOPES.iter().chain(MOD_SCOPES.iter()) {
+            assert!(parts.contains(req), "falta el permiso {req} en {scopes}");
+        }
+    }
+
+    #[test]
+    fn mod_scope_helpers_detect_none_partial_and_full_sets() {
+        let base_only: Vec<String> = BASE_SCOPES.iter().map(|s| (*s).to_string()).collect();
+        assert!(!has_any_mod_scope(&base_only));
+        assert!(!has_all_mod_scopes(&base_only));
+
+        let mut partial = base_only.clone();
+        partial.push(MOD_SCOPES[0].to_string());
+        assert!(has_any_mod_scope(&partial));
+        assert!(!has_all_mod_scopes(&partial));
+
+        let mut full = base_only;
+        full.extend(MOD_SCOPES.iter().map(|s| (*s).to_string()));
+        assert!(has_any_mod_scope(&full));
+        assert!(has_all_mod_scopes(&full));
     }
 }

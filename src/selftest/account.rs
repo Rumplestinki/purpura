@@ -22,6 +22,7 @@ pub(super) async fn run(
     http: &reqwest::Client,
     sl: Option<&Path>,
     opts: &StreamOpts,
+    moderation_tools: Option<bool>,
 ) {
     let Some(stored) = auth::load_session() else {
         r.skip("Funciones con cuenta", "no hay sesión iniciada");
@@ -54,13 +55,17 @@ pub(super) async fn run(
     }
     let helix = Helix::new(http.clone(), store);
 
-    r.check("Permisos concedidos", missing_scopes(&session), |later| {
-        if later.is_empty() {
-            "todos los que pide la app".into()
-        } else {
-            "los básicos; para modos del chat, advertencias, escudo y seguidores vuelve a iniciar sesión".into()
-        }
-    });
+    r.check(
+        "Permisos concedidos",
+        missing_scopes(&session, moderation_tools),
+        |with_mod| {
+            if *with_mod {
+                "básicos y de moderación".into()
+            } else {
+                "básicos (moderación desactivada)".into()
+            }
+        },
+    );
     check_following(r, &helix).await;
     let top = check_explore(r, &helix).await;
     check_lookup(r, &helix, &session, &top).await;
@@ -72,19 +77,21 @@ pub(super) async fn run(
     });
 }
 
-/// Falla si falta un permiso básico; si sólo faltan los añadidos más tarde (que se piden al
-/// volver a entrar), los devuelve.
-fn missing_scopes(session: &Session) -> anyhow::Result<Vec<&'static str>> {
+/// Exige siempre los permisos básicos y solo exige los de moderación si las herramientas de
+/// moderación están activadas para esta configuración y sesión.
+fn missing_scopes(session: &Session, moderation_tools: Option<bool>) -> anyhow::Result<bool> {
+    let want_mod =
+        crate::config::effective_moderation_tools(moderation_tools, Some(&session.scopes));
     let lacks = |s: &&str| !session.scopes.iter().any(|have| have == s);
-    let (later, missing): (Vec<&'static str>, Vec<&'static str>) = auth::SCOPES
-        .split_whitespace()
-        .filter(lacks)
-        .partition(|s| auth::LATER_SCOPES.contains(s));
+    let mut missing: Vec<&'static str> = auth::BASE_SCOPES.iter().copied().filter(lacks).collect();
+    if want_mod {
+        missing.extend(auth::MOD_SCOPES.iter().copied().filter(lacks));
+    }
     if missing.is_empty() {
-        Ok(later)
+        Ok(want_mod)
     } else {
         bail!(
-            "faltan: {} (cierra sesión y vuelve a entrar)",
+            "faltan: {} (en Ajustes → Cuenta, vuelve a iniciar sesión o pulsa «Conceder permisos»)",
             missing.join(", ")
         )
     }
@@ -396,4 +403,54 @@ fn short(text: &str) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_with(scopes: &[&str]) -> Session {
+        Session {
+            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            access_token: "tok".into(),
+            refresh_token: None,
+            login: "tester".into(),
+            user_id: "42".into(),
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn basic_session_without_moderation_is_ok() {
+        let session = session_with(auth::BASE_SCOPES);
+        assert!(missing_scopes(&session, None).is_ok());
+        assert!(missing_scopes(&session, Some(false)).is_ok());
+    }
+
+    #[test]
+    fn basic_session_with_moderation_enabled_fails_for_missing_mod_scopes() {
+        let session = session_with(auth::BASE_SCOPES);
+        let err = missing_scopes(&session, Some(true))
+            .expect_err("con moderación activada debe exigir los permisos de moderación");
+        let msg = err.to_string();
+        for scope in auth::MOD_SCOPES {
+            assert!(msg.contains(scope), "falta mencionar {scope} en: {msg}");
+        }
+    }
+
+    #[test]
+    fn full_session_with_moderation_is_ok() {
+        let mut all: Vec<&str> = auth::BASE_SCOPES.to_vec();
+        all.extend_from_slice(auth::MOD_SCOPES);
+        let session = session_with(&all);
+        assert!(missing_scopes(&session, Some(true)).is_ok());
+        assert!(missing_scopes(&session, None).is_ok());
+    }
+
+    #[test]
+    fn session_missing_basic_scope_fails() {
+        let session = session_with(&["user:read:follows", "chat:read"]);
+        let err = missing_scopes(&session, None).expect_err("debe fallar si falta chat:edit");
+        assert!(err.to_string().contains("chat:edit"), "{err}");
+    }
 }

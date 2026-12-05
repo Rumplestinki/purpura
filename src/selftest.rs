@@ -258,11 +258,19 @@ async fn run_async(rt: tokio::runtime::Handle, channel: Option<String>) -> usize
             "sin Client ID configurado; modo invitado",
         );
     } else {
-        let res = auth::start_device_flow(&http, &cfg.client_id).await;
+        let res = auth::start_device_flow(&http, &cfg.client_id, &auth::scopes_for(false)).await;
         r.check("Client ID de Twitch", res, |d| {
             format!("válido (código de prueba {} no usado)", d.user_code)
         });
-        account::run(&mut r, &rt, &http, sl.as_deref(), &opts).await;
+        account::run(
+            &mut r,
+            &rt,
+            &http,
+            sl.as_deref(),
+            &opts,
+            cfg.moderation_tools,
+        )
+        .await;
     }
 
     say(format!(

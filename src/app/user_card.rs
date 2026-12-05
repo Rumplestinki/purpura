@@ -168,6 +168,20 @@ fn viewercard_url(channel: &str, login: &str) -> String {
     format!("https://www.twitch.tv/popout/{channel}/viewercard/{login}")
 }
 
+/// Decide si la ficha puede mostrar y pedir datos de moderación (seguimiento y estado de baneo).
+fn card_moderation_requests(
+    moderation_enabled: bool,
+    is_mod: bool,
+    same_channel: bool,
+    has_followers_scope: bool,
+    own_broadcaster_room: bool,
+) -> (bool, bool, bool) {
+    let moderating = moderation_enabled && is_mod && same_channel;
+    let want_follow = moderating && has_followers_scope;
+    let want_ban = moderating && own_broadcaster_room;
+    (moderating, want_follow, want_ban)
+}
+
 impl App {
     /// Abre la tarjeta en el chat y pide sus datos a la API.
     pub(super) fn open_user_card(&mut self, chat: &mut ChannelChat, card: UserCard) {
@@ -180,11 +194,16 @@ impl App {
         let Some(session) = self.session() else {
             return;
         };
-        let moderating = chat.is_mod && card.channel == chat.login;
-        let room = chat.room_id.clone().filter(|_| moderating);
-        let want_follow = self.has_scope(FOLLOWERS_SCOPE);
         // Twitch sólo dice si alguien está baneado al propio canal.
-        let want_ban = room.as_deref() == Some(session.user_id.as_str());
+        let own_broadcaster_room = chat.room_id.as_deref() == Some(session.user_id.as_str());
+        let (moderating, want_follow, want_ban) = card_moderation_requests(
+            self.moderation_enabled(),
+            chat.is_mod,
+            card.channel == chat.login,
+            self.has_scope(FOLLOWERS_SCOPE),
+            own_broadcaster_room,
+        );
+        let room = chat.room_id.clone().filter(|_| moderating);
         let (h, b) = (self.helix.clone(), self.bridge.clone());
         let (channel, login, id) = (chat.login.clone(), card.login.clone(), card.user_id.clone());
         self.bridge.spawn(async move {
@@ -208,7 +227,7 @@ impl App {
         let Some(card) = chat.user_card.clone() else {
             return Vec::new();
         };
-        let moderating = chat.is_mod && card.channel == chat.login;
+        let moderating = self.moderation_enabled() && chat.is_mod && card.channel == chat.login;
         // En el chat combinado del mosaico el usuario puede ser de otro canal: sus mensajes
         // están en ese chat.
         let other = if card.channel == chat.login {
@@ -374,7 +393,7 @@ impl App {
                                 Some(Some(at)) => since_text(at, now).unwrap_or_else(|| at.clone()),
                                 Some(None) => "no sigue el canal".into(),
                                 None if !self.has_scope(FOLLOWERS_SCOPE) => {
-                                    "vuelve a iniciar sesión para verlo".into()
+                                    "pulsa «Conceder permisos» en Ajustes → Cuenta".into()
                                 }
                                 None => "no disponible".into(),
                             };
@@ -604,6 +623,27 @@ mod tests {
                 card.display.as_str()
             ),
             ("alguien", "42", "Alguien")
+        );
+    }
+
+    #[test]
+    fn card_moderation_requests_are_disabled_when_moderation_setting_is_off() {
+        assert_eq!(
+            card_moderation_requests(false, true, true, true, true),
+            (false, false, false),
+            "con la moderación desactivada no se deben pedir datos ni mostrar acciones de moderación"
+        );
+        assert_eq!(
+            card_moderation_requests(true, true, true, true, true),
+            (true, true, true)
+        );
+        assert_eq!(
+            card_moderation_requests(true, true, true, false, false),
+            (true, false, false)
+        );
+        assert_eq!(
+            card_moderation_requests(true, true, false, true, true),
+            (false, false, false)
         );
     }
 }

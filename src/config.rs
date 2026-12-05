@@ -37,6 +37,9 @@ pub const MAX_CHANNEL_VOLUMES: usize = 200;
 pub struct Config {
     /// Client ID de una aplicación registrada por el usuario en dev.twitch.tv (tipo público).
     pub client_id: String,
+    /// Activar herramientas y permisos de moderación (`None` = sin decidir aún, hereda de la sesión).
+    #[serde(default)]
+    pub moderation_tools: Option<bool>,
     /// Rutas a los ejecutables. Vacío = detección automática.
     pub streamlink_path: String,
     pub mpv_path: String,
@@ -135,6 +138,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             client_id: String::new(),
+            moderation_tools: None,
             streamlink_path: String::new(),
             mpv_path: String::new(),
             preferred_quality: "best".into(),
@@ -292,6 +296,15 @@ impl Config {
         self.recent_channels.retain(|c| c != &login);
         self.recent_channels.insert(0, login);
         self.recent_channels.truncate(20);
+    }
+}
+
+/// Decide si las herramientas de moderación están activas: respeta la preferencia explícita
+/// y, si aún es `None`, hereda el estado de los permisos ya concedidos en la sesión.
+pub fn effective_moderation_tools(cfg: Option<bool>, session_scopes: Option<&[String]>) -> bool {
+    match cfg {
+        Some(v) => v,
+        None => session_scopes.is_some_and(crate::auth::has_any_mod_scope),
     }
 }
 
@@ -591,5 +604,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn moderation_tools_migration_and_legacy_json() {
+        let base: Vec<String> = crate::auth::BASE_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let with_mod: Vec<String> = crate::auth::BASE_SCOPES
+            .iter()
+            .chain(std::iter::once(&crate::auth::MOD_SCOPES[0]))
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // Instalación nueva: sin ajuste ni sesión -> false.
+        assert!(!effective_moderation_tools(None, None));
+        // Sesión existente con moderación: hereda true.
+        assert!(effective_moderation_tools(None, Some(&with_mod)));
+        // Sesión existente solo con permisos básicos: hereda false.
+        assert!(!effective_moderation_tools(None, Some(&base)));
+        // Elección explícita del usuario manda sobre los scopes de la sesión.
+        assert!(!effective_moderation_tools(Some(false), Some(&with_mod)));
+        assert!(effective_moderation_tools(Some(true), None));
+
+        // JSON antiguo sin el campo carga con None.
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy"}"#).expect("json antiguo");
+        assert_eq!(legacy.moderation_tools, None);
+        assert_eq!(Config::default().moderation_tools, None);
     }
 }
