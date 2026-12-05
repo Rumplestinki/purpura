@@ -20,6 +20,8 @@ const PAUSED_NEW_CAP: usize = 99;
 const SCROLL_BOTTOM_OVERSHOOT: f32 = 1000.0;
 /// Separación inferior entre el banner de pausa y el borde de la lista de mensajes.
 const PAUSED_BANNER_BOTTOM_MARGIN: f32 = 8.0;
+/// Margen lateral mínimo del banner de pausa respecto a la lista.
+const PAUSED_BANNER_SIDE_MARGIN: f32 = 8.0;
 
 /// Vista inmutable sobre el canal principal y los secundarios del chat combinado.
 #[derive(Clone, Copy)]
@@ -208,7 +210,12 @@ pub(super) fn draw_paused_banner(
         .fixed_pos(pos)
         .constrain_to(rect)
         .fade_in(false)
-        .show(ctx, |ui| ui.add(widgets::accent_button(&label)))
+        .show(ctx, |ui| {
+            // Sin esto el área sólo tiene de ancho lo que va del centro al borde derecho y el
+            // texto se parte en tres líneas; así sólo se parte si no cabe en la lista.
+            ui.set_max_width(rect.width() - 2.0 * PAUSED_BANNER_SIDE_MARGIN);
+            ui.add(widgets::accent_button(&label))
+        })
         .inner
 }
 
@@ -641,6 +648,63 @@ mod tests {
             hidden_words: &[],
             ignored: &[],
         }
+    }
+
+    /// Rectángulo final del banner tras dos fotogramas por cada contador de `counts` (como en
+    /// la app: se pausa con 0 nuevos y el contador sube después).
+    fn banner_rect(list: egui::Rect, counts: &[usize]) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let frames = counts.iter().flat_map(|&n| [n, n]);
+        for (frame, new_count) in frames.enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(2400.0, 900.0),
+                )),
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                rect = draw_paused_banner(ui.ctx(), list, "canal", new_count).rect;
+            });
+            out.textures_delta.clear();
+        }
+        rect
+    }
+
+    #[test]
+    fn paused_banner_is_one_centered_line_when_it_fits_and_stays_inside_the_list() {
+        let wide = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(2000.0, 600.0));
+        let one_line = banner_rect(wide, &[150]);
+
+        // Una lista con sitio de sobra para «99+ nuevos» (antes el texto se partía en tres
+        // líneas porque el área sólo tenía de ancho lo que va del centro al borde derecho).
+        let list_w = one_line.width() + 2.0 * PAUSED_BANNER_SIDE_MARGIN + 20.0;
+        let list = egui::Rect::from_min_size(egui::pos2(940.0, 90.0), egui::vec2(list_w, 600.0));
+        let r = banner_rect(list, &[0, 1, 37, 150]);
+        assert!(
+            (r.height() - one_line.height()).abs() < 0.5,
+            "cabe y no debe partirse: alto {} frente a {}",
+            r.height(),
+            one_line.height()
+        );
+        assert!(
+            (r.center().x - list.center().x).abs() <= 1.0,
+            "centrado: {r:?}"
+        );
+        assert!((list.bottom() - PAUSED_BANNER_BOTTOM_MARGIN - r.bottom()).abs() <= 1.0);
+
+        // En una lista estrecha se parte, pero no se sale de ella.
+        let narrow_w = one_line.width() * 0.6;
+        let narrow =
+            egui::Rect::from_min_size(egui::pos2(940.0, 90.0), egui::vec2(narrow_w, 600.0));
+        let r = banner_rect(narrow, &[0, 150]);
+        assert!(r.height() > one_line.height());
+        assert!(
+            r.left() >= narrow.left() - 0.5 && r.right() <= narrow.right() + 0.5,
+            "{r:?}"
+        );
     }
 
     #[test]
