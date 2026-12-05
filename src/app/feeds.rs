@@ -80,6 +80,15 @@ impl CacheTracker {
     }
 }
 
+/// Clave de caché en `App::streams` para directos globales o de categoría con filtro de idioma.
+pub(super) fn streams_cache_key(game_id: Option<&str>, language: Option<&str>) -> String {
+    let base = game_id.unwrap_or("top");
+    match language.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(lang) => format!("{base}:{lang}"),
+        None => base.to_string(),
+    }
+}
+
 /// Decide si una entrada de página necesita cargarse o refrescarse por TTL,
 /// evitando duplicar peticiones mientras ya hay un refresco en curso.
 fn should_reload_entry<T>(
@@ -170,14 +179,12 @@ impl App {
                     if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
                         self.load_top_games();
                     }
-                    if self.streams_need_reload("top", now) {
-                        self.load_streams("top".into(), None);
-                    }
+                    self.ensure_streams_loaded(None, now);
                 }
             }
             Page::Category { id, .. } => {
-                if self.logged_in() && self.streams_need_reload(&id, now) {
-                    self.load_streams(id.clone(), Some(id));
+                if self.logged_in() {
+                    self.ensure_streams_loaded(Some(&id), now);
                 }
             }
             Page::Channel(login) => {
@@ -196,6 +203,20 @@ impl App {
                 }
             }
             Page::Search(_) | Page::Settings => {}
+        }
+    }
+
+    /// Garantiza que la clave de directos actual esté cargada (o refrescándose si venció su TTL)
+    /// y solicita cualquier avatar que faltase al reutilizar una entrada en caché.
+    pub(super) fn ensure_streams_loaded(&mut self, game_id: Option<&str>, now: Instant) {
+        let lang = self.cfg.explore_language.clone();
+        let key = streams_cache_key(game_id, lang.as_deref());
+        if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
+            let ids: Vec<String> = list.iter().map(|s| s.user_id.clone()).collect();
+            self.request_avatars(ids);
+        }
+        if self.streams_need_reload(&key, now) {
+            self.load_streams(key, game_id.map(str::to_string), lang);
         }
     }
 
@@ -263,12 +284,14 @@ impl App {
         match &self.page {
             Page::Following | Page::Watch | Page::Settings => {}
             Page::Explore => {
-                if let Some(Loadable::Ready(list)) = self.streams.get("top") {
+                let key = streams_cache_key(None, self.cfg.explore_language.as_deref());
+                if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
                     protect_stream_avatars(list, protected);
                 }
             }
             Page::Category { id, .. } => {
-                if let Some(Loadable::Ready(list)) = self.streams.get(id) {
+                let key = streams_cache_key(Some(id), self.cfg.explore_language.as_deref());
+                if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
                     protect_stream_avatars(list, protected);
                 }
             }
@@ -292,12 +315,13 @@ impl App {
 
     pub(super) fn protected_streams(&self) -> HashSet<String> {
         let mut protected = HashSet::new();
+        let lang = self.cfg.explore_language.as_deref();
         match &self.page {
             Page::Explore => {
-                protected.insert("top".into());
+                protected.insert(streams_cache_key(None, lang));
             }
             Page::Category { id, .. } => {
-                protected.insert(id.clone());
+                protected.insert(streams_cache_key(Some(id), lang));
             }
             _ => {}
         }
@@ -427,12 +451,12 @@ impl App {
         });
     }
 
-    pub fn load_streams(&mut self, key: String, game_id: Option<String>) {
+    pub fn load_streams(&mut self, key: String, game_id: Option<String>, language: Option<String>) {
         begin_load_entry(&mut self.streams, &mut self.streams_cache, &key);
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let result = h
-                .top_streams(game_id.as_deref())
+                .top_streams(game_id.as_deref(), language.as_deref())
                 .await
                 .map_err(|e| format!("{e:#}"));
             b.send(Event::Streams { key, result });
@@ -780,5 +804,15 @@ mod tests {
             expired_at + ONE_SECOND,
             super::PAGE_DATA_TTL
         ));
+    }
+
+    #[test]
+    fn streams_cache_key_combines_game_and_language() {
+        assert_eq!(super::streams_cache_key(None, None), "top");
+        assert_eq!(super::streams_cache_key(None, Some("es")), "top:es");
+        assert_eq!(super::streams_cache_key(Some("123"), None), "123");
+        assert_eq!(super::streams_cache_key(Some("123"), Some("es")), "123:es");
+        assert_eq!(super::streams_cache_key(None, Some("")), "top");
+        assert_eq!(super::streams_cache_key(Some("123"), Some("  ")), "123");
     }
 }

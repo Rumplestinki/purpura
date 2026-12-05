@@ -124,13 +124,13 @@ async fn check_explore(r: &mut Report, helix: &Helix) -> Vec<Stream> {
     if let Some(game) = games.as_ref().and_then(|g| g.first()) {
         r.check(
             "Explorar: directos de una categoría",
-            helix.top_streams(Some(&game.id)).await,
+            helix.top_streams(Some(&game.id), None).await,
             |s| format!("{} directos en «{}»", s.len(), game.name),
         );
     }
     r.check(
         "Explorar: directos populares",
-        helix.top_streams(None).await,
+        helix.top_streams(None, None).await,
         |s| {
             format!(
                 "{} directos, el primero {}",
