@@ -13,6 +13,12 @@ type Deferred = Box<dyn FnOnce(&mut App)>;
 
 /// Alto de la franja de la línea de tiempo.
 const SEEK_H: f32 = 12.0;
+/// Duración de la animación de apertura del menú vertical de calidad (120 ms).
+const QUALITY_MENU_ANIM_SECS: f32 = 0.12;
+/// Ancho del contenido del menú vertical de calidad (puntos).
+const QUALITY_MENU_W: f32 = 220.0;
+/// Alto máximo de la lista desplazable del menú de calidad (puntos).
+const QUALITY_MENU_MAX_H: f32 = 300.0;
 /// Velocidades de los vídeos y clips (se recorren con cada clic).
 pub const SPEEDS: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -192,23 +198,17 @@ impl App {
         seek_bar(ui, &bar, tl, &mut act);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if show_quality {
-                quality_row(
-                    ui,
-                    idx,
-                    &qualities,
-                    &bar.quality,
-                    others.as_deref(),
-                    &mut act,
-                );
-                return;
-            }
             if bar.active {
                 left_group(ui, &bar, tl, &mut act);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                right_group(ui, &bar, &mut act);
+                let menu = QualityMenuData {
+                    qualities: &qualities,
+                    others: others.as_deref(),
+                    open: show_quality,
+                };
+                right_group(ui, &bar, menu, &mut act);
             });
         });
         for f in act {
@@ -352,8 +352,15 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred
     }
 }
 
+/// Datos de sólo lectura para el menú vertical de calidad.
+struct QualityMenuData<'a> {
+    qualities: &'a [String],
+    others: Option<&'a str>,
+    open: bool,
+}
+
 /// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
-fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
+fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
     if ui
         .add(widgets::ghost_button("⛶", 15.0))
@@ -435,12 +442,41 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     } else {
         "⚙".to_string()
     };
-    if ui
-        .add(widgets::ghost_button(qtext, 13.0))
-        .on_hover_text(format!("Calidad: {qlabel}"))
-        .clicked()
-    {
-        act.push(Box::new(move |a| a.tiles[idx].show_quality = true));
+    let qbtn = ui
+        .add(widgets::ghost_button(qtext, 13.0).selected(menu.open))
+        .on_hover_text(format!("Calidad: {qlabel}"));
+    let (now_open, menu_action, _) = draw_quality_menu(
+        &qbtn,
+        menu.qualities,
+        &bar.quality,
+        menu.others,
+        menu.open,
+        style::motion_enabled(),
+    );
+    if now_open != menu.open {
+        act.push(Box::new(move |a| {
+            if let Some(t) = a.tiles.get_mut(idx) {
+                t.show_quality = now_open;
+            }
+        }));
+    }
+    if let Some(action) = menu_action {
+        match action {
+            QualityMenuAction::SetPrimary(q) => {
+                act.push(Box::new(move |a| {
+                    // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
+                    // otro del mosaico cambia sólo él.
+                    if idx == a.focused || a.tiles.len() == 1 {
+                        a.cfg.preferred_quality = q.clone();
+                        a.mark_dirty();
+                    }
+                    a.set_quality(idx, &q);
+                }));
+            }
+            QualityMenuAction::SetSecondary(q) => {
+                act.push(Box::new(move |a| a.set_secondary_quality(q)));
+            }
+        }
     }
 }
 
@@ -461,56 +497,186 @@ pub(super) fn quality_label(q: &str) -> String {
     }
 }
 
-/// Fila de calidades del reproductor. En el mosaico (`others`) añade la de los demás.
-fn quality_row(
-    ui: &mut egui::Ui,
-    idx: usize,
+/// Etiqueta de una calidad dentro del menú vertical desplegable.
+fn quality_option_label(q: &str) -> String {
+    match q {
+        "best" => "Automática (mejor)".into(),
+        modes::AUDIO_ONLY => "Sólo audio".into(),
+        _ => q.to_string(),
+    }
+}
+
+/// Lista de opciones del menú de calidad: «best» primero seguida de las disponibles.
+fn quality_options(qualities: &[String]) -> Vec<String> {
+    let mut options = Vec::with_capacity(qualities.len() + 1);
+    options.push("best".to_string());
+    for q in qualities {
+        if q != "best" {
+            options.push(q.clone());
+        }
+    }
+    options
+}
+
+/// Duración de la animación del menú de calidad: sólo anima al abrir con movimiento activo.
+fn quality_menu_anim_duration(open: bool, motion_enabled: bool) -> f32 {
+    if open && motion_enabled {
+        QUALITY_MENU_ANIM_SECS
+    } else {
+        0.0
+    }
+}
+
+/// Acción disparada desde el menú vertical de calidad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QualityMenuAction {
+    SetPrimary(String),
+    SetSecondary(&'static str),
+}
+
+/// Fila clicable del menú vertical de calidad con marca «✓» en la selección actual.
+fn quality_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let w = ui.available_width().max(QUALITY_MENU_W);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() {
+            style::hover()
+        } else if selected {
+            style::highlight_bg()
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(style::R_TAG), fill);
+        }
+        let painter = ui.painter();
+        if selected {
+            painter.text(
+                egui::pos2(rect.left() + 10.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "✓",
+                style::bold_font(12.5),
+                style::accent_soft(),
+            );
+        }
+        let font = if selected {
+            style::bold_font(13.0)
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let color = if selected || resp.hovered() {
+            style::TEXT
+        } else {
+            style::TEXT_DIM
+        };
+        painter.text(
+            egui::pos2(rect.left() + 26.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            color,
+        );
+    }
+    resp
+}
+
+/// Dibuja el menú vertical de calidad anclado encima del botón `anchor`.
+fn draw_quality_menu(
+    anchor: &egui::Response,
     qualities: &[String],
     current: &str,
     others: Option<&str>,
-    act: &mut Vec<Deferred>,
-) {
-    if ui.add(widgets::ghost_button("✕", 13.0)).clicked() {
-        act.push(Box::new(move |a| a.tiles[idx].show_quality = false));
-    }
-    ui.label(widgets::dim("Calidad:"));
-    let mut options = vec!["best".to_string()];
-    options.extend(qualities.iter().cloned());
-    // Con muchas calidades o ventana estrecha, la fila se desplaza en horizontal.
-    egui::ScrollArea::horizontal()
-        .id_salt("quality_options")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for q in options {
-                    let label = match q.as_str() {
-                        "best" => "Auto (mejor)".to_string(),
-                        "audio_only" => "Sólo audio".into(),
-                        _ => q.clone(),
-                    };
-                    if ui.selectable_label(q == current, label).clicked() {
-                        act.push(Box::new(move |a| {
-                            // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
-                            // otro del mosaico cambia sólo él.
-                            if idx == a.focused || a.tiles.len() == 1 {
-                                a.cfg.preferred_quality = q.clone();
-                                a.mark_dirty();
+    external_open: bool,
+    motion_enabled: bool,
+) -> (bool, Option<QualityMenuAction>, Option<egui::Rect>) {
+    let popup_id = egui::Popup::default_response_id(anchor);
+    let ctx = anchor.ctx.clone();
+    let mem_open = if egui::Popup::is_id_open(&ctx, popup_id) && !external_open && !anchor.clicked()
+    {
+        egui::Popup::close_id(&ctx, popup_id);
+        false
+    } else {
+        egui::Popup::is_id_open(&ctx, popup_id)
+    };
+    // Usar `Bool(!mem_open)` en vez de `Toggle` marca `just_opened = true` al reabrir
+    // justo en el fotograma siguiente a un cierre con Esc.
+    let open_cmd = anchor
+        .clicked()
+        .then_some(egui::SetOpenCommand::Bool(!mem_open));
+    let anim_id = popup_id.with("open_anim");
+    let anim_dur = quality_menu_anim_duration(true, motion_enabled);
+    let mut action: Option<QualityMenuAction> = None;
+
+    let popup_frame = egui::Frame::new()
+        .fill(style::surface())
+        .stroke(egui::Stroke::new(1.0, style::border_hi()))
+        .corner_radius(style::R_CARD)
+        .shadow(ctx.global_style().visuals.popup_shadow)
+        .inner_margin(egui::Margin::same(8));
+
+    let resp = egui::Popup::from_response(anchor)
+        .id(popup_id)
+        .open_memory(open_cmd)
+        .align(egui::RectAlign::TOP_END)
+        .gap(6.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(popup_frame)
+        .show(|ui| {
+            let anim = ui.ctx().animate_bool_with_time(anim_id, true, anim_dur);
+            if anim < 1.0 {
+                ui.multiply_opacity(anim);
+            }
+            ui.set_width(QUALITY_MENU_W);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(widgets::heading("Calidad", 13.5));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("quality_list", popup_id))
+                    .max_height(QUALITY_MENU_MAX_H)
+                    .show(ui, |ui| {
+                        ui.set_width(QUALITY_MENU_W);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for q in quality_options(qualities) {
+                            let label = quality_option_label(&q);
+                            if quality_menu_row(ui, &label, q == current).clicked() {
+                                action = Some(QualityMenuAction::SetPrimary(q));
+                                ui.close();
                             }
-                            a.set_quality(idx, &q);
-                        }));
-                    }
-                }
-                if let Some(others) = others {
-                    group_separator(ui);
-                    ui.label(widgets::dim("Los demás:"))
-                        .on_hover_text("Calidad de los directos pequeños del mosaico");
-                    for q in mosaic::SECONDARY_CHOICES {
-                        if ui.selectable_label(q == others, q).clicked() {
-                            act.push(Box::new(move |a| a.set_secondary_quality(q)));
                         }
-                    }
-                }
+                        if let Some(others) = others {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Los demás del mosaico")
+                                    .family(style::bold())
+                                    .size(12.0)
+                                    .color(style::TEXT_DIM),
+                            )
+                            .on_hover_text("Calidad de los directos pequeños del mosaico");
+                            ui.add_space(2.0);
+                            for q in mosaic::SECONDARY_CHOICES.iter().rev().copied() {
+                                if quality_menu_row(ui, q, q == others).clicked() {
+                                    action = Some(QualityMenuAction::SetSecondary(q));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
             });
         });
+
+    let is_open = egui::Popup::is_id_open(&ctx, popup_id);
+    if !is_open {
+        ctx.animate_bool_with_time(
+            anim_id,
+            false,
+            quality_menu_anim_duration(false, motion_enabled),
+        );
+    }
+    (is_open, action, resp.map(|r| r.response.rect))
 }
 
 #[cfg(test)]
@@ -634,5 +800,181 @@ mod tests {
         let tl = compute_timeline(&p, true, 5);
         assert!(tl.hi <= tl.lo);
         assert!(tl.at_live);
+    }
+
+    #[test]
+    fn quality_option_labels_and_list_order() {
+        assert_eq!(quality_option_label("best"), "Automática (mejor)");
+        assert_eq!(quality_option_label("audio_only"), "Sólo audio");
+        assert_eq!(quality_option_label("1440p60"), "1440p60");
+        assert_eq!(quality_option_label("1080p60"), "1080p60");
+
+        let qs = vec![
+            "1080p60".to_string(),
+            "720p60".to_string(),
+            "audio_only".to_string(),
+        ];
+        assert_eq!(
+            quality_options(&qs),
+            vec!["best", "1080p60", "720p60", "audio_only"]
+        );
+    }
+
+    #[test]
+    fn quality_menu_anim_duration_respects_motion_and_close() {
+        assert_eq!(
+            quality_menu_anim_duration(true, true),
+            QUALITY_MENU_ANIM_SECS
+        );
+        assert_eq!(quality_menu_anim_duration(true, false), 0.0);
+        assert_eq!(quality_menu_anim_duration(false, true), 0.0);
+        assert_eq!(quality_menu_anim_duration(false, false), 0.0);
+    }
+
+    #[test]
+    fn quality_menu_opens_above_button_selects_and_closes_on_click_or_esc() {
+        let ctx = egui::Context::default();
+        let qualities = vec![
+            "1080p60".to_string(),
+            "720p60".to_string(),
+            "audio_only".to_string(),
+        ];
+        let mut ext_open = false;
+
+        let mut run_frame = |time: f64, events: Vec<egui::Event>, current: &str, motion: bool| {
+            ctx.global_style_mut(|s| {
+                s.animation_time = style::motion_duration(motion, 0.1);
+            });
+            let mut btn_rect = egui::Rect::NOTHING;
+            let mut open = false;
+            let mut action = None;
+            let mut menu_rect = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("test_bar").show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = ui.button("⚙ Auto");
+                        btn_rect = resp.rect;
+                        let (o, a, r) = draw_quality_menu(
+                            &resp,
+                            &qualities,
+                            current,
+                            Some("480p"),
+                            ext_open,
+                            motion,
+                        );
+                        open = o;
+                        action = a;
+                        menu_rect = r;
+                    });
+                });
+            });
+            ext_open = open;
+            out.textures_delta.clear();
+            let delay = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("viewport raíz")
+                .repaint_delay;
+            (btn_rect, open, action, menu_rect, delay)
+        };
+
+        let click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Dos fotogramas de calentamiento: menú cerrado y sin repintados en reposo.
+        let (btn_rect, open, _, _, _) = run_frame(0.0, vec![], "best", false);
+        assert!(!open);
+        let _ = run_frame(0.05, vec![], "best", false);
+        let (_, _, _, _, idle_delay) = run_frame(0.1, vec![], "best", false);
+        assert_eq!(idle_delay, std::time::Duration::MAX);
+
+        // Clic en el botón de calidad → abre el menú encima del botón.
+        let (_, open, _, _, _) = run_frame(0.2, click(btn_rect.center()), "best", false);
+        assert!(open, "el menú debe abrirse al pulsar el botón");
+        // Tras el sizing pass inicial, el menú tiene rectángulo encima del botón y no repinta en bucle.
+        let (_, open, _, _, _) = run_frame(0.25, vec![], "best", false);
+        assert!(open);
+        let (_, open, _, menu_rect, settled_delay) = run_frame(0.3, vec![], "best", false);
+        assert!(open);
+        let menu_rect = menu_rect.expect("el menú abierto debe tener rectángulo");
+        assert!(
+            menu_rect.bottom() <= btn_rect.top() + 1.0,
+            "el menú ({menu_rect:?}) debe anclarse encima del botón ({btn_rect:?})"
+        );
+        assert_eq!(
+            settled_delay,
+            std::time::Duration::MAX,
+            "con animaciones desactivadas y abierto en reposo no debe repintar en bucle"
+        );
+
+        // Esc cierra el menú y en reposo deja de repintar.
+        let esc = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (_, open, _, _, _) = run_frame(0.4, esc, "best", false);
+        assert!(!open, "Esc debe cerrar el menú");
+
+        // Reabrir y hacer clic fuera → cierra el menú.
+        let (_, open, _, _, _) = run_frame(0.5, click(btn_rect.center()), "best", false);
+        assert!(open);
+        let (_, open, _, _, _) = run_frame(0.55, vec![], "best", false);
+        assert!(open);
+        let (_, open, _, _, _) = run_frame(0.6, click(egui::pos2(10.0, 10.0)), "best", false);
+        assert!(!open, "hacer clic fuera debe cerrar el menú");
+
+        // Reabrir con animación activa (120 ms): al terminar deja de repintar.
+        let (_, open, _, _, _) = run_frame(1.0, click(btn_rect.center()), "best", true);
+        assert!(open);
+        let _ = run_frame(1.05, vec![], "best", true);
+        let (_, open, _, menu_rect, _) = run_frame(1.25, vec![], "best", true);
+        assert!(open);
+        let (_, open, _, _, post_anim_delay) = run_frame(1.30, vec![], "best", true);
+        assert!(open);
+        assert_eq!(
+            post_anim_delay,
+            std::time::Duration::MAX,
+            "tras acabar la animación de apertura no debe seguir repintando"
+        );
+
+        // Clic sobre la segunda opción («1080p60») dentro del menú → aplica calidad y cierra.
+        let menu_rect = menu_rect.expect("rectángulo del menú");
+        let second_row = egui::pos2(
+            menu_rect.center().x,
+            menu_rect.top() + 8.0 + 22.0 + 26.0 + 13.0,
+        );
+        let (_, open, action, _, _) = run_frame(1.4, click(second_row), "best", true);
+        assert_eq!(
+            action,
+            Some(QualityMenuAction::SetPrimary("1080p60".into()))
+        );
+        assert!(!open, "elegir una calidad debe cerrar el menú");
     }
 }
