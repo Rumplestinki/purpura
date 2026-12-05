@@ -255,7 +255,7 @@ impl App {
                         "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
                     );
                 } else {
-                    self.stream_grid(ui, &live);
+                    self.stream_grid(ui, &live, true);
                 }
                 self.continue_watching(ui);
             });
@@ -296,6 +296,7 @@ impl App {
                 live: false,
                 avatar: None,
                 progress: total.map(|t| (pos / t).clamp(0.0, 1.0) as f32),
+                favorite: false,
             };
             match widgets::card(ui, &mut self.images, w, &d) {
                 CardClick::Open => open = Some(e.to_video()),
@@ -317,7 +318,7 @@ impl App {
         }
     }
 
-    fn stream_grid(&mut self, ui: &mut egui::Ui, streams: &[helix::Stream]) {
+    fn stream_grid(&mut self, ui: &mut egui::Ui, streams: &[helix::Stream], show_favorites: bool) {
         let mut open = None;
         let mut mosaic = None;
         widgets::grid(ui, 280.0, streams.len(), |ui, i, w| {
@@ -326,6 +327,7 @@ impl App {
             let viewers = helix::compact_number(s.viewer_count);
             let up = helix::uptime(&s.started_at);
             let avatar = self.avatars.get(&s.user_id).cloned().unwrap_or_default();
+            let favorite = show_favorites && self.is_favorite(&s.user_login);
             let d = CardData {
                 thumb: &thumb,
                 kind: ImgKind::Thumbnail,
@@ -341,6 +343,7 @@ impl App {
                 live: true,
                 avatar: Some((&avatar, &s.user_name)),
                 progress: None,
+                favorite,
             };
             match widgets::card(ui, &mut self.images, w, &d) {
                 CardClick::Open => open = Some(s.user_login.clone()),
@@ -494,7 +497,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.stream_grid(ui, &streams));
+                    .show(ui, |ui| self.stream_grid(ui, &streams, false));
             }
         }
     }
@@ -534,7 +537,7 @@ impl App {
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| self.stream_grid(ui, &streams));
+            .show(ui, |ui| self.stream_grid(ui, &streams, false));
     }
 
     pub(super) fn page_search(&mut self, ui: &mut egui::Ui, query: &str) {
@@ -661,6 +664,8 @@ impl App {
         };
         let mut watch = false;
         let mut mosaic = false;
+        let mut toggle_fav = false;
+        let is_fav = self.is_favorite(login);
         let mut vod: Option<helix::Video> = None;
         let mut clip: Option<helix::Clip> = None;
         egui::ScrollArea::vertical()
@@ -718,6 +723,27 @@ impl App {
                                     mosaic = true;
                                 }
                             }
+                            let fav_btn = if is_fav {
+                                egui::Button::new(
+                                    RichText::new("★ Favorito")
+                                        .color(style::WARN)
+                                        .family(style::bold()),
+                                )
+                                .stroke(egui::Stroke::new(1.0, style::WARN.gamma_multiply(0.6)))
+                            } else {
+                                egui::Button::new("☆ Favorito")
+                            };
+                            if ui
+                                .add(fav_btn)
+                                .on_hover_text(if is_fav {
+                                    "Quitar de favoritos"
+                                } else {
+                                    "Fijar arriba en la barra lateral y Siguiendo"
+                                })
+                                .clicked()
+                            {
+                                toggle_fav = true;
+                            }
                             if ui
                                 .button("Abrir en Twitch")
                                 .on_hover_text("Seguir, suscribirse, bits…")
@@ -765,6 +791,7 @@ impl App {
                         live: false,
                         avatar: None,
                         progress,
+                        favorite: false,
                     };
                     if let CardClick::Open = widgets::card(ui, &mut self.images, w, &d) {
                         vod = Some(v.clone());
@@ -793,6 +820,7 @@ impl App {
                         live: false,
                         avatar: None,
                         progress: None,
+                        favorite: false,
                     };
                     if let CardClick::Open = widgets::card(ui, &mut self.images, w, &d) {
                         clip = Some(c.clone());
@@ -804,6 +832,9 @@ impl App {
         }
         if mosaic {
             self.add_to_mosaic(login);
+        }
+        if toggle_fav {
+            self.toggle_favorite(login);
         }
         if let Some(v) = vod {
             self.open_vod(&v);

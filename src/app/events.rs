@@ -12,8 +12,58 @@ use super::{
 use crate::alerts::{self, LiveSnapshot};
 use crate::auth::{self, DeviceCode, Session};
 use crate::chat::{self, ChatEvent};
+use crate::config::MAX_FAVORITE_CHANNELS;
 use crate::emotes::EmoteMap;
 use crate::helix;
+
+/// Resultado de alternar un canal en la lista de favoritos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FavoriteToggle {
+    Added,
+    Removed,
+    LimitReached,
+    Ignored,
+}
+
+/// Comprueba si `login` está en `favorites` sin distinguir mayúsculas ni minúsculas.
+pub(super) fn is_favorite(login: &str, favorites: &[String]) -> bool {
+    let login = login.trim();
+    !login.is_empty() && favorites.iter().any(|f| f.eq_ignore_ascii_case(login))
+}
+
+/// Ordena los directos seguidos poniendo arriba los favoritos y manteniendo en ambos grupos
+/// el orden descendente por espectadores.
+pub(super) fn sort_followed_live(streams: &mut [helix::Stream], favorites: &[String]) {
+    streams.sort_by_key(|s| {
+        (
+            !is_favorite(&s.user_login, favorites),
+            std::cmp::Reverse(s.viewer_count),
+        )
+    });
+}
+
+/// Añade o quita `login` de `favorites` (respetando `MAX_FAVORITE_CHANNELS`) y reordena `streams`.
+pub(super) fn toggle_favorite_in(
+    favorites: &mut Vec<String>,
+    streams: &mut [helix::Stream],
+    login: &str,
+) -> FavoriteToggle {
+    let norm = login.trim().to_lowercase();
+    if norm.is_empty() {
+        return FavoriteToggle::Ignored;
+    }
+    if let Some(pos) = favorites.iter().position(|f| f.eq_ignore_ascii_case(&norm)) {
+        favorites.remove(pos);
+        sort_followed_live(streams, favorites);
+        return FavoriteToggle::Removed;
+    }
+    if favorites.len() >= MAX_FAVORITE_CHANNELS {
+        return FavoriteToggle::LimitReached;
+    }
+    favorites.push(norm);
+    sort_followed_live(streams, favorites);
+    FavoriteToggle::Added
+}
 
 pub enum AuthEvent {
     Code {
@@ -116,6 +166,27 @@ impl Bridge {
 }
 
 impl App {
+    pub(super) fn is_favorite(&self, login: &str) -> bool {
+        is_favorite(login, &self.cfg.favorite_channels)
+    }
+
+    pub(super) fn toggle_favorite(&mut self, login: &str) {
+        match toggle_favorite_in(
+            &mut self.cfg.favorite_channels,
+            &mut self.followed_live,
+            login,
+        ) {
+            FavoriteToggle::Added | FavoriteToggle::Removed => {
+                self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
+                self.mark_dirty();
+            }
+            FavoriteToggle::LimitReached => {
+                self.notice("Máximo 50 canales favoritos.");
+            }
+            FavoriteToggle::Ignored => {}
+        }
+    }
+
     pub(super) fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Auth(a) => self.handle_auth(a),
@@ -236,8 +307,7 @@ impl App {
                 self.followed_error = None;
                 self.check_alerts(&live);
                 self.followed_live = live;
-                self.followed_live
-                    .sort_by_key(|s| std::cmp::Reverse(s.viewer_count));
+                sort_followed_live(&mut self.followed_live, &self.cfg.favorite_channels);
                 self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
             }
             Err(e) => self.followed_error = Some(e),
@@ -384,5 +454,114 @@ impl App {
                 image,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(login: &str, viewers: u64) -> helix::Stream {
+        helix::Stream {
+            user_id: format!("id-{login}"),
+            user_login: login.into(),
+            user_name: login.into(),
+            game_id: String::new(),
+            game_name: String::new(),
+            title: String::new(),
+            viewer_count: viewers,
+            started_at: String::new(),
+            thumbnail_url: String::new(),
+        }
+    }
+
+    fn logins(streams: &[helix::Stream]) -> Vec<&str> {
+        streams.iter().map(|s| s.user_login.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_followed_live_puts_favorites_first_and_preserves_viewer_order() {
+        let mut streams = vec![
+            stream("masivo", 15_000),
+            stream("fav_peque", 300),
+            stream("medio", 4_000),
+            stream("Fav_Grande", 2_500),
+            stream("peque", 120),
+        ];
+        let favorites = vec!["fav_peque".to_string(), "fav_grande".to_string()];
+
+        sort_followed_live(&mut streams, &favorites);
+
+        assert_eq!(
+            logins(&streams),
+            vec!["Fav_Grande", "fav_peque", "masivo", "medio", "peque"]
+        );
+    }
+
+    #[test]
+    fn sort_followed_live_promotes_on_mark_and_restores_exact_position_on_unmark() {
+        let mut streams = vec![
+            stream("uno", 9_000),
+            stream("dos", 5_000),
+            stream("tres", 1_200),
+            stream("cuatro", 400),
+        ];
+        let mut favorites: Vec<String> = Vec::new();
+        sort_followed_live(&mut streams, &favorites);
+        assert_eq!(logins(&streams), vec!["uno", "dos", "tres", "cuatro"]);
+
+        // Marcar un canal con menos espectadores lo sube arriba del todo.
+        favorites.push("tres".to_string());
+        sort_followed_live(&mut streams, &favorites);
+        assert_eq!(logins(&streams), vec!["tres", "uno", "dos", "cuatro"]);
+
+        // Desmarcarlo lo devuelve al instante a su posición exacta por espectadores.
+        favorites.clear();
+        sort_followed_live(&mut streams, &favorites);
+        assert_eq!(logins(&streams), vec!["uno", "dos", "tres", "cuatro"]);
+    }
+
+    #[test]
+    fn toggle_favorite_in_normalizes_resorts_and_enforces_limit() {
+        let mut streams = vec![
+            stream("grande", 8_000),
+            stream("mediano", 2_000),
+            stream("chico", 150),
+        ];
+        let mut favorites = Vec::new();
+
+        assert_eq!(
+            toggle_favorite_in(&mut favorites, &mut streams, "   "),
+            FavoriteToggle::Ignored
+        );
+        assert_eq!(
+            toggle_favorite_in(&mut favorites, &mut streams, "  Chico "),
+            FavoriteToggle::Added
+        );
+        assert_eq!(favorites, vec!["chico".to_string()]);
+        assert_eq!(logins(&streams), vec!["chico", "grande", "mediano"]);
+
+        // Quitar con distintas mayúsculas elimina y devuelve al orden por espectadores.
+        assert_eq!(
+            toggle_favorite_in(&mut favorites, &mut streams, "CHICO"),
+            FavoriteToggle::Removed
+        );
+        assert!(favorites.is_empty());
+        assert_eq!(logins(&streams), vec!["grande", "mediano", "chico"]);
+
+        // Llenar hasta MAX_FAVORITE_CHANNELS bloquea el siguiente añadido.
+        for i in 0..MAX_FAVORITE_CHANNELS {
+            assert_eq!(
+                toggle_favorite_in(&mut favorites, &mut streams, &format!("fav_{i}")),
+                FavoriteToggle::Added
+            );
+        }
+        assert_eq!(favorites.len(), MAX_FAVORITE_CHANNELS);
+        assert_eq!(
+            toggle_favorite_in(&mut favorites, &mut streams, "uno_mas"),
+            FavoriteToggle::LimitReached
+        );
+        assert_eq!(favorites.len(), MAX_FAVORITE_CHANNELS);
+        assert!(!is_favorite("uno_mas", &favorites));
     }
 }

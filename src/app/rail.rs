@@ -14,17 +14,31 @@ pub(super) enum SideAction {
     Open(String),
     Mosaic(String),
     Channel(String),
+    ToggleFavorite(String),
     ToggleMute(String),
 }
 
 /// Menú contextual de un canal en directo de la barra lateral.
-pub(super) fn live_menu(r: &egui::Response, login: &str, muted: bool) -> Option<SideAction> {
+pub(super) fn live_menu(
+    r: &egui::Response,
+    login: &str,
+    muted: bool,
+    favorite: bool,
+) -> Option<SideAction> {
     let mut action = None;
     r.context_menu(|ui| {
         let items = [
             ("▶ Ver", SideAction::Open(login.to_string())),
             ("⊞ Añadir al mosaico", SideAction::Mosaic(login.to_string())),
             ("Ver canal y vídeos", SideAction::Channel(login.to_string())),
+            (
+                if favorite {
+                    "★ Quitar de favoritos"
+                } else {
+                    "☆ Añadir a favoritos"
+                },
+                SideAction::ToggleFavorite(login.to_string()),
+            ),
             (
                 if muted {
                     "🔔 Activar avisos"
@@ -75,6 +89,7 @@ impl App {
                 self.add_to_mosaic(&c);
             }
             SideAction::Channel(c) => self.navigate(Page::Channel(c.to_lowercase())),
+            SideAction::ToggleFavorite(c) => self.toggle_favorite(&c),
             SideAction::ToggleMute(c) => {
                 let c = c.to_lowercase();
                 if let Some(pos) = self.cfg.muted_channels.iter().position(|m| m == &c) {
@@ -167,13 +182,14 @@ impl App {
             for s in self.followed_live.clone() {
                 let url = self.avatars.get(&s.user_id).cloned().unwrap_or_default();
                 let selected = watching.contains(&s.user_login.to_lowercase());
-                let r = self.rail_avatar(ui, &url, &s.user_name, true, selected);
+                let favorite = self.is_favorite(&s.user_login);
+                let r = self.rail_avatar(ui, &url, &s.user_name, true, selected, favorite);
                 let muted = self
                     .cfg
                     .muted_channels
                     .iter()
                     .any(|m| m.eq_ignore_ascii_case(&s.user_login));
-                if let Some(a) = live_menu(&r, &s.user_login, muted) {
+                if let Some(a) = live_menu(&r, &s.user_login, muted, favorite) {
                     action = Some(a);
                 }
                 let tip = format!(
@@ -193,7 +209,8 @@ impl App {
             }
         } else {
             for c in self.cfg.recent_channels.clone() {
-                let r = self.rail_avatar(ui, "", &c, false, false);
+                let favorite = self.is_favorite(&c);
+                let r = self.rail_avatar(ui, "", &c, false, false, favorite);
                 if r.on_hover_text(&c).clicked() {
                     action = Some(SideAction::Open(c.clone()));
                 }
@@ -204,8 +221,8 @@ impl App {
         }
     }
 
-    /// Avatar redondo con fondo al pasar el ratón, borde si se está viendo y punto rojo
-    /// si está en directo.
+    /// Avatar redondo con fondo al pasar el ratón, borde si se está viendo, estrella si es
+    /// favorito y punto rojo si está en directo.
     fn rail_avatar(
         &mut self,
         ui: &mut egui::Ui,
@@ -213,6 +230,7 @@ impl App {
         name: &str,
         live: bool,
         selected: bool,
+        favorite: bool,
     ) -> egui::Response {
         let (rect, r) =
             ui.allocate_exact_size(egui::vec2(RAIL_W, RAIL_AVATAR + 8.0), Sense::click());
@@ -233,6 +251,17 @@ impl App {
                 face.center(),
                 RAIL_AVATAR / 2.0 + 1.5,
                 egui::Stroke::new(2.0, style::accent()),
+            );
+        }
+        if favorite {
+            let star = face.right_top() + egui::vec2(-3.0, 3.0);
+            ui.painter().circle_filled(star, 6.0, style::panel());
+            ui.painter().text(
+                star,
+                egui::Align2::CENTER_CENTER,
+                "★",
+                egui::FontId::proportional(11.0),
+                style::WARN,
             );
         }
         if live {
