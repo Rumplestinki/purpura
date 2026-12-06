@@ -81,11 +81,11 @@ impl App {
     pub(super) fn apply_side_action(&mut self, action: SideAction) {
         match action {
             SideAction::Open(c) => {
-                self.open_input.clear();
+                self.clear_open_input();
                 self.open_live(None, &c);
             }
             SideAction::Mosaic(c) => {
-                self.open_input.clear();
+                self.clear_open_input();
                 self.add_to_mosaic(&c);
             }
             SideAction::Channel(c) => self.navigate(Page::Channel(c.to_lowercase())),
@@ -142,29 +142,34 @@ impl App {
     /// Botón «#» que despliega el campo para abrir un canal por nombre.
     fn rail_open_button(&mut self, ui: &mut egui::Ui) {
         let mut open = None;
-        let r = ui
-            .menu_button(RichText::new("#").size(17.0).family(style::bold()), |ui| {
-                ui.set_min_width(260.0);
-                ui.label(widgets::overline("ABRIR CANAL"));
-                let edit =
-                    widgets::search_field(ui, &mut self.open_input, "#", "nombre o enlace", 260.0);
-                edit.request_focus();
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    open = Some(SideAction::Open(self.open_input.clone()));
+        // Se cierra sólo al pulsar fuera: dentro hay un cuadro de texto y sugerencias.
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (r, _) = egui::containers::menu::MenuButton::new(
+            RichText::new("#").size(17.0).family(style::bold()),
+        )
+        .config(config)
+        .ui(ui, |ui| {
+            ui.set_min_width(260.0);
+            ui.label(widgets::overline("ABRIR CANAL"));
+            let field = self.open_channel_field(ui, 260.0, 260.0);
+            field.response.request_focus();
+            self.open_channel_hint(ui);
+            if let Some(c) = field.chosen {
+                open = Some(SideAction::Open(c));
+                ui.close();
+            }
+            ui.horizontal(|ui| {
+                if ui.add(widgets::accent_button("▶ Ver")).clicked() {
+                    open = Some(SideAction::Open(self.open_channel_target()));
                     ui.close();
                 }
-                ui.horizontal(|ui| {
-                    if ui.add(widgets::accent_button("▶ Ver")).clicked() {
-                        open = Some(SideAction::Open(self.open_input.clone()));
-                        ui.close();
-                    }
-                    if ui.button("⊞ Añadir al mosaico").clicked() {
-                        open = Some(SideAction::Mosaic(self.open_input.clone()));
-                        ui.close();
-                    }
-                });
-            })
-            .response;
+                if ui.button("⊞ Añadir al mosaico").clicked() {
+                    open = Some(SideAction::Mosaic(self.open_channel_target()));
+                    ui.close();
+                }
+            });
+        });
         r.on_hover_text("Abrir un canal por nombre");
         if let Some(a) = open {
             self.apply_side_action(a);

@@ -271,7 +271,19 @@ impl OpenSuggest {
     }
 
     fn picked(&self) -> Option<&Suggestion> {
-        self.selected.and_then(|i| self.shown.get(i))
+        (!self.dismissed)
+            .then_some(self.selected)
+            .flatten()
+            .and_then(|i| self.shown.get(i))
+    }
+
+    fn dismiss(&mut self) {
+        self.dismissed = true;
+        self.selected = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
     }
 
     /// Cierra la lista (al abrir un canal); conserva las búsquedas recordadas.
@@ -319,9 +331,17 @@ impl App {
         });
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let mut chosen = enter.then(|| self.open_channel_target());
+        if response.gained_focus()
+            || (!response.has_focus()
+                && !response.lost_focus()
+                && !ui.input(|i| i.pointer.primary_down() || i.pointer.any_click()))
+        {
+            self.open_suggest.clear_selection();
+        }
         self.refresh_open_suggest(ui.ctx());
         if self.open_suggest.is_open() && response.has_focus() {
-            let anchor = egui::Rect::from_min_size(frame.min, egui::vec2(list_width, frame.height()));
+            let anchor =
+                egui::Rect::from_min_size(frame.min, egui::vec2(list_width, frame.height()));
             chosen = self.draw_suggestions(ui, popup_id, anchor).or(chosen);
         }
         OpenField { response, chosen }
@@ -368,17 +388,15 @@ impl App {
         });
         self.open_suggest.move_selection(down, up);
         if escape {
-            self.open_suggest.dismissed = true;
+            self.open_suggest.dismiss();
         }
     }
 
     fn refresh_open_suggest(&mut self, ctx: &egui::Context) {
         let store = &self.store;
-        let step = self.open_suggest.update(
-            &self.open_input,
-            || store.get().is_some(),
-            Instant::now(),
-        );
+        let step =
+            self.open_suggest
+                .update(&self.open_input, || store.get().is_some(), Instant::now());
         match step {
             Step::Idle => {}
             Step::Wait(delay) => ctx.request_repaint_after(delay),
@@ -452,11 +470,8 @@ fn keep_focus_over<R>(
 ) -> R {
     let layer = egui::LayerId::new(egui::Order::Foreground, popup_id);
     let ctx = ui.ctx().clone();
-    let over_list = open
-        && ctx
-            .pointer_interact_pos()
-            .and_then(|p| ctx.layer_id_at(p))
-            == Some(layer);
+    let over_list =
+        open && ctx.pointer_interact_pos().and_then(|p| ctx.layer_id_at(p)) == Some(layer);
     if !over_list {
         return add(ui);
     }
@@ -510,7 +525,13 @@ fn suggestion_row(
     let x = av.right() + 8.0;
     let text_w = (rect.right() - 6.0 - x).max(10.0);
     let painter = ui.painter();
-    let name = sidebar::truncated(painter, &s.name, style::bold_font(13.5), style::TEXT, text_w);
+    let name = sidebar::truncated(
+        painter,
+        &s.name,
+        style::bold_font(13.5),
+        style::TEXT,
+        text_w,
+    );
     painter.galley(egui::pos2(x, rect.top() + 4.0), name, style::TEXT);
     let status = painter.layout_job(status_job(s.live.as_ref(), text_w));
     painter.galley(egui::pos2(x, rect.top() + 22.0), status, style::TEXT_DIM);
@@ -523,10 +544,22 @@ fn status_job(live: Option<&LiveInfo>, width: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     match live {
         Some(info) => {
-            job.append("● ", 0.0, egui::TextFormat::simple(font.clone(), style::LIVE));
-            job.append(&live_line(info), 0.0, egui::TextFormat::simple(font, style::TEXT_DIM));
+            job.append(
+                "● ",
+                0.0,
+                egui::TextFormat::simple(font.clone(), style::LIVE),
+            );
+            job.append(
+                &live_line(info),
+                0.0,
+                egui::TextFormat::simple(font, style::TEXT_DIM),
+            );
         }
-        None => job.append("Desconectado", 0.0, egui::TextFormat::simple(font, style::TEXT_DIM)),
+        None => job.append(
+            "Desconectado",
+            0.0,
+            egui::TextFormat::simple(font, style::TEXT_DIM),
+        ),
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     job
@@ -597,7 +630,11 @@ mod tests {
             result("tfue", true),
             result("tfue2", true),
         ];
-        let streams = [stream("tfuel", 50), stream("tfuego", 900), stream("tfue", 10)];
+        let streams = [
+            stream("tfuel", 50),
+            stream("tfuego", 900),
+            stream("tfue", 10),
+        ];
         let ranked = rank_suggestions(results, Some(&streams), "tfue");
         // `tfue2` salía en directo en la búsqueda, pero ya no en /streams: va con el resto.
         assert_eq!(
@@ -613,7 +650,9 @@ mod tests {
 
     #[test]
     fn exact_match_by_display_name_and_at_most_six_rows() {
-        let mut results: Vec<_> = (0..10).map(|i| result(&format!("canal{i}"), false)).collect();
+        let mut results: Vec<_> = (0..10)
+            .map(|i| result(&format!("canal{i}"), false))
+            .collect();
         results[7].display_name = "Tfue".into();
         let ranked = rank_suggestions(results, Some(&[]), "tfue");
         assert_eq!(ranked.len(), MAX_SUGGESTIONS);
@@ -626,7 +665,10 @@ mod tests {
         let results = vec![result("b", false), result("a", true)];
         let ranked = rank_suggestions(results, None, "x");
         assert_eq!(logins(&ranked), ["a", "b"]);
-        let live = ranked[0].live.as_ref().expect("en directo según la búsqueda");
+        let live = ranked[0]
+            .live
+            .as_ref()
+            .expect("en directo según la búsqueda");
         assert_eq!(live.category, "Juego viejo");
         assert_eq!(live.viewers, None);
         assert_eq!(live_line(live), "En directo · Juego viejo");
@@ -671,7 +713,10 @@ mod tests {
         let t0 = Instant::now();
         let mut s = OpenSuggest::default();
         s.update("tfu", || true, t0);
-        assert_eq!(s.update("tfu", || true, t0 + DEBOUNCE), Step::Search("tfu".into()));
+        assert_eq!(
+            s.update("tfu", || true, t0 + DEBOUNCE),
+            Step::Search("tfu".into())
+        );
         s.update("tfue", || true, t0 + DEBOUNCE);
         assert!(!s.receive("tfu".into(), Ok(vec![suggestion("viejo")]), t0 + DEBOUNCE));
         assert!(s.shown.is_empty(), "la respuesta vieja no se muestra");
@@ -720,5 +765,78 @@ mod tests {
         assert_eq!(s.picked().map(|p| p.login.as_str()), Some("b"));
         s.move_selection(0, 2);
         assert!(s.picked().is_none());
+    }
+
+    #[test]
+    fn dismiss_hides_list_clears_selection_and_reopens_on_new_text() {
+        let t0 = Instant::now();
+        let mut s = OpenSuggest {
+            query: "tfu".into(),
+            shown: vec![suggestion("tfu"), suggestion("tfuel")],
+            ..Default::default()
+        };
+        s.move_selection(1, 0);
+        assert_eq!(s.picked().map(|p| p.login.as_str()), Some("tfu"));
+
+        s.dismiss();
+        assert!(!s.is_open());
+        assert!(
+            s.picked().is_none(),
+            "con la lista cerrada no debe haber fila marcada"
+        );
+
+        s.update("tfue", || true, t0);
+        assert!(s.is_open(), "al cambiar el texto debe reabrirse la lista");
+    }
+
+    #[test]
+    fn changing_query_keeps_previous_list_without_selection_while_searching() {
+        let t0 = Instant::now();
+        let mut s = OpenSuggest::default();
+        s.update("tfu", || true, t0);
+        s.update("tfu", || true, t0 + DEBOUNCE);
+        s.receive(
+            "tfu".into(),
+            Ok(vec![suggestion("tfu"), suggestion("tfuel")]),
+            t0,
+        );
+        s.move_selection(1, 0);
+        assert_eq!(s.picked().map(|p| p.login.as_str()), Some("tfu"));
+
+        assert_eq!(s.update("tfue", || true, t0), Step::Wait(DEBOUNCE));
+        assert!(s.is_open());
+        assert_eq!(logins(&s.shown), ["tfu", "tfuel"]);
+        assert!(s.picked().is_none());
+    }
+
+    #[test]
+    fn exact_offline_match_ranks_before_live_partial_match() {
+        let results = vec![result("tfuego", true), result("tfue", false)];
+        let streams = [stream("tfuego", 5000)];
+        let ranked = rank_suggestions(results, Some(&streams), "tfue");
+        assert_eq!(logins(&ranked), ["tfue", "tfuego"]);
+        assert!(ranked[0].live.is_none());
+        assert!(ranked[1].live.is_some());
+    }
+
+    #[test]
+    fn logout_and_short_query_clear_suggestions() {
+        let t0 = Instant::now();
+        let mut s = OpenSuggest::default();
+        s.update("tfue", || true, t0);
+        s.update("tfue", || true, t0 + DEBOUNCE);
+        s.receive("tfue".into(), Ok(vec![suggestion("tfue")]), t0);
+        assert!(s.is_open());
+
+        assert_eq!(s.update("#a", || true, t0), Step::Idle);
+        assert!(!s.is_open());
+
+        s.update("tfue", || true, t0);
+        assert!(
+            s.is_open(),
+            "vuelve desde la caché al recuperar 2+ caracteres"
+        );
+        assert_eq!(s.update("tfue", || false, t0), Step::Idle);
+        assert!(!s.is_open(), "sin sesión se ocultan las sugerencias");
     }
 }
