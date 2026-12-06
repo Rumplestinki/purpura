@@ -6,10 +6,12 @@ use chrono::{DateTime, Local};
 use tokio::sync::mpsc;
 use twitch_irc::login::StaticLoginCredentials;
 use twitch_irc::message::{
-    ClearChatAction, FollowersOnlyMode, PrivmsgMessage, ServerMessage, UserNoticeMessage,
+    ClearChatAction, FollowersOnlyMode, IRCMessage, IRCTags, PrivmsgMessage, ServerMessage,
+    UserNoticeMessage,
 };
 use twitch_irc::{ClientConfig, SecureTCPTransport, TwitchIRCClient};
 
+pub use crate::chat_notice::{ChatNotice, format_notice};
 use crate::emotes::{EmoteInfo, twitch_emote_url};
 
 type Client = TwitchIRCClient<SecureTCPTransport, StaticLoginCredentials>;
@@ -36,6 +38,32 @@ pub enum LineKind {
     System,
 }
 
+/// Autor y texto original del mensaje al que responde una línea del chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyRef {
+    pub author: String,
+    pub text: String,
+}
+
+/// Mensaje al que se va a responder en el chat (identificador, autor y texto original).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyTarget {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+}
+
+impl ReplyTarget {
+    /// Construye el objetivo de respuesta a partir de una línea existente del chat.
+    pub fn from_line(line: &ChatLine) -> Self {
+        Self {
+            id: line.id.clone(),
+            author: line.display.clone(),
+            text: line.text.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatLine {
     pub id: String,
@@ -50,8 +78,10 @@ pub struct ChatLine {
     pub twitch_emotes: Vec<(usize, usize, String)>,
     pub kind: LineKind,
     pub system_text: Option<String>,
+    /// Datos estructurados de `USERNOTICE` (suscripciones, regalos, raids, anuncios…).
+    pub notice: Option<ChatNotice>,
     pub time: DateTime<Local>,
-    pub reply_to: Option<(String, String)>,
+    pub reply_to: Option<ReplyRef>,
     pub bits: Option<u64>,
     // Calculado en la interfaz:
     pub tokens: Vec<Token>,
@@ -165,6 +195,58 @@ fn new_client(
     Client::new(config)
 }
 
+const MAX_SAY_CHARS: usize = 500;
+
+fn sanitize_say_text(text: &str) -> String {
+    text.chars()
+        .take(MAX_SAY_CHARS)
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn can_send_say(
+    has_creds: bool,
+    joined: &HashSet<String>,
+    channel: &str,
+) -> Result<(), &'static str> {
+    if !has_creds {
+        return Err("Inicia sesión para escribir en el chat.");
+    }
+    if !joined.contains(channel) {
+        return Err("No estás conectado a ese chat.");
+    }
+    Ok(())
+}
+
+/// Construye el mensaje IRC `PRIVMSG` saliente (normal, `/me` o respuesta con
+/// `reply-parent-msg-id`) siguiendo exactamente el formato de `twitch-irc`.
+fn build_say_irc(channel: &str, text: &str, reply_to: Option<&str>) -> IRCMessage {
+    let mut tags = IRCTags::new();
+    if let Some(id) =
+        reply_to.filter(|id| !id.is_empty() && !id.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
+    {
+        tags.0
+            .insert("reply-parent-msg-id".to_owned(), id.to_owned());
+    }
+    let clean = sanitize_say_text(text);
+    let body = match clean.strip_prefix("/me ") {
+        Some(action) => format!("/me {action}"),
+        None => format!(". {clean}"),
+    };
+    IRCMessage::new(
+        tags,
+        None,
+        "PRIVMSG".to_owned(),
+        vec![format!("#{channel}"), body],
+    )
+}
+
 async fn run(mut rx: mpsc::UnboundedReceiver<ChatCmd>, on_event: impl Fn(ChatEvent) + Send + Sync) {
     let mut creds: Option<(String, String)> = None;
     let mut channels: HashSet<String> = HashSet::new();
@@ -198,19 +280,16 @@ async fn run(mut rx: mpsc::UnboundedReceiver<ChatCmd>, on_event: impl Fn(ChatEve
                             client.part(ch);
                         }
                         ChatCmd::Say { channel, text, reply_to } => {
-                            if creds.is_none() {
+                            let channel = channel.to_lowercase();
+                            if let Err(notice) = can_send_say(creds.is_some(), &channels, &channel) {
                                 on_event(ChatEvent::Notice {
                                     channel: Some(channel),
-                                    text: "Inicia sesión para escribir en el chat.".into(),
+                                    text: notice.into(),
                                 });
                                 continue;
                             }
-                            let result = match (reply_to, text.strip_prefix("/me ")) {
-                                (Some(id), _) => client.say_in_reply_to(&(channel.clone(), id), text).await,
-                                (None, Some(action)) => client.me(channel.clone(), action.to_string()).await,
-                                (None, None) => client.say(channel.clone(), text).await,
-                            };
-                            if let Err(err) = result {
+                            let irc = build_say_irc(&channel, &text, reply_to.as_deref());
+                            if let Err(err) = client.send_message(irc).await {
                                 on_event(ChatEvent::Notice {
                                     channel: Some(channel),
                                     text: format!("No se pudo enviar: {err}"),
@@ -267,10 +346,12 @@ fn from_privmsg(m: PrivmsgMessage) -> ChatLine {
             LineKind::Normal
         },
         system_text: None,
+        notice: None,
         time: m.server_timestamp.with_timezone(&Local),
-        reply_to: m
-            .reply_parent
-            .map(|r| (r.reply_parent_user.name, r.message_text)),
+        reply_to: m.reply_parent.map(|r| ReplyRef {
+            author: r.reply_parent_user.name,
+            text: r.message_text,
+        }),
         bits: m.bits,
         tokens: Vec::new(),
         deleted: false,
@@ -281,6 +362,12 @@ fn from_privmsg(m: PrivmsgMessage) -> ChatLine {
 }
 
 fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
+    let notice = crate::chat_notice::from_usernotice_event(&m);
+    let system_text = Some(format_notice(&notice));
+    let text = m
+        .message_text
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_default();
     ChatLine {
         id: m.message_id,
         channel: m.channel_login,
@@ -290,9 +377,10 @@ fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
         color: color(m.name_color),
         badges: badges(&m.badges),
         twitch_emotes: emote_ranges(&m.emotes),
-        text: m.message_text.unwrap_or_default(),
+        text,
         kind: LineKind::System,
-        system_text: Some(m.system_message),
+        system_text,
+        notice: Some(notice),
         time: m.server_timestamp.with_timezone(&Local),
         reply_to: None,
         bits: None,
@@ -562,6 +650,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::chat_notice::SubPlan;
     use crate::emotes::Provider;
 
     fn map() -> HashMap<String, EmoteInfo> {
@@ -755,5 +844,208 @@ mod tests {
             r"javascript:alert(1) file:///C:/x http:// www. WWW.\\servidor\x http://localhost";
         let tokens = tokenize(text, &[], |w| m.get(w));
         assert_eq!(tokens, vec![Token::Text(text.into())]);
+    }
+
+    fn parse_usernotice(raw: &str) -> ChatLine {
+        let irc = twitch_irc::message::IRCMessage::parse(raw).expect("IRC válido");
+        let server = ServerMessage::try_from(irc).expect("ServerMessage válido");
+        match convert(server).expect("ChatEvent esperado") {
+            ChatEvent::Line(line) => *line,
+            other => panic!("se esperaba ChatEvent::Line, recibido: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_usernotice_extracts_structured_events_ignoring_english_system_msg() {
+        let sub = parse_usernotice(
+            "@badge-info=subscriber/0;badges=subscriber/0,premium/1;color=#8A2BE2;display-name=Ana;emotes=;flags=;id=id-sub;login=ana;mod=0;msg-id=sub;msg-param-cumulative-months=1;msg-param-months=0;msg-param-should-share-streak=0;msg-param-sub-plan-name=Plan;msg-param-sub-plan=Prime;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            sub.notice,
+            Some(ChatNotice::Sub {
+                plan: SubPlan::Prime
+            })
+        );
+        assert_eq!(
+            sub.system_text.as_deref(),
+            Some("se ha suscrito con Prime.")
+        );
+        assert!(sub.text.is_empty());
+
+        let resub = parse_usernotice(
+            "@badge-info=subscriber/4;badges=subscriber/3;color=#FF0000;display-name=Luis;emotes=25:0-4;flags=;id=id-resub;login=luis;mod=0;msg-id=resub;msg-param-cumulative-months=4;msg-param-months=0;msg-param-should-share-streak=1;msg-param-streak-months=2;msg-param-sub-plan-name=Plan;msg-param-sub-plan=1000;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=11;user-type= :tmi.twitch.tv USERNOTICE #canal :Kappa grande!",
+        );
+        assert_eq!(
+            resub.notice,
+            Some(ChatNotice::Resub {
+                plan: SubPlan::Tier1,
+                cumulative_months: 4,
+                streak_months: Some(2),
+            })
+        );
+        assert_eq!(resub.text, "Kappa grande!");
+        assert_eq!(resub.twitch_emotes, vec![(0, 5, "25".to_string())]);
+
+        let subgift = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Marta;emotes=;flags=;id=id-gift;login=marta;mod=0;msg-id=subgift;msg-param-gift-months=1;msg-param-months=1;msg-param-recipient-display-name=Pepe;msg-param-recipient-id=20;msg-param-recipient-user-name=pepe;msg-param-sub-plan-name=Plan;msg-param-sub-plan=1000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=12;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            subgift.notice,
+            Some(ChatNotice::SubGift {
+                plan: SubPlan::Tier1,
+                recipient: "Pepe".into(),
+                anonymous: false,
+            })
+        );
+
+        let mystery_anon = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=AnAnonymousGifter;emotes=;flags=;id=id-mg;login=ananonymousgifter;mod=0;msg-id=submysterygift;msg-param-mass-gift-count=5;msg-param-sub-plan=1000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=274598607;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            mystery_anon.notice,
+            Some(ChatNotice::SubMysteryGift {
+                plan: SubPlan::Tier1,
+                count: 5,
+                anonymous: true,
+            })
+        );
+
+        let gift_upgrade = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-gpu;login=eva;mod=0;msg-id=giftpaidupgrade;msg-param-sender-login=marta;msg-param-sender-name=Marta;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(gift_upgrade.notice, Some(ChatNotice::GiftPaidUpgrade));
+
+        let prime_upgrade = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Noa;emotes=;flags=;id=id-ppu;login=noa;mod=0;msg-id=primepaidupgrade;msg-param-sub-plan=1000;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=14;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            prime_upgrade.notice,
+            Some(ChatNotice::PrimePaidUpgrade {
+                plan: SubPlan::Tier1
+            })
+        );
+
+        let raid = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Ibai;emotes=;flags=;id=id-raid;login=ibai;mod=0;msg-id=raid;msg-param-displayName=Ibai;msg-param-login=ibai;msg-param-profileImageURL=https://example.com/p.png;msg-param-viewerCount=1234;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=15;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(raid.notice, Some(ChatNotice::Raid { viewers: 1234 }));
+
+        let ann = parse_usernotice(
+            "@badge-info=;badges=moderator/1;color=#00FF00;display-name=Mod;emotes=;flags=;id=id-ann;login=mod;mod=1;msg-id=announcement;msg-param-color=BLUE;room-id=1;subscriber=0;system-msg=;tmi-sent-ts=1700000000000;user-id=16;user-type= :tmi.twitch.tv USERNOTICE #canal :Recordatorio importante",
+        );
+        assert_eq!(
+            ann.notice,
+            Some(ChatNotice::Announcement {
+                color: Some("BLUE".into())
+            })
+        );
+        assert_eq!(ann.text, "Recordatorio importante");
+
+        let other = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Alguien;emotes=;flags=;id=id-other;login=alguien;mod=0;msg-id=bitsbadgetier;msg-param-threshold=1000;room-id=1;subscriber=0;system-msg=Alguien\\sunlocked\\s1000\\sbits\\sbadge;tmi-sent-ts=1700000000000;user-id=17;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            other.notice,
+            Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()))
+        );
+
+        let anon_gift_upgrade = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-agpu;login=eva;mod=0;msg-id=anongiftpaidupgrade;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(anon_gift_upgrade.notice, Some(ChatNotice::GiftPaidUpgrade));
+
+        let anon_subgift = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=AnAnonymousGifter;emotes=;flags=;id=id-agift;login=ananonymousgifter;mod=0;msg-id=subgift;msg-param-gift-months=1;msg-param-months=1;msg-param-recipient-display-name=Lucía;msg-param-recipient-id=20;msg-param-recipient-user-name=lucia;msg-param-sub-plan-name=Plan;msg-param-sub-plan=2000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=274598607;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            anon_subgift.notice,
+            Some(ChatNotice::SubGift {
+                plan: SubPlan::Tier2,
+                recipient: "Lucía".into(),
+                anonymous: true,
+            })
+        );
+    }
+
+    #[test]
+    fn build_say_irc_sets_reply_parent_msg_id_tag_and_handles_me() {
+        use twitch_irc::message::AsRawIRC;
+
+        let plain = build_say_irc("canal", "hola", None);
+        assert_eq!(plain.tags.0.get("reply-parent-msg-id"), None);
+        assert_eq!(plain.as_raw_irc(), "PRIVMSG #canal :. hola");
+
+        let action = build_say_irc("canal", "/me saluda", None);
+        assert_eq!(action.tags.0.get("reply-parent-msg-id"), None);
+        assert_eq!(action.as_raw_irc(), "PRIVMSG #canal :/me saluda");
+
+        let reply = build_say_irc("canal", "gracias", Some("msg-42"));
+        assert_eq!(
+            reply.tags.0.get("reply-parent-msg-id").map(String::as_str),
+            Some("msg-42")
+        );
+        assert_eq!(
+            reply.as_raw_irc(),
+            "@reply-parent-msg-id=msg-42 PRIVMSG #canal :. gracias"
+        );
+
+        let reply_me = build_say_irc("canal", "/me aplaude", Some("msg-42"));
+        assert_eq!(
+            reply_me
+                .tags
+                .0
+                .get("reply-parent-msg-id")
+                .map(String::as_str),
+            Some("msg-42")
+        );
+        assert_eq!(
+            reply_me.as_raw_irc(),
+            "@reply-parent-msg-id=msg-42 PRIVMSG #canal :/me aplaude"
+        );
+    }
+
+    #[test]
+    fn build_say_irc_replaces_cr_lf_and_nul_with_spaces() {
+        use twitch_irc::message::AsRawIRC;
+
+        let msg = build_say_irc("canal", "hola\r\nque\0tal\nadios", None);
+        assert_eq!(msg.as_raw_irc(), "PRIVMSG #canal :. hola  que tal adios");
+    }
+
+    #[test]
+    fn build_say_irc_truncates_to_500_utf8_chars() {
+        let long_text = "á".repeat(520);
+        let msg = build_say_irc("canal", &long_text, None);
+        let body = msg.params.get(1).expect("cuerpo PRIVMSG");
+        let sent = body.strip_prefix(". ").expect("prefijo . ");
+        assert_eq!(sent.chars().count(), 500);
+        assert_eq!(sent, "á".repeat(500));
+    }
+
+    #[test]
+    fn can_send_say_requires_credentials_and_joined_channel() {
+        let mut joined = HashSet::new();
+        joined.insert("canal".to_string());
+
+        assert!(can_send_say(true, &joined, "canal").is_ok());
+        assert!(can_send_say(false, &joined, "canal").is_err());
+        assert!(can_send_say(true, &joined, "otro").is_err());
+    }
+
+    #[test]
+    fn privmsg_with_reply_parent_preserves_author_and_original_text() {
+        let raw = "@badge-info=;badges=;color=;display-name=Luis;emotes=;flags=;id=reply-1;mod=0;reply-parent-display-name=Ana;reply-parent-msg-body=hola\\smundo;reply-parent-msg-id=parent-99;reply-parent-user-id=10;reply-parent-user-login=ana;room-id=1;subscriber=0;tmi-sent-ts=1700000000000;turbo=0;user-id=20;user-type= :luis!luis@luis.tmi.twitch.tv PRIVMSG #canal :@Ana qué tal";
+        let irc = twitch_irc::message::IRCMessage::parse(raw).expect("IRC válido");
+        let server = ServerMessage::try_from(irc).expect("ServerMessage válido");
+        let ChatEvent::Line(line) = convert(server).expect("ChatEvent esperado") else {
+            panic!("se esperaba ChatEvent::Line");
+        };
+        assert_eq!(
+            line.reply_to,
+            Some(ReplyRef {
+                author: "Ana".to_string(),
+                text: "hola mundo".to_string(),
+            })
+        );
     }
 }

@@ -3,24 +3,19 @@
 use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::chat_store::ChannelChat;
-use super::moderation::{ChatCommand, Moderation, PendingKind, normalize_me, parse_command};
-use super::{App, ChatTab, UserCard, layout, style, widgets};
-use crate::chat::{ChatCmd, ChatLine, LineKind, Token};
-use crate::images::ImgKind;
+use super::input_preview::input_preview_height;
+use super::notice_card::{NoticeRenderCtx, draw_notice_card};
+pub(super) use super::reply::LineAction;
+use super::reply::{
+    REPLY_BANNER_H, can_reply_to_line, draw_hover_reply_button, draw_inline_reply,
+    draw_line_context_menu,
+};
+use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
+use crate::chat::{ChatLine, ChatNotice, LineKind, Token};
+use crate::images::{ImageCache, ImgKind};
 
-pub(super) enum LineAction {
-    None,
-    Card(Box<UserCard>),
-    OpenChannel(String),
-    Unban(String),
-    Reply(String, String),
-    Mention(String),
-    Delete(String),
-    Timeout(String, String, u32),
-    Ban(String, String),
-    Warn(String, String),
-    Ignore(String),
-}
+/// Alto base reservado para la fila de entrada (campo de texto + espaciado).
+const INPUT_ROW_BASE_H: f32 = 64.0;
 
 /// Pulso de la pestaña «Momentos (n)» al registrarse uno.
 const MOMENT_PULSE_SECS: f32 = 0.25;
@@ -167,7 +162,7 @@ impl App {
     }
 
     /// Nombre visible del canal (el de la API si ya se conoce).
-    fn display_name(&self, login: &str) -> String {
+    pub(super) fn display_name(&self, login: &str) -> String {
         self.stream_info
             .get(login)
             .map(|s| s.user_name.clone())
@@ -179,8 +174,21 @@ impl App {
         // La confirmación de moderación va arriba: así se reserva su sitio antes de medir la lista.
         self.draw_pending(ui, chat);
 
+        let preview_tokens = self.cached_input_preview(ui.ctx(), chat);
+        let preview_h = if preview_tokens.is_some() {
+            input_preview_height(self.cfg.chat_font_size)
+        } else {
+            0.0
+        };
+
         // Mensajes, o la tarjeta del usuario elegido en su lugar.
-        let input_h = 64.0 + if chat.reply_to.is_some() { 22.0 } else { 0.0 };
+        let input_h = INPUT_ROW_BASE_H
+            + if chat.reply_to.is_some() {
+                REPLY_BANNER_H
+            } else {
+                0.0
+            }
+            + preview_h;
         // Con poco sitio (chat debajo y una confirmación abierta) la lista cede antes que la
         // entrada, que debe seguir visible.
         let list_h = (ui.available_height() - input_h).max(30.0);
@@ -195,80 +203,7 @@ impl App {
             self.apply_line_action(chat, a);
         }
 
-        // Entrada.
-        ui.add_space(4.0);
-        if let Some((_, name)) = chat.reply_to.clone() {
-            ui.horizontal(|ui| {
-                ui.label(widgets::dim(format!("↩ Respondiendo a @{name}")).size(12.0));
-                if ui.small_button("✕").clicked() {
-                    chat.reply_to = None;
-                }
-            });
-        }
-        let logged = self.logged_in();
-        let input_id = egui::Id::unique(("chat_input", chat.login.as_str()));
-        // En el chat combinado del mosaico se escribe en el canal que tiene el sonido.
-        let hint = if !logged {
-            "Inicia sesión para escribir".to_string()
-        } else if self.combined_chat_active() {
-            format!(
-                "Enviar a {} (el canal con sonido)",
-                self.display_name(&chat.login)
-            )
-        } else {
-            "Enviar un mensaje (Tab completa emotes y nombres)".to_string()
-        };
-        let panel = ui.max_rect();
-        let mut picker_button: Option<egui::Rect> = None;
-        let row = ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 30.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if logged {
-                    let b = widgets::ghost_button("☺", 17.0).selected(chat.picker.open);
-                    let r = ui.add(b).on_hover_text("Emotes");
-                    if r.clicked() {
-                        chat.picker.open = !chat.picker.open;
-                    }
-                    picker_button = Some(r.rect);
-                }
-                ui.add_enabled(
-                    logged,
-                    egui::TextEdit::singleline(&mut chat.input)
-                        .id(input_id)
-                        .hint_text(hint)
-                        .desired_width(ui.available_width())
-                        .lock_focus(true)
-                        .char_limit(500),
-                )
-            },
-        );
-        let resp = row.inner;
-        if chat.picker.open {
-            let ctx = ui.ctx().clone();
-            self.draw_emote_picker(
-                &ctx,
-                chat,
-                row.response.rect,
-                panel,
-                input_id,
-                picker_button,
-            );
-        }
-        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-            self.autocomplete(ui.ctx(), input_id, chat);
-        }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let text = chat.input.trim().to_string();
-            if !text.is_empty() {
-                self.send_chat(chat, text);
-                chat.input.clear();
-            }
-            resp.request_focus();
-        }
-        if !logged && ui.link("Iniciar sesión").clicked() {
-            self.navigate(super::Page::Settings);
-        }
+        self.draw_chat_input_area(ui, chat, preview_tokens.as_deref());
     }
 
     /// `margin`: margen vertical según la densidad; `tag`: canal del mensaje (chat combinado).
@@ -281,347 +216,19 @@ impl App {
         margin: i8,
         tag: Option<&str>,
     ) -> LineAction {
-        let mut action = LineAction::None;
-        let bg = if line.mention {
-            Some(style::MENTION_BG)
-        } else if line.highlight {
-            Some(style::highlight_bg())
-        } else if line.kind == LineKind::System {
-            Some(Color32::from_rgb(30, 26, 44))
-        } else {
-            None
+        let focused_channel = self.tiles.get(self.focused).and_then(|t| t.chat_login());
+        let ctx = LineRenderCtx {
+            font,
+            is_mod,
+            margin,
+            show_timestamps: self.cfg.show_timestamps,
+            show_badges: self.cfg.show_badges,
+            tag,
+            focused_channel,
+            channel_badges: self.channel_badges.get(&line.channel),
+            global_badges: &self.global_badges,
         };
-        let frame = egui::Frame::new()
-            .fill(bg.unwrap_or(Color32::TRANSPARENT))
-            .corner_radius(4)
-            .inner_margin(egui::Margin::symmetric(4, margin));
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(sys) = &line.system_text {
-                ui.label(
-                    RichText::new(sys)
-                        .italics()
-                        .size(font - 1.0)
-                        .color(style::accent()),
-                );
-            }
-            if line.text.is_empty() && line.display.is_empty() {
-                return;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
-                if self.cfg.show_timestamps {
-                    ui.label(widgets::dim(line.time.format("%H:%M").to_string()).size(font - 3.0));
-                }
-                if let Some(channel) = tag {
-                    widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
-                }
-                if let Some((who, text)) = &line.reply_to {
-                    ui.label(
-                        widgets::dim(format!(
-                            "↩ @{who}: {}",
-                            text.chars().take(40).collect::<String>()
-                        ))
-                        .size(font - 3.0),
-                    );
-                    ui.end_row();
-                }
-                if self.cfg.show_badges {
-                    for (set, ver) in &line.badges {
-                        let key = (set.clone(), ver.clone());
-                        let found = self
-                            .channel_badges
-                            .get(&line.channel)
-                            .and_then(|m| m.get(&key))
-                            .or_else(|| self.global_badges.get(&key))
-                            .cloned();
-                        if let Some((url, title)) = found
-                            && let Some(r) = widgets::inline_image(
-                                ui,
-                                &mut self.images,
-                                &url,
-                                ImgKind::Badge,
-                                font + 2.0,
-                            )
-                        {
-                            r.on_hover_text(title);
-                        }
-                    }
-                }
-                let color = line
-                    .color
-                    .map(style::readable)
-                    .unwrap_or_else(|| style::name_color(&line.login));
-                let name = ui.add(
-                    egui::Label::new(author_label_job(
-                        &line.display,
-                        color,
-                        font,
-                        line.kind != LineKind::Action,
-                        ui.text_valign(),
-                    ))
-                    .sense(Sense::click()),
-                );
-                if name.clicked() {
-                    action = LineAction::Card(Box::new(UserCard::from_line(line)));
-                }
-                // En el chat combinado sólo se responde a mensajes del canal en el que se escribe.
-                let can_reply = tag.is_none()
-                    || self.tiles.get(self.focused).and_then(|t| t.chat_login())
-                        == Some(line.channel.as_str());
-                name.context_menu(|ui| {
-                    if can_reply && ui.button("↩ Responder").clicked() {
-                        action = LineAction::Reply(line.id.clone(), line.display.clone());
-                        ui.close();
-                    }
-                    if ui.button("@ Mencionar").clicked() {
-                        action = LineAction::Mention(line.display.clone());
-                        ui.close();
-                    }
-                    if ui.button("📋 Copiar mensaje").clicked() {
-                        ui.ctx().copy_text(line.text.clone());
-                        ui.close();
-                    }
-                    if ui.button("🚫 Ignorar a este usuario").clicked() {
-                        action = LineAction::Ignore(line.login.clone());
-                        ui.close();
-                    }
-                    if is_mod {
-                        ui.separator();
-                        if ui.button("🗑 Borrar mensaje").clicked() {
-                            action = LineAction::Delete(line.id.clone());
-                            ui.close();
-                        }
-                        if ui.button("⏱ Expulsar 10 min").clicked() {
-                            action =
-                                LineAction::Timeout(line.login.clone(), line.user_id.clone(), 600);
-                            ui.close();
-                        }
-                        if ui.button("⛔ Banear…").clicked() {
-                            action = LineAction::Ban(line.login.clone(), line.user_id.clone());
-                            ui.close();
-                        }
-                    }
-                });
-                if line.deleted {
-                    ui.label(widgets::dim("‹mensaje eliminado›").italics().size(font));
-                    return;
-                }
-                let text_color = if line.kind == LineKind::Action {
-                    color
-                } else {
-                    style::TEXT
-                };
-                let emote_h = (font * 2.0).round();
-                for tok in &line.tokens {
-                    match tok {
-                        Token::Text(t) => {
-                            ui.label(RichText::new(t).size(font).color(text_color));
-                        }
-                        Token::Emote {
-                            code, url, source, ..
-                        } => {
-                            match widgets::inline_image(
-                                ui,
-                                &mut self.images,
-                                url,
-                                ImgKind::Emote,
-                                emote_h,
-                            ) {
-                                Some(r) => {
-                                    r.on_hover_text(format!("{code} ({source})"));
-                                }
-                                None => {
-                                    ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
-                                }
-                            }
-                        }
-                        Token::Link(url) => {
-                            let target = crate::chat::link_target(url);
-                            let tip = target.as_deref().unwrap_or("Abrir en el navegador");
-                            if ui
-                                .link(RichText::new(url).size(font))
-                                .on_hover_text(tip)
-                                .clicked()
-                                && let Some(target) = target
-                            {
-                                let _ = open::that(target);
-                            }
-                        }
-                        Token::Mention(m) => {
-                            ui.label(
-                                RichText::new(m)
-                                    .size(font)
-                                    .family(style::bold())
-                                    .color(style::TEXT),
-                            );
-                        }
-                    }
-                }
-                if let Some(bits) = line.bits {
-                    ui.label(
-                        RichText::new(format!("💎 {bits}"))
-                            .size(font - 1.0)
-                            .color(style::accent()),
-                    );
-                }
-            });
-        });
-        action
-    }
-
-    fn apply_line_action(&mut self, chat: &mut ChannelChat, action: LineAction) {
-        match action {
-            LineAction::None => {}
-            LineAction::Card(card) => self.open_user_card(chat, *card),
-            LineAction::OpenChannel(login) => self.navigate(super::Page::Channel(login)),
-            LineAction::Unban(login) => self.moderate(chat, Moderation::Unban(login)),
-            LineAction::Reply(id, name) => chat.reply_to = Some((id, name)),
-            LineAction::Mention(name) => {
-                if !chat.input.is_empty() && !chat.input.ends_with(' ') {
-                    chat.input.push(' ');
-                }
-                chat.input.push_str(&format!("@{name} "));
-            }
-            LineAction::Delete(id) => self.moderate(chat, Moderation::Delete(id)),
-            LineAction::Timeout(login, uid, secs) => {
-                self.moderate(chat, Moderation::Timeout(login, uid, secs, String::new()))
-            }
-            // Banear y advertir piden confirmación (un clic por error no debe banear a nadie).
-            LineAction::Ban(login, uid) => self.ask(chat, PendingKind::Ban, login, uid),
-            LineAction::Warn(login, uid) => self.ask(chat, PendingKind::Warn, login, uid),
-            LineAction::Ignore(login) => {
-                let text = if self.toggle_ignored(&login) {
-                    format!(
-                        "Ignoras a {login}: sus mensajes no se mostrarán. Se deshace en su ficha o en Ajustes → Chat."
-                    )
-                } else {
-                    format!("Ya no ignoras a {login}.")
-                };
-                chat.local_notice(&text);
-                chat.user_card = None;
-            }
-        }
-    }
-
-    fn autocomplete(&self, ctx: &egui::Context, id: egui::Id, chat: &mut ChannelChat) {
-        let start = chat.input.rfind(' ').map(|i| i + 1).unwrap_or(0);
-        let word = chat.input[start..].to_string();
-        if word.is_empty() {
-            return;
-        }
-        let (prefix, at) = match word.strip_prefix('@') {
-            Some(w) => (w.to_lowercase(), true),
-            None => (word.to_lowercase(), false),
-        };
-        let mut candidates: Vec<String> = chat
-            .chatters
-            .iter()
-            .rev()
-            .filter(|n| n.to_lowercase().starts_with(&prefix))
-            .map(|n| format!("@{n}"))
-            .collect();
-        if !at {
-            let mut emotes: Vec<&String> = chat
-                .emotes
-                .keys()
-                .chain(self.global_emotes.keys())
-                .filter(|c| c.to_lowercase().starts_with(&prefix))
-                .collect();
-            emotes.sort();
-            emotes.dedup();
-            candidates.splice(0..0, emotes.into_iter().cloned());
-        }
-        if candidates.is_empty() {
-            return;
-        }
-        // Si la palabra ya es un candidato, se pasa al siguiente (Tab repetido).
-        let next = candidates
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(&word))
-            .map(|i| (i + 1) % candidates.len())
-            .unwrap_or(0);
-        chat.input.replace_range(start.., &candidates[next]);
-        chat.input.push(' ');
-        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-            let end = chat.input.chars().count();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(end),
-                )));
-            state.store(ctx, id);
-        }
-    }
-
-    fn send_chat(&mut self, chat: &mut ChannelChat, text: String) {
-        let text = normalize_me(&text);
-        if let Some(cmd) = text.strip_prefix('/') {
-            match parse_command(cmd) {
-                ChatCommand::Send => {}
-                ChatCommand::Help => {
-                    chat.local_notice(super::moderation::help());
-                    return;
-                }
-                ChatCommand::Error(e) => {
-                    chat.local_notice(&e);
-                    return;
-                }
-                // Escrito a mano: se ejecuta sin pedir confirmación.
-                ChatCommand::Mod(action) => {
-                    self.moderate(chat, action);
-                    return;
-                }
-            }
-        }
-        let reply = chat.reply_to.take();
-        let _ = self.chat_tx.send(ChatCmd::Say {
-            channel: chat.login.clone(),
-            text: text.clone(),
-            reply_to: reply.as_ref().map(|(id, _)| id.clone()),
-        });
-        // Twitch no reenvía nuestros propios mensajes: se añaden localmente.
-        if let Some(s) = self.session() {
-            let (is_action, body) = match text.strip_prefix("/me ") {
-                Some(b) => (true, b.to_string()),
-                None => (false, text),
-            };
-            let (twitch_emotes, tokens) = tokenize_own_message(
-                &body,
-                &chat.twitch_emotes,
-                &chat.emotes,
-                &self.global_emotes,
-            );
-            let line = ChatLine {
-                id: format!(
-                    "own-{}",
-                    chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-                ),
-                channel: chat.login.clone(),
-                user_id: s.user_id.clone(),
-                login: s.login.clone(),
-                display: s.login.clone(),
-                color: None,
-                badges: Vec::new(),
-                text: body,
-                twitch_emotes,
-                kind: if is_action {
-                    LineKind::Action
-                } else {
-                    LineKind::Normal
-                },
-                system_text: None,
-                time: chrono::Local::now(),
-                reply_to: reply.map(|(_, name)| (name, String::new())),
-                bits: None,
-                tokens,
-                deleted: false,
-                mention: false,
-                highlight: false,
-                historical: false,
-            };
-            chat.push_chat_line(line);
-        }
+        draw_line_with_ctx(ui, line, &ctx, &mut self.images)
     }
 
     fn draw_moments_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
@@ -724,9 +331,251 @@ impl App {
     }
 }
 
+pub(super) struct LineRenderCtx<'a> {
+    pub font: f32,
+    pub is_mod: bool,
+    pub margin: i8,
+    pub show_timestamps: bool,
+    pub show_badges: bool,
+    pub tag: Option<&'a str>,
+    pub focused_channel: Option<&'a str>,
+    pub channel_badges: Option<&'a BadgeMap>,
+    pub global_badges: &'a BadgeMap,
+}
+
+pub(super) fn draw_line_with_ctx(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    ctx: &LineRenderCtx<'_>,
+    images: &mut ImageCache,
+) -> LineAction {
+    if let Some(notice) = &line.notice
+        && !matches!(notice, ChatNotice::Other(_))
+    {
+        let nctx = NoticeRenderCtx {
+            font: ctx.font,
+            show_timestamps: ctx.show_timestamps,
+            show_badges: ctx.show_badges,
+            tag: ctx.tag,
+            channel_badges: ctx.channel_badges,
+            global_badges: ctx.global_badges,
+        };
+        return draw_notice_card(ui, line, notice, &nctx, images);
+    }
+    let mut action = LineAction::None;
+    let bg = line_background(line);
+    let can_reply = can_reply_to_line(line, ctx.focused_channel, ctx.tag);
+    let frame = egui::Frame::new()
+        .fill(bg.unwrap_or(Color32::TRANSPARENT))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(4, ctx.margin));
+    let row_resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Some(sys) = &line.system_text {
+            ui.label(
+                RichText::new(sys)
+                    .italics()
+                    .size(ctx.font - 1.0)
+                    .color(style::accent()),
+            );
+        }
+        if line.text.is_empty() && line.display.is_empty() {
+            return;
+        }
+        draw_line_wrapped_content(ui, line, ctx, can_reply, images, &mut action);
+    });
+    if matches!(action, LineAction::None)
+        && let Some(target) = draw_hover_reply_button(ui, row_resp.response.rect, line, can_reply)
+    {
+        action = LineAction::Reply(target);
+    }
+    action
+}
+
+fn line_background(line: &ChatLine) -> Option<Color32> {
+    if line.mention {
+        Some(style::MENTION_BG)
+    } else if line.highlight {
+        Some(style::highlight_bg())
+    } else if line.kind == LineKind::System {
+        Some(Color32::from_rgb(30, 26, 44))
+    } else {
+        None
+    }
+}
+
+fn draw_line_wrapped_content(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    ctx: &LineRenderCtx<'_>,
+    can_reply: bool,
+    images: &mut ImageCache,
+    action: &mut LineAction,
+) {
+    let font = ctx.font;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+        if ctx.show_timestamps {
+            ui.label(widgets::dim(line.time.format("%H:%M").to_string()).size(font - 3.0));
+        }
+        if let Some(channel) = ctx.tag {
+            widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
+        }
+        if let Some(reply) = &line.reply_to {
+            draw_inline_reply(ui, reply, font);
+        }
+        if ctx.show_badges {
+            draw_badges(
+                ui,
+                &line.badges,
+                ctx.channel_badges,
+                ctx.global_badges,
+                images,
+                font + 2.0,
+            );
+        }
+        let color = draw_line_author(ui, line, font, ctx.is_mod, can_reply, action);
+        if line.deleted {
+            ui.label(widgets::dim("‹mensaje eliminado›").italics().size(font));
+            return;
+        }
+        let text_color = if line.kind == LineKind::Action {
+            color
+        } else {
+            style::TEXT
+        };
+        draw_tokens(ui, &line.tokens, font, text_color, images);
+        if let Some(bits) = line.bits {
+            ui.label(
+                RichText::new(format!("💎 {bits}"))
+                    .size(font - 1.0)
+                    .color(style::accent()),
+            );
+        }
+    });
+}
+
+fn draw_line_author(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    font: f32,
+    is_mod: bool,
+    can_reply: bool,
+    action: &mut LineAction,
+) -> Color32 {
+    let color = line
+        .color
+        .map(style::readable)
+        .unwrap_or_else(|| style::name_color(&line.login));
+    let with_colon = line.kind != LineKind::Action;
+    let name = draw_clickable_author(ui, line, color, font, with_colon, action);
+    name.context_menu(|ui| draw_line_context_menu(ui, line, is_mod, can_reply, action));
+    color
+}
+
+pub(super) fn draw_badges(
+    ui: &mut egui::Ui,
+    badges: &[(String, String)],
+    channel_badges: Option<&BadgeMap>,
+    global_badges: &BadgeMap,
+    images: &mut ImageCache,
+    height: f32,
+) {
+    for (set, ver) in badges {
+        let key = (set.clone(), ver.clone());
+        let found = channel_badges
+            .and_then(|m| m.get(&key))
+            .or_else(|| global_badges.get(&key));
+        if let Some((url, title)) = found
+            && let Some(r) = widgets::inline_image(ui, images, url, ImgKind::Badge, height)
+        {
+            r.on_hover_text(title.as_str());
+        }
+    }
+}
+
+/// Dibuja una lista de tokens del chat (texto, emotes, enlaces y menciones).
+pub(super) fn draw_tokens(
+    ui: &mut egui::Ui,
+    tokens: &[Token],
+    font: f32,
+    text_color: Color32,
+    images: &mut ImageCache,
+) {
+    for tok in tokens {
+        match tok {
+            Token::Text(t) => {
+                ui.label(RichText::new(t).size(font).color(text_color));
+            }
+            Token::Emote {
+                code, url, source, ..
+            } => draw_emote_token(ui, images, code, url, source, font),
+            Token::Link(url) => draw_link_token(ui, url, font),
+            Token::Mention(m) => {
+                ui.label(
+                    RichText::new(m)
+                        .size(font)
+                        .family(style::bold())
+                        .color(style::TEXT),
+                );
+            }
+        }
+    }
+}
+
+/// Emote del doble del tamaño de letra; si la imagen aún no está, su código en gris.
+fn draw_emote_token(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    code: &str,
+    url: &str,
+    source: &str,
+    font: f32,
+) {
+    let emote_h = (font * 2.0).round();
+    match widgets::inline_image(ui, images, url, ImgKind::Emote, emote_h) {
+        Some(r) => {
+            r.on_hover_text(format!("{code} ({source})"));
+        }
+        None => {
+            ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
+        }
+    }
+}
+
+/// Enlace que se abre en el navegador; el tooltip enseña adónde lleva.
+fn draw_link_token(ui: &mut egui::Ui, url: &str, font: f32) {
+    let target = crate::chat::link_target(url);
+    let tip = target.as_deref().unwrap_or("Abrir en el navegador");
+    let clicked = ui
+        .link(RichText::new(url).size(font))
+        .on_hover_text(tip)
+        .clicked();
+    if clicked && let Some(target) = target {
+        let _ = open::that(target);
+    }
+}
+
+/// Nombre del autor con su color; al pulsarlo abre su ficha.
+pub(super) fn draw_clickable_author(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    color: Color32,
+    font: f32,
+    with_colon: bool,
+    action: &mut LineAction,
+) -> egui::Response {
+    let job = author_label_job(&line.display, color, font, with_colon, ui.text_valign());
+    let name = ui.add(egui::Label::new(job).sense(Sense::click()));
+    if name.clicked() {
+        *action = LineAction::Card(Box::new(UserCard::from_line(line)));
+    }
+    name
+}
+
 /// Construye el `LayoutJob` del nombre de usuario en el chat, pegando `:` en fuente normal
 /// para mensajes normales (las acciones `/me` van sin dos puntos).
-fn author_label_job(
+pub(super) fn author_label_job(
     display: &str,
     color: Color32,
     font: f32,
@@ -872,24 +721,6 @@ pub(super) fn history_divider(ui: &mut egui::Ui) {
     ui.add_space(4.0);
 }
 
-/// Resuelve los emotes propios de Twitch y tokeniza el mensaje enviado localmente.
-fn tokenize_own_message(
-    body: &str,
-    twitch_emotes: &[crate::helix::TwitchEmote],
-    channel_emotes: &crate::emotes::EmoteMap,
-    global_emotes: &crate::emotes::EmoteMap,
-) -> (Vec<(usize, usize, String)>, Vec<Token>) {
-    let own_emotes: std::collections::HashMap<String, String> = twitch_emotes
-        .iter()
-        .map(|e| (e.name.clone(), e.id.clone()))
-        .collect();
-    let ranges = crate::chat::own_twitch_emotes(body, &own_emotes);
-    let tokens = crate::chat::tokenize(body, &ranges, |w| {
-        channel_emotes.get(w).or_else(|| global_emotes.get(w))
-    });
-    (ranges, tokens)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,31 +760,6 @@ mod tests {
         assert_eq!(minutes_text(60), "1 h");
         assert_eq!(minutes_text(90), "90 min");
         assert_eq!(minutes_text(10), "10 min");
-    }
-
-    #[test]
-    fn own_twitch_emotes_produce_emote_tokens() {
-        let twitch_emotes = vec![crate::helix::TwitchEmote {
-            id: "25".into(),
-            name: "Kappa".into(),
-            emote_type: "globals".into(),
-            owner_id: "0".into(),
-        }];
-        let empty = crate::emotes::EmoteMap::new();
-        let (ranges, tokens) =
-            tokenize_own_message("hola Kappa jaja", &twitch_emotes, &empty, &empty);
-        assert_eq!(ranges, vec![(5, 10, "25".into())]);
-        assert!(
-            tokens.iter().any(|t| matches!(
-                t,
-                Token::Emote {
-                    code,
-                    source: "Twitch",
-                    ..
-                } if code == "Kappa"
-            )),
-            "se esperaba Token::Emote para Kappa, obtenido: {tokens:?}"
-        );
     }
 
     #[test]
@@ -1030,6 +836,131 @@ mod tests {
         assert!(
             (name_y - msg_y).abs() <= 0.5,
             "el autor (y={name_y}) debe quedar alineado con el mensaje (y={msg_y})"
+        );
+    }
+
+    #[test]
+    fn make_system_line_uses_original_background_and_accent_color() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let line = super::super::chat_store::make_system_line("canal", "Conectado al chat");
+        let lctx = LineRenderCtx {
+            font: 14.0,
+            is_mod: false,
+            margin: 1,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            focused_channel: Some("canal"),
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = draw_line_with_ctx(ui, &line, &lctx, &mut images);
+        });
+        out.textures_delta.clear();
+
+        let has_orig_bg = out.shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(30, 26, 44)
+            )
+        });
+        assert!(
+            has_orig_bg,
+            "make_system_line debe usar el fondo original Color32(30, 26, 44)"
+        );
+
+        let text_color = out.shapes.iter().find_map(|c| {
+            if let egui::Shape::Text(ts) = &c.shape
+                && ts.galley.job.text == "Conectado al chat"
+            {
+                ts.galley.job.sections.first().map(|s| s.format.color)
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            text_color,
+            Some(style::accent()),
+            "make_system_line debe usar style::accent() como color original"
+        );
+    }
+
+    #[test]
+    fn other_notice_renders_author_colon_text_without_notice_card() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let mut line =
+            super::super::chat_store::make_system_line("canal", "Alguien unlocked 1000 bits badge");
+        line.display = "Alguien".into();
+        line.login = "alguien".into();
+        line.text = "buen directo".into();
+        line.tokens = vec![Token::Text("buen directo".into())];
+        line.notice = Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()));
+        let lctx = LineRenderCtx {
+            font: 14.0,
+            is_mod: false,
+            margin: 1,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            focused_channel: Some("canal"),
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = draw_line_with_ctx(ui, &line, &lctx, &mut images);
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some(ts.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Alguien unlocked 1000 bits badge"),
+            "debe mostrar el system_text: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Alguien:"),
+            "Other debe volver a mostrar 'nombre:': {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "buen directo"),
+            "Other debe mostrar el texto del usuario: {texts:?}"
+        );
+        let has_orig_bg = out.shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::from_rgb(30, 26, 44)
+            )
+        });
+        assert!(
+            has_orig_bg,
+            "Other sin tarjeta nueva debe usar el fondo original de sistema"
         );
     }
 }

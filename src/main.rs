@@ -7,6 +7,7 @@ mod auth;
 mod channel_about;
 mod chat;
 mod chat_history;
+mod chat_notice;
 mod config;
 mod desktop;
 mod emotes;
