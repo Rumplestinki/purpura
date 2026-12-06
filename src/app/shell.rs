@@ -508,7 +508,8 @@ mod tests {
 
     #[test]
     fn esc_closes_open_popup_without_exiting_modes() {
-        use crate::app::tests::{test_app, test_live_tile};
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_live_tile;
 
         let esc_input = |time: f64| egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -528,8 +529,8 @@ mod tests {
 
         // 1. Pantalla completa: Esc cierra el menú y mantiene fullscreen.
         {
-            let ctx = egui::Context::default();
-            let mut app = test_app(&ctx);
+            let mut app = test_app();
+            let ctx = app.bridge.ctx.clone();
             app.tiles.push(test_live_tile(1, "ibai"));
             app.fullscreen = true;
             let popup_id = egui::Id::unique(("menu_calidad", 0usize));
@@ -561,8 +562,8 @@ mod tests {
 
         // 2. Modo cine: Esc cierra el menú y mantiene modo cine.
         {
-            let ctx = egui::Context::default();
-            let mut app = test_app(&ctx);
+            let mut app = test_app();
+            let ctx = app.bridge.ctx.clone();
             app.tiles.push(test_live_tile(1, "ibai"));
             app.cfg.theater = true;
             let popup_id = egui::Id::unique(("menu_calidad", 0usize));
@@ -581,8 +582,8 @@ mod tests {
 
         // 3. Directo en grande del mosaico (solo): Esc cierra el menú y mantiene el foco en solo.
         {
-            let ctx = egui::Context::default();
-            let mut app = test_app(&ctx);
+            let mut app = test_app();
+            let ctx = app.bridge.ctx.clone();
             app.tiles.push(test_live_tile(1, "ibai"));
             app.tiles.push(test_live_tile(2, "auron"));
             app.solo = Some(1);
@@ -602,8 +603,8 @@ mod tests {
 
         // 4. PiP: Esc cierra cualquier menú abierto sin salir de PiP.
         {
-            let ctx = egui::Context::default();
-            let mut app = test_app(&ctx);
+            let mut app = test_app();
+            let ctx = app.bridge.ctx.clone();
             app.tiles.push(test_live_tile(1, "ibai"));
             app.pip = Some(SavedWindow {
                 pos: egui::pos2(0.0, 0.0),

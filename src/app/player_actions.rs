@@ -356,13 +356,14 @@ impl App {
 mod tests {
     use eframe::egui;
 
-    use crate::app::tests::{test_app, test_live_tile};
+    use crate::app::chat_pause::test_support::test_app;
+    use crate::app::tile::tests::new_for_test as test_live_tile;
     use crate::win::VideoMouse;
 
     #[test]
     fn clicking_video_with_open_menu_closes_menu_without_toggling_pause() {
-        let ctx = egui::Context::default();
-        let mut app = test_app(&ctx);
+        let mut app = test_app();
+        let ctx = app.bridge.ctx.clone();
         app.tiles.push(test_live_tile(1, "ibai"));
         let popup_id = egui::Id::unique(("menu_calidad", 0usize));
         egui::Popup::open_id(&ctx, popup_id);
