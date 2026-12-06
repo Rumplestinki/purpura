@@ -11,7 +11,7 @@ use super::reply::{
     draw_line_context_menu,
 };
 use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
-use crate::chat::{ChatLine, ChatNotice, LineKind, Token};
+use crate::chat::{ChatLine, LineKind, Token};
 use crate::images::{ImageCache, ImgKind};
 
 /// Alto base reservado para la fila de entrada (campo de texto + espaciado).
@@ -350,7 +350,7 @@ pub(super) fn draw_line_with_ctx(
     images: &mut ImageCache,
 ) -> LineAction {
     if let Some(notice) = &line.notice
-        && !matches!(notice, ChatNotice::Other(_))
+        && notice.has_card()
     {
         let nctx = NoticeRenderCtx {
             font: ctx.font,
@@ -724,6 +724,7 @@ pub(super) fn history_divider(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::ChatNotice;
 
     #[test]
     fn moment_pulse_tints_then_returns_to_normal_in_250_ms() {
@@ -896,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn other_notice_renders_author_colon_text_without_notice_card() {
+    fn unknown_notice_renders_only_the_user_message_highlighted() {
         let ctx = egui::Context::default();
         let cfg = crate::config::Config::default();
         style::apply(&ctx, &cfg);
@@ -906,13 +907,15 @@ mod tests {
             .unwrap();
         let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
         let empty_badges = BadgeMap::new();
-        let mut line =
-            super::super::chat_store::make_system_line("canal", "Alguien unlocked 1000 bits badge");
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.system_text = None;
         line.display = "Alguien".into();
         line.login = "alguien".into();
         line.text = "buen directo".into();
         line.tokens = vec![Token::Text("buen directo".into())];
-        line.notice = Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()));
+        line.notice = Some(ChatNotice::Unknown {
+            msg_id: "inventado".into(),
+        });
         let lctx = LineRenderCtx {
             font: 14.0,
             is_mod: false,
@@ -938,19 +941,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|t| t == "Alguien unlocked 1000 bits badge"),
-            "debe mostrar el system_text: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "Alguien:"),
-            "Other debe volver a mostrar 'nombre:': {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "buen directo"),
-            "Other debe mostrar el texto del usuario: {texts:?}"
+        assert_eq!(
+            texts,
+            vec!["Alguien:".to_string(), "buen directo".to_string()],
+            "sólo el nombre y el mensaje, sin texto de aviso"
         );
         let has_orig_bg = out.shapes.iter().any(|c| {
             matches!(
@@ -960,7 +954,7 @@ mod tests {
         });
         assert!(
             has_orig_bg,
-            "Other sin tarjeta nueva debe usar el fondo original de sistema"
+            "el aviso desconocido debe ir resaltado con el fondo de sistema"
         );
     }
 }

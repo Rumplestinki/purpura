@@ -361,14 +361,20 @@ fn from_privmsg(m: PrivmsgMessage) -> ChatLine {
     }
 }
 
-fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
+/// Aviso de Twitch como línea del chat. Un aviso de tipo desconocido no tiene texto (nunca se
+/// usa el `system-msg` en inglés): si trae mensaje del usuario se muestra sólo el mensaje y,
+/// si no, no hay línea.
+fn from_usernotice(m: UserNoticeMessage) -> Option<ChatLine> {
     let notice = crate::chat_notice::from_usernotice_event(&m);
-    let system_text = Some(format_notice(&notice));
     let text = m
         .message_text
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_default();
-    ChatLine {
+    if !notice.has_card() && text.is_empty() {
+        return None;
+    }
+    let system_text = notice.has_card().then(|| format_notice(&notice));
+    Some(ChatLine {
         id: m.message_id,
         channel: m.channel_login,
         user_id: m.sender.id,
@@ -389,13 +395,13 @@ fn from_usernotice(m: UserNoticeMessage) -> ChatLine {
         mention: false,
         highlight: false,
         historical: false,
-    }
+    })
 }
 
 pub fn convert(msg: ServerMessage) -> Option<ChatEvent> {
     Some(match msg {
         ServerMessage::Privmsg(m) => ChatEvent::Line(Box::new(from_privmsg(m))),
-        ServerMessage::UserNotice(m) => ChatEvent::Line(Box::new(from_usernotice(m))),
+        ServerMessage::UserNotice(m) => ChatEvent::Line(Box::new(from_usernotice(m)?)),
         ServerMessage::Notice(m) => ChatEvent::Notice {
             channel: m.channel_login,
             text: m.message_text,
@@ -913,7 +919,16 @@ mod tests {
         let gift_upgrade = parse_usernotice(
             "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-gpu;login=eva;mod=0;msg-id=giftpaidupgrade;msg-param-sender-login=marta;msg-param-sender-name=Marta;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
         );
-        assert_eq!(gift_upgrade.notice, Some(ChatNotice::GiftPaidUpgrade));
+        assert_eq!(
+            gift_upgrade.notice,
+            Some(ChatNotice::GiftPaidUpgrade {
+                gifter: Some("Marta".into())
+            })
+        );
+        assert_eq!(
+            gift_upgrade.system_text.as_deref(),
+            Some("sigue con la suscripción de regalo que le hizo Marta.")
+        );
 
         let prime_upgrade = parse_usernotice(
             "@badge-info=;badges=;color=;display-name=Noa;emotes=;flags=;id=id-ppu;login=noa;mod=0;msg-id=primepaidupgrade;msg-param-sub-plan=1000;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=14;user-type= :tmi.twitch.tv USERNOTICE #canal",
@@ -941,18 +956,13 @@ mod tests {
         );
         assert_eq!(ann.text, "Recordatorio importante");
 
-        let other = parse_usernotice(
-            "@badge-info=;badges=;color=;display-name=Alguien;emotes=;flags=;id=id-other;login=alguien;mod=0;msg-id=bitsbadgetier;msg-param-threshold=1000;room-id=1;subscriber=0;system-msg=Alguien\\sunlocked\\s1000\\sbits\\sbadge;tmi-sent-ts=1700000000000;user-id=17;user-type= :tmi.twitch.tv USERNOTICE #canal",
-        );
-        assert_eq!(
-            other.notice,
-            Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()))
-        );
-
         let anon_gift_upgrade = parse_usernotice(
             "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-agpu;login=eva;mod=0;msg-id=anongiftpaidupgrade;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
         );
-        assert_eq!(anon_gift_upgrade.notice, Some(ChatNotice::GiftPaidUpgrade));
+        assert_eq!(
+            anon_gift_upgrade.notice,
+            Some(ChatNotice::GiftPaidUpgrade { gifter: None })
+        );
 
         let anon_subgift = parse_usernotice(
             "@badge-info=;badges=;color=;display-name=AnAnonymousGifter;emotes=;flags=;id=id-agift;login=ananonymousgifter;mod=0;msg-id=subgift;msg-param-gift-months=1;msg-param-months=1;msg-param-recipient-display-name=Lucía;msg-param-recipient-id=20;msg-param-recipient-user-name=lucia;msg-param-sub-plan-name=Plan;msg-param-sub-plan=2000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=274598607;user-type= :tmi.twitch.tv USERNOTICE #canal",
@@ -965,6 +975,158 @@ mod tests {
                 anonymous: true,
             })
         );
+    }
+
+    /// Convierte un `USERNOTICE` y devuelve su aviso y su texto en español, comprobando que no
+    /// se cuela el `system-msg` en inglés.
+    fn notice_and_text(raw: &str) -> (ChatNotice, String) {
+        let line = parse_usernotice(raw);
+        let text = line.system_text.clone().unwrap_or_default();
+        assert!(!text.contains("ENGLISH_DECOY"), "texto en inglés: {text}");
+        (line.notice.expect("aviso estructurado"), text)
+    }
+
+    #[test]
+    fn usernotice_community_events_are_spanish_and_ignore_system_msg() {
+        let (streak, text) = notice_and_text(
+            "@badge-info=;badges=;color=#1E90FF;display-name=met4lix;emotes=;flags=;id=id-ws;login=met4lix;mod=0;msg-id=viewermilestone;msg-param-category=watch-streak;msg-param-copoReward=450;msg-param-id=abc;msg-param-value=120;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=18;user-type= :tmi.twitch.tv USERNOTICE #canal :vamos!",
+        );
+        assert_eq!(
+            streak,
+            ChatNotice::WatchStreak {
+                user: "met4lix".into(),
+                streams: 120,
+                points: Some(450),
+            }
+        );
+        assert_eq!(text, "¡met4lix ha logrado una racha de 120 streams!");
+
+        let (badge, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Alguien;emotes=;flags=;id=id-bits;login=alguien;mod=0;msg-id=bitsbadgetier;msg-param-threshold=1000;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=17;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(badge, ChatNotice::BitsBadgeTier { threshold: 1000 });
+        assert_eq!(text, "¡ha conseguido la insignia de 1.000 bits!");
+
+        let (ritual, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Nuevo;emotes=;flags=;id=id-rit;login=nuevo;mod=0;msg-id=ritual;msg-param-ritual-name=new_chatter;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=19;user-type= :tmi.twitch.tv USERNOTICE #canal :hola a todos",
+        );
+        assert_eq!(ritual, ChatNotice::NewChatter);
+        assert_eq!(text, "¡es nuevo en el chat! Saluda.");
+
+        let (unraid, text) = notice_and_text(
+            "@badge-info=;badges=broadcaster/1;color=;display-name=Canal;emotes=;flags=;id=id-unraid;login=canal;mod=0;msg-id=unraid;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=1;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(unraid, ChatNotice::Unraid);
+        assert_eq!(text, "Se ha cancelado la raid.");
+
+        let (reward, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Bitero;emotes=;flags=;id=id-rg;login=bitero;mod=0;msg-id=rewardgift;msg-param-domain=seasonal;msg-param-selected-count=5;msg-param-total-reward-count=5;msg-param-trigger-amount=300;msg-param-trigger-type=CHEER;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=21;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(reward, ChatNotice::RewardGift { count: 5 });
+        assert_eq!(
+            text,
+            "¡Su Cheer ha repartido recompensas entre 5 personas del chat!"
+        );
+    }
+
+    #[test]
+    fn usernotice_gift_follow_ups_are_spanish_and_ignore_system_msg() {
+        let (community, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-cpf;login=eva;mod=0;msg-id=communitypayforward;msg-param-prior-gifter-anonymous=false;msg-param-prior-gifter-display-name=Marta;msg-param-prior-gifter-id=12;msg-param-prior-gifter-user-name=marta;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            community,
+            ChatNotice::PayForward {
+                prior_gifter: Some("Marta".into()),
+                recipient: None,
+            }
+        );
+        assert_eq!(
+            text,
+            "devuelve el regalo de suscripción que le hizo Marta a la comunidad."
+        );
+
+        let (standard, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Eva;emotes=;flags=;id=id-spf;login=eva;mod=0;msg-id=standardpayforward;msg-param-prior-gifter-anonymous=true;msg-param-prior-gifter-display-name=AnAnonymousGifter;msg-param-recipient-display-name=Pepe;msg-param-recipient-id=20;msg-param-recipient-user-name=pepe;room-id=1;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=13;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            standard,
+            ChatNotice::PayForward {
+                prior_gifter: None,
+                recipient: Some("Pepe".into()),
+            }
+        );
+        assert_eq!(
+            text,
+            "devuelve el regalo de suscripción que le hizo un anónimo a Pepe."
+        );
+
+        let (charity, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Ana;emotes=;flags=;id=id-ch;login=ana;mod=0;msg-id=charitydonation;msg-param-charity-name=Cruz\\sRoja;msg-param-donation-amount=1050;msg-param-donation-currency=EUR;msg-param-exponent=2;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            charity,
+            ChatNotice::CharityDonation {
+                amount: "10,50 EUR".into(),
+                charity: "Cruz Roja".into(),
+            }
+        );
+        assert_eq!(text, "ha donado 10,50 EUR para Cruz Roja.");
+    }
+
+    #[test]
+    fn shared_chat_notice_is_formatted_like_the_original_event() {
+        let (resub, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Luis;emotes=;flags=;id=id-shared;login=luis;mod=0;msg-id=sharedchatnotice;msg-param-cumulative-months=4;msg-param-months=0;msg-param-should-share-streak=0;msg-param-sub-plan-name=Plan;msg-param-sub-plan=1000;room-id=1;source-badge-info=;source-badges=;source-id=uuid-1;source-msg-id=resub;source-room-id=2;subscriber=1;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=11;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(
+            resub,
+            ChatNotice::Resub {
+                plan: crate::chat_notice::SubPlan::Tier1,
+                cumulative_months: 4,
+                streak_months: None,
+            }
+        );
+        assert_eq!(text, "se ha suscrito con Nivel 1. ¡Lleva 4 meses!");
+
+        let (raid, text) = notice_and_text(
+            "@badge-info=;badges=;color=;display-name=Ibai;emotes=;flags=;id=id-shared-raid;login=ibai;mod=0;msg-id=sharedchatnotice;msg-param-displayName=Ibai;msg-param-login=ibai;msg-param-profileImageURL=https://example.com/p.png;msg-param-source-msg-id=raid;msg-param-viewerCount=50;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=15;user-type= :tmi.twitch.tv USERNOTICE #canal",
+        );
+        assert_eq!(raid, ChatNotice::Raid { viewers: 50 });
+        assert_eq!(text, "llega con una raid de 50 espectadores.");
+    }
+
+    #[test]
+    fn unknown_usernotice_never_shows_english_and_keeps_only_the_message() {
+        let without_message = "@badge-info=;badges=;color=;display-name=Ana;emotes=;flags=;id=id-x;login=ana;mod=0;msg-id=inventadoporpurpura;msg-param-algo=1;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal";
+        let irc = twitch_irc::message::IRCMessage::parse(without_message).expect("IRC válido");
+        let server = ServerMessage::try_from(irc).expect("ServerMessage válido");
+        assert!(
+            convert(server).is_none(),
+            "un aviso desconocido sin mensaje no debe dar ninguna línea"
+        );
+
+        let with_message = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Ana;emotes=;flags=;id=id-y;login=ana;mod=0;msg-id=inventadoporpurpura;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal :buen directo",
+        );
+        assert_eq!(
+            with_message.notice,
+            Some(ChatNotice::Unknown {
+                msg_id: "inventadoporpurpura".into()
+            })
+        );
+        assert_eq!(with_message.system_text, None);
+        assert_eq!(with_message.text, "buen directo");
+        assert_eq!(with_message.kind, LineKind::System);
+
+        let unknown_milestone = parse_usernotice(
+            "@badge-info=;badges=;color=;display-name=Ana;emotes=;flags=;id=id-z;login=ana;mod=0;msg-id=viewermilestone;msg-param-category=otra-cosa;msg-param-value=3;room-id=1;subscriber=0;system-msg=ENGLISH_DECOY;tmi-sent-ts=1700000000000;user-id=10;user-type= :tmi.twitch.tv USERNOTICE #canal :hola",
+        );
+        assert!(matches!(
+            unknown_milestone.notice,
+            Some(ChatNotice::Unknown { .. })
+        ));
+        assert_eq!(unknown_milestone.system_text, None);
     }
 
     #[test]
