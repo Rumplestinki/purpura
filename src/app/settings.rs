@@ -535,9 +535,9 @@ impl App {
                     "Al cerrar la ventana, seguir en la bandeja del sistema para avisar de directos",
                 )
                 .on_hover_text(
-                    "El directo con sonido sigue en sólo audio y los demás del mosaico se detienen; \
-                     al abrir la ventana vuelve todo como estaba. Para salir del todo: clic derecho \
-                     en el icono → Salir.",
+                    "Lo que estabas viendo se pausa, salvo si lo habías puesto en sólo audio: eso \
+                     sigue sonando. Al abrir la ventana, los directos vuelven en vivo y los vídeos \
+                     siguen donde estaban. Para salir del todo: clic derecho en el icono → Salir.",
                 )
                 .changed();
             changed |= ui
