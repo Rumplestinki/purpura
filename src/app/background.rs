@@ -105,9 +105,9 @@ impl App {
         }
     }
 
-    /// Oculta la ventana. Lo que se estaba viendo sigue: el directo con el sonido en sólo
-    /// audio y los demás del mosaico detenidos, hasta que se vuelva a abrir. Los sondeos de
-    /// directos siguen para poder avisar.
+    /// Oculta la ventana. Lo que se estaba viendo deja de sonar (directos detenidos, vídeos en
+    /// pausa) hasta que se vuelva a abrir, salvo si el usuario lo puso en sólo audio: eso sigue
+    /// sonando. Los sondeos de directos siguen para poder avisar.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         if self.hidden {
             return;
@@ -120,7 +120,7 @@ impl App {
         }
         self.flush_settings_list_drafts(ctx);
         self.save_positions_on_exit();
-        self.park_players();
+        let outcome = self.park_players();
         self.chat_window = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.hidden = true;
@@ -128,9 +128,7 @@ impl App {
             self.cfg.tray_hint_shown = true;
             notify::toast(
                 "Purpura sigue en la bandeja".into(),
-                "Te avisará de los directos y lo que veías sigue sonando (sólo audio). Para cerrarla del \
-                 todo: clic derecho en su icono → Salir."
-                    .into(),
+                super::park::tray_hint(outcome),
             );
         }
         self.save_config();
