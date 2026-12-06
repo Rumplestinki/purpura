@@ -12,7 +12,7 @@ use super::chat_pause::{
 };
 use super::chat_store::ChannelChat;
 use super::chat_view::LineAction;
-use super::{App, widgets};
+use super::{App, style, widgets};
 use crate::chat::ChatLine;
 
 /// Alto aproximado de una línea de chat, para saber si está a la vista antes de dibujarla.
@@ -392,7 +392,7 @@ impl App {
                 "Combinar los chats del mosaico en uno (escribes en el canal con sonido)"
             };
             if ui
-                .add(widgets::ghost_button("⊞", 14.0).selected(on))
+                .add(widgets::toggle_button("⊞", 14.0, on))
                 .on_hover_text(tip)
                 .clicked()
             {
@@ -401,12 +401,12 @@ impl App {
             }
         }
         let tip = if chat.only_mentions {
-            "Mostrando sólo menciones: pulsa para ver todo"
+            "Solo menciones: activado. Clic para ver todo el chat."
         } else {
-            "Mostrar sólo los mensajes que te mencionan"
+            "Ver solo los mensajes que te mencionan"
         };
         if ui
-            .add(widgets::ghost_button("@", 14.0).selected(chat.only_mentions))
+            .add(widgets::toggle_button("@", 14.0, chat.only_mentions))
             .on_hover_text(tip)
             .clicked()
         {
@@ -477,6 +477,34 @@ impl App {
     }
 }
 
+/// Franja fina sobre la lista con «Solo menciones» activo: lo recuerda y deja volver a todo
+/// el chat. Devuelve si se ha pulsado «Ver todo».
+pub(super) fn mentions_strip(ui: &mut egui::Ui) -> bool {
+    let mut show_all = false;
+    egui::Frame::new()
+        .fill(style::accent_dim())
+        .corner_radius(style::R_TAG)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    egui::RichText::new("Mostrando solo tus menciones")
+                        .size(12.0)
+                        .color(style::TEXT),
+                );
+                ui.label(widgets::dim("·").size(12.0));
+                show_all = ui
+                    .link(egui::RichText::new("Ver todo").size(12.0))
+                    .on_hover_text("Volver a ver todo el chat")
+                    .clicked();
+            });
+        });
+    ui.add_space(2.0);
+    show_all
+}
+
 fn empty_list(ui: &mut egui::Ui, only_mentions: bool) {
     ui.add_space(8.0);
     if only_mentions {
@@ -527,6 +555,49 @@ mod tests {
         assert!(f.shows(&line("", "aviso de la app", false)));
         // Un usuario ignorado no aparece ni aunque mencione.
         assert!(!f.shows(&line("pesado", "@yo", true)));
+    }
+
+    #[test]
+    fn mentions_strip_shows_its_text_and_see_all_turns_it_off() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let mut out = ctx.run_ui(input, |ui| clicked = mentions_strip(ui));
+            out.textures_delta.clear();
+            (clicked, out.shapes)
+        };
+        let (clicked, shapes) = frame(Vec::new());
+        assert!(!clicked);
+        let text_rect = |needle: &str| {
+            shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+        };
+        assert!(text_rect("Mostrando solo tus menciones").is_some());
+        let see_all = text_rect("Ver todo").expect("enlace «Ver todo»").center();
+
+        let press = |pressed| egui::Event::PointerButton {
+            pos: see_all,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(see_all)]);
+        frame(vec![press(true)]);
+        let (clicked, _) = frame(vec![press(false)]);
+        assert!(clicked, "«Ver todo» debe desactivar «Solo menciones»");
     }
 
     #[test]

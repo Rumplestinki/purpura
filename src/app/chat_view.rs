@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::chat_list::mentions_strip;
 use super::chat_store::ChannelChat;
 use super::input_preview::input_preview_height;
 use super::notice_card::{NoticeRenderCtx, draw_notice_card};
@@ -173,6 +174,10 @@ impl App {
     fn draw_chat_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         // La confirmación de moderación va arriba: así se reserva su sitio antes de medir la lista.
         self.draw_pending(ui, chat);
+        if chat.only_mentions && chat.user_card.is_none() && mentions_strip(ui) {
+            chat.only_mentions = false;
+            chat.jump_bottom = true;
+        }
 
         let preview_tokens = self.cached_input_preview(ui.ctx(), chat);
         let preview_h = if preview_tokens.is_some() {

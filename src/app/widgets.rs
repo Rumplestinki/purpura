@@ -251,6 +251,25 @@ pub fn ghost_button(text: impl Into<String>, size: f32) -> egui::Button<'static>
         .min_size(egui::vec2(30.0, 28.0))
 }
 
+/// Botón de alternar de las barras: apagado es un [`ghost_button`]; encendido lleva el fondo
+/// de acento de los botones activos y el texto en blanco, para que se vea de un vistazo.
+pub fn toggle_button(text: impl Into<String>, size: f32, on: bool) -> egui::Button<'static> {
+    if !on {
+        return ghost_button(text, size).selected(false);
+    }
+    egui::Button::new(
+        RichText::new(text.into())
+            .size(size)
+            .color(Color32::WHITE)
+            .family(style::bold()),
+    )
+    .fill(style::accent())
+    .stroke(egui::Stroke::NONE)
+    .corner_radius(style::R_CONTROL)
+    .min_size(egui::vec2(30.0, 28.0))
+    .selected(true)
+}
+
 /// Duración de la transición del subrayado deslizante entre pestañas (180 ms).
 const TAB_UNDERLINE_SECS: f32 = 0.18;
 
@@ -895,6 +914,43 @@ pub fn clock(secs: f64) -> String {
 mod tests {
     use super::*;
     use crate::app::tests::run_ui_once;
+
+    /// Rellenos de rectángulos y colores de texto de un botón de alternar sin el ratón encima.
+    fn toggle_paint(on: bool) -> (Vec<Color32>, Vec<Color32>) {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(toggle_button("@", 14.0, on));
+        });
+        out.textures_delta.clear();
+        let mut fills = Vec::new();
+        let mut text_colors = Vec::new();
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => fills.push(r.fill),
+                egui::Shape::Text(t) => text_colors.extend(
+                    t.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|s| t.override_text_color.unwrap_or(s.format.color)),
+                ),
+                _ => {}
+            }
+        }
+        (fills, text_colors)
+    }
+
+    #[test]
+    fn toggle_button_on_has_accent_fill_and_white_text_off_has_no_frame() {
+        let (fills, texts) = toggle_paint(true);
+        assert_eq!(fills, vec![style::accent()], "encendido: fondo de acento");
+        assert_eq!(texts, vec![Color32::WHITE], "encendido: texto en blanco");
+
+        let (fills, texts) = toggle_paint(false);
+        assert!(fills.is_empty(), "apagado sin ratón: sin fondo ({fills:?})");
+        assert_ne!(texts, vec![Color32::WHITE]);
+    }
 
     #[test]
     fn search_field_stays_one_row_tall_in_vertical_layouts() {
