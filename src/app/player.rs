@@ -176,6 +176,9 @@ impl App {
         {
             m.set("volume", v);
         }
+        if self.tiles[idx].chat_login() != Some(login.as_str()) {
+            self.clear_all_chat_pauses();
+        }
         self.start_capped(idx, Source::Live { login }, quality, None);
         self.prune_chats();
         if self.page != Page::Watch {
@@ -241,6 +244,7 @@ impl App {
             start,
         );
         self.prune_chats();
+        self.sync_chat_pauses_after_tile_change();
         self.navigate(Page::Watch);
     }
 
@@ -255,6 +259,7 @@ impl App {
             tile.status =
                 TileStatus::Error("La URL del clip no es una dirección válida de Twitch.".into());
             self.prune_chats();
+            self.sync_chat_pauses_after_tile_change();
             self.navigate(Page::Watch);
             return;
         }
@@ -269,6 +274,7 @@ impl App {
             None,
         );
         self.prune_chats();
+        self.sync_chat_pauses_after_tile_change();
         self.navigate(Page::Watch);
     }
 
@@ -520,12 +526,16 @@ impl App {
             self.apply_roles();
         }
         self.prune_chats();
+        self.sync_chat_pauses_after_tile_change();
     }
 
     /// Da el foco (audio y chat) a un reproductor del mosaico.
     pub fn focus_tile(&mut self, idx: usize) {
         if idx >= self.tiles.len() {
             return;
+        }
+        if self.focused != idx {
+            self.clear_all_chat_pauses();
         }
         self.focused = idx;
         if self.tiles.len() > 1 {

@@ -6,19 +6,26 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use super::chat_pause::{
+    ChatScrollPlan, ChatSet, ChatSetMut, draw_paused_banner, prepare_chat_scroll,
+    run_chat_scroll_plan,
+};
 use super::chat_store::ChannelChat;
 use super::chat_view::LineAction;
 use super::{App, widgets};
 use crate::chat::ChatLine;
 
-/// Mensajes que se dibujan como máximo (los demás se conservan para los momentos y el historial).
-const VISIBLE_LINES: usize = 220;
-/// Margen en puntos desde el fondo del chat para considerar que el usuario pausó el desplazamiento.
-const PAUSED_SCROLL_MARGIN: f32 = 40.0;
 /// Alto aproximado de una línea de chat, para saber si está a la vista antes de dibujarla.
 /// Generoso a propósito: un mensaje largo que empieza por encima del borde puede tener
 /// emotes a la vista.
 const LINE_PROBE_H: f32 = 160.0;
+
+struct ChatRowContext<'a> {
+    login: &'a str,
+    is_mod: bool,
+    only_mentions: bool,
+    combined: bool,
+}
 
 /// Densidades del chat: (clave, nombre).
 pub const DENSITIES: [(u8, &str); 3] = [(0, "Compacta"), (1, "Normal"), (2, "Cómoda")];
@@ -108,11 +115,8 @@ struct CombinedCacheKey {
 }
 
 impl CombinedCacheKey {
-    fn of(filter: &LineFilter<'_>, chat: &ChannelChat, others: &[ChannelChat]) -> Self {
-        let stamps = std::iter::once(chat)
-            .chain(others.iter())
-            .map(ChatLinesStamp::of)
-            .collect();
+    fn of(filter: &LineFilter<'_>, chats: ChatSet<'_>) -> Self {
+        let stamps = chats.iter().map(ChatLinesStamp::of).collect();
         Self {
             me: filter.me.to_string(),
             only_mentions: filter.only_mentions,
@@ -124,16 +128,16 @@ impl CombinedCacheKey {
         }
     }
 
-    fn matches(&self, filter: &LineFilter<'_>, chat: &ChannelChat, others: &[ChannelChat]) -> bool {
+    fn matches(&self, filter: &LineFilter<'_>, chats: ChatSet<'_>) -> bool {
         self.me == filter.me
             && self.only_mentions == filter.only_mentions
             && self.hide_bots == filter.hide_bots
             && self.bots.as_slice() == filter.bots
             && self.hidden_words.as_slice() == filter.hidden_words
             && self.ignored.as_slice() == filter.ignored
-            && self.stamps.len() == others.len() + 1
-            && std::iter::once(chat)
-                .chain(others.iter())
+            && self.stamps.len() == chats.others.len() + 1
+            && chats
+                .iter()
                 .zip(&self.stamps)
                 .all(|(c, stamp)| stamp.matches(c))
     }
@@ -151,36 +155,27 @@ impl CombinedLinesCache {
     pub(super) fn get_or_build(
         &mut self,
         filter: &LineFilter<'_>,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
+        chats: ChatSet<'_>,
     ) -> Arc<[(usize, usize)]> {
-        if self
-            .key
-            .as_ref()
-            .is_some_and(|k| k.matches(filter, chat, others))
-        {
+        if self.key.as_ref().is_some_and(|k| k.matches(filter, chats)) {
             return Arc::clone(&self.entries);
         }
-        let mut entries = build_filtered_indices(filter, chat, others);
-        if !others.is_empty() {
+        let mut entries = build_filtered_indices(filter, chats);
+        if chats.is_combined() {
             // Cada chat ya va en orden; la ordenación estable respeta el orden de llegada.
-            entries.sort_by_key(|&(src, idx)| line_at(chat, others, src, idx).map(|l| l.time));
+            entries.sort_by_key(|&(src, idx)| chats.line(src, idx).map(|l| l.time));
         }
         let shared: Arc<[(usize, usize)]> = entries.into();
-        self.key = Some(CombinedCacheKey::of(filter, chat, others));
+        self.key = Some(CombinedCacheKey::of(filter, chats));
         self.entries = Arc::clone(&shared);
         self.rebuilds += 1;
         shared
     }
 }
 
-fn build_filtered_indices(
-    filter: &LineFilter<'_>,
-    chat: &ChannelChat,
-    others: &[ChannelChat],
-) -> Vec<(usize, usize)> {
+fn build_filtered_indices(filter: &LineFilter<'_>, chats: ChatSet<'_>) -> Vec<(usize, usize)> {
     let mut entries = Vec::new();
-    for (src, c) in std::iter::once(chat).chain(others.iter()).enumerate() {
+    for (src, c) in chats.iter().enumerate() {
         for (idx, line) in c.lines.iter().enumerate() {
             if filter.shows(line) {
                 entries.push((src, idx));
@@ -188,19 +183,6 @@ fn build_filtered_indices(
         }
     }
     entries
-}
-
-fn line_at<'a>(
-    chat: &'a ChannelChat,
-    others: &'a [ChannelChat],
-    src: usize,
-    idx: usize,
-) -> Option<&'a ChatLine> {
-    if src == 0 {
-        chat.lines.get(idx)
-    } else {
-        others.get(src - 1).and_then(|c| c.lines.get(idx))
-    }
 }
 
 /// Filtros que decide el usuario; se aplican al dibujar (quitar un filtro recupera los mensajes).
@@ -256,7 +238,7 @@ impl App {
     ) -> Vec<LineAction> {
         // En el chat combinado se sacan un momento los demás chats del mosaico para poder
         // leer sus mensajes mientras se dibuja (dibujar necesita `&mut self`).
-        let others: Vec<ChannelChat> = if self.combined_chat_active() {
+        let mut others: Vec<ChannelChat> = if self.combined_chat_active() {
             self.mosaic_chat_logins()
                 .into_iter()
                 .filter(|l| *l != chat.login)
@@ -265,19 +247,16 @@ impl App {
         } else {
             Vec::new()
         };
+        // Cualquier canal que no se esté dibujando en esta lista debe salir de la pausa.
+        self.clear_all_chat_pauses();
         let jump = std::mem::take(&mut chat.jump_bottom);
-        let (actions, paused) = self.draw_lines(ui, chat, &others, list_h, jump);
+        let (actions, paused) = self.draw_lines(ui, chat, &mut others, list_h, jump);
         for c in others {
             self.chats.insert(c.login.clone(), c);
         }
-        if let Some(r) = paused {
-            let pos = egui::pos2(r.center().x - 80.0, r.bottom() - 20.0);
-            let btn = egui::Area::new(egui::Id::unique(("chat_paused", chat.login.as_str())))
-                .fixed_pos(pos)
-                .show(ui.ctx(), |ui| {
-                    ui.add(widgets::accent_button("⏸ Chat en pausa · ir al final"))
-                });
-            if btn.inner.clicked() {
+        if let Some((r, new_count)) = paused {
+            let btn = draw_paused_banner(ui.ctx(), r, &chat.login, new_count);
+            if btn.clicked() {
                 chat.jump_bottom = true;
                 ui.ctx().request_repaint();
             }
@@ -285,78 +264,80 @@ impl App {
         actions
     }
 
-    /// Devuelve las acciones y, si el usuario ha subido (chat «en pausa»), la zona visible.
+    /// Devuelve las acciones y, si el usuario ha subido (chat «en pausa»), la zona visible y
+    /// cuántos mensajes nuevos se acumularon.
     fn draw_lines(
         &mut self,
         ui: &mut egui::Ui,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
+        chat: &mut ChannelChat,
+        others: &mut [ChannelChat],
         list_h: f32,
         jump: bool,
-    ) -> (Vec<LineAction>, Option<egui::Rect>) {
-        let me = self.session().map(|s| s.login).unwrap_or_default();
-        let entries = self.cached_visible_entries(chat, others, &me);
+    ) -> (Vec<LineAction>, Option<(egui::Rect, usize)>) {
         let combined = !others.is_empty();
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt(("chat_scroll", chat.login.as_str(), combined))
-            .max_height(list_h);
-        if jump {
-            area = area.vertical_scroll_offset(f32::MAX / 4.0);
-        }
+        let plan = self.plan_chat_scroll(
+            ChatSetMut {
+                primary: chat,
+                others,
+            },
+            jump,
+        );
+        let meta = ChatRowContext {
+            login: &chat.login.clone(),
+            is_mod: chat.is_mod,
+            only_mentions: chat.only_mentions,
+            combined,
+        };
         let mut actions = Vec::new();
-        let out = area
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                self.render_chat_rows(ui, chat, others, &entries, combined, &mut actions);
-            });
-        let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        let paused = out.state.clamped_offset().y < max_offset - PAUSED_SCROLL_MARGIN;
-        (actions, paused.then_some(out.inner_rect))
+        let paused = run_chat_scroll_plan(
+            ui,
+            ChatSetMut {
+                primary: chat,
+                others,
+            },
+            plan,
+            list_h,
+            jump,
+            |ui, lines| {
+                actions = self.render_chat_rows(ui, &meta, lines);
+            },
+        );
+        (actions, paused)
     }
 
-    fn cached_visible_entries(
-        &mut self,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
-        me: &str,
-    ) -> Arc<[(usize, usize)]> {
+    /// Aplica los filtros del usuario y decide si se dibuja en directo o la instantánea en pausa.
+    fn plan_chat_scroll(&mut self, chats: ChatSetMut<'_>, jump: bool) -> ChatScrollPlan {
+        let me = self.session().map(|s| s.login).unwrap_or_default();
         let hidden_words = self.hidden_words_cache.get(&self.cfg.hidden_words);
         let filter = LineFilter {
-            me,
-            only_mentions: chat.only_mentions,
+            me: &me,
+            only_mentions: chats.primary.only_mentions,
             hide_bots: self.cfg.hide_bots,
             bots: &self.cfg.bot_names,
             hidden_words,
             ignored: &self.cfg.ignored_users,
         };
-        self.combined_chat_cache.get_or_build(&filter, chat, others)
+        prepare_chat_scroll(chats, &mut self.combined_chat_cache, &filter, jump)
     }
 
     fn render_chat_rows(
         &mut self,
         ui: &mut egui::Ui,
-        chat: &ChannelChat,
-        others: &[ChannelChat],
-        entries: &[(usize, usize)],
-        combined: bool,
-        actions: &mut Vec<LineAction>,
-    ) {
+        meta: &ChatRowContext<'_>,
+        lines: &[&ChatLine],
+    ) -> Vec<LineAction> {
+        let mut actions = Vec::new();
         let font = self.cfg.chat_font_size;
         let (gap, margin) = density_spacing(self.cfg.chat_density);
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = gap;
-        if entries.is_empty() {
-            empty_list(ui, chat);
-            return;
+        if lines.is_empty() {
+            empty_list(ui, meta.only_mentions);
+            return actions;
         }
         let moderation_enabled = self.moderation_enabled();
-        let skip = entries.len().saturating_sub(VISIBLE_LINES);
         let mut prev_historical = false;
-        for &(src, idx) in &entries[skip..] {
-            let Some(line) = line_at(chat, others, src, idx) else {
-                continue;
-            };
+        for &line in lines {
             if prev_historical && !line.historical {
                 super::chat_view::history_divider(ui);
             }
@@ -368,15 +349,16 @@ impl App {
             );
             self.images.still = !ui.is_rect_visible(probe);
             // Las acciones de moderación sólo valen para el canal en el que se escribe.
-            let own_channel = line.channel == chat.login;
-            let is_mod = moderation_enabled && chat.is_mod && own_channel;
-            let tag = combined.then_some(line.channel.as_str());
+            let own_channel = line.channel == meta.login;
+            let is_mod = moderation_enabled && meta.is_mod && own_channel;
+            let tag = meta.combined.then_some(line.channel.as_str());
             let a = self.draw_line(ui, line, font, is_mod, margin, tag);
             if !matches!(a, LineAction::None) {
                 actions.push(a);
             }
         }
         self.images.still = false;
+        actions
     }
 
     /// Opciones a la derecha de las pestañas del chat.
@@ -495,9 +477,9 @@ impl App {
     }
 }
 
-fn empty_list(ui: &mut egui::Ui, chat: &ChannelChat) {
+fn empty_list(ui: &mut egui::Ui, only_mentions: bool) {
     ui.add_space(8.0);
-    if chat.only_mentions {
+    if only_mentions {
         ui.label(widgets::dim("Nadie te ha mencionado todavía.").size(13.0));
         return;
     }
@@ -609,8 +591,20 @@ mod tests {
         let others = [chat_b];
         let mut cache = CombinedLinesCache::default();
 
-        let first = cache.get_or_build(&filter, &chat_a, &others);
-        let second = cache.get_or_build(&filter, &chat_a, &others);
+        let first = cache.get_or_build(
+            &filter,
+            ChatSet {
+                primary: &chat_a,
+                others: &others,
+            },
+        );
+        let second = cache.get_or_build(
+            &filter,
+            ChatSet {
+                primary: &chat_a,
+                others: &others,
+            },
+        );
         assert_eq!(
             cache.rebuilds, 1,
             "sin cambios no debe reordenar ni reconstruir"
@@ -624,7 +618,13 @@ mod tests {
         chat_a.lines.push_back(l3);
         chat_a.bump_lines();
 
-        let third = cache.get_or_build(&filter, &chat_a, &others);
+        let third = cache.get_or_build(
+            &filter,
+            ChatSet {
+                primary: &chat_a,
+                others: &others,
+            },
+        );
         assert_eq!(
             cache.rebuilds, 2,
             "al llegar una línea nueva debe reconstruir"

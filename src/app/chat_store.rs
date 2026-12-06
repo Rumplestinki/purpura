@@ -14,6 +14,12 @@ pub struct ChannelChat {
     pub lines: VecDeque<chat::ChatLine>,
     /// Versión que sube al añadir, borrar o retokenizar mensajes (invalida cachés de lista).
     pub(super) lines_version: u64,
+    /// Si el usuario pausó el desplazamiento del chat (permite crecer hasta `PAUSED_MAX_CHAT_LINES`).
+    pub(super) paused: bool,
+    /// Total de líneas descartadas por delante en este canal (índice lógico de `lines[0]`).
+    pub(super) dropped_lines: u64,
+    /// Instantánea congelada de la lista mientras el chat está en pausa.
+    pub(super) pause_view: Option<super::chat_pause::PausedView>,
     pub emotes: EmoteMap,
     pub(super) emotes_ver: u64,
     pub is_mod: bool,
@@ -54,6 +60,9 @@ impl ChannelChat {
             room_id: None,
             lines: VecDeque::new(),
             lines_version: 0,
+            paused: false,
+            dropped_lines: 0,
+            pause_view: None,
             emotes: EmoteMap::new(),
             emotes_ver: 0,
             is_mod: false,
@@ -85,6 +94,8 @@ impl ChannelChat {
 }
 
 pub const MAX_CHAT_LINES: usize = 1500;
+/// Tope acotado de memoria mientras el usuario lee el chat en pausa.
+pub const PAUSED_MAX_CHAT_LINES: usize = 2 * MAX_CHAT_LINES;
 
 /// Línea informativa local (avisos del sistema o de moderación).
 pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
@@ -120,13 +131,95 @@ impl ChannelChat {
         self.lines_version = self.lines_version.wrapping_add(1);
     }
 
+    /// Límite vigente de mensajes retenidos en memoria según si el chat está en pausa.
+    pub(super) fn line_limit(&self) -> usize {
+        if self.paused {
+            PAUSED_MAX_CHAT_LINES
+        } else {
+            MAX_CHAT_LINES
+        }
+    }
+
+    /// Índice lógico de la línea situada en la posición `idx` de `lines`.
+    pub(super) fn seq_of(&self, idx: usize) -> u64 {
+        self.dropped_lines.saturating_add(idx as u64)
+    }
+
+    /// Devuelve la línea correspondiente al índice lógico `seq` si sigue en memoria.
+    #[cfg(test)]
+    pub(super) fn line_by_seq(&self, seq: u64) -> Option<&chat::ChatLine> {
+        let idx = usize::try_from(seq.checked_sub(self.dropped_lines)?).ok()?;
+        self.lines.get(idx)
+    }
+
+    /// Itera sobre las líneas aún en memoria a partir del índice lógico `seq`.
+    pub(super) fn lines_since(&self, seq: u64) -> impl Iterator<Item = &chat::ChatLine> {
+        let skip = seq
+            .saturating_sub(self.dropped_lines)
+            .min(self.lines.len() as u64) as usize;
+        self.lines.iter().skip(skip)
+    }
+
+    /// Índice lógico exclusivo siguiente al último mensaje almacenado.
+    pub(super) fn total_pushed(&self) -> u64 {
+        self.seq_of(self.lines.len())
+    }
+
+    /// Recorta por delante hasta `line_limit()`, actualizando `dropped_lines`.
+    pub(super) fn trim_to_limit(&mut self) -> usize {
+        let limit = self.line_limit();
+        let mut removed = 0;
+        while self.lines.len() > limit {
+            self.lines.pop_front();
+            removed += 1;
+        }
+        self.dropped_lines = self.dropped_lines.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Inserta una línea respetando el límite actual (normal o en pausa) e invalida cachés.
+    pub(super) fn push_chat_line(&mut self, line: chat::ChatLine) -> usize {
+        self.lines.push_back(line);
+        let removed = self.trim_to_limit();
+        self.bump_lines();
+        removed
+    }
+
+    /// Activa o desactiva el modo pausa. Al reanudar recorta al límite normal.
+    pub(super) fn set_paused(&mut self, paused: bool) -> usize {
+        if self.paused == paused {
+            return 0;
+        }
+        self.paused = paused;
+        if !paused {
+            let removed = self.trim_to_limit();
+            if removed > 0 {
+                self.bump_lines();
+            }
+            removed
+        } else {
+            0
+        }
+    }
+
+    /// Sale del modo pausa descartando la instantánea y recortando el búfer al tope normal.
+    pub(super) fn resume(&mut self) -> usize {
+        self.pause_view = None;
+        self.set_paused(false)
+    }
+
+    /// Vacía las líneas del chat manteniendo coherente `dropped_lines` e invalidando cachés.
+    pub(super) fn clear_lines(&mut self) {
+        let cleared = self.lines.len() as u64;
+        self.lines.clear();
+        self.dropped_lines = self.dropped_lines.saturating_add(cleared);
+        self.resume();
+        self.bump_lines();
+    }
+
     /// Añade un aviso local a este chat (útil mientras el chat está "prestado" a la vista).
     pub fn local_notice(&mut self, text: &str) {
-        self.lines.push_back(make_system_line(&self.login, text));
-        while self.lines.len() > MAX_CHAT_LINES {
-            self.lines.pop_front();
-        }
-        self.bump_lines();
+        self.push_chat_line(make_system_line(&self.login, text));
     }
 
     /// Registra un momento detectado en este chat, respetando `enabled`, el contador
@@ -218,11 +311,13 @@ impl App {
             }
         }
         let live = std::mem::take(&mut chat.lines);
+        let fresh_len = fresh.len() as u64;
         chat.lines = fresh.into_iter().chain(live).collect();
-        while chat.lines.len() > MAX_CHAT_LINES {
-            chat.lines.pop_front();
-        }
+        chat.trim_to_limit();
         chat.bump_lines();
+        if fresh_len > 0 {
+            self.shift_pause_cursors(login, fresh_len);
+        }
     }
 
     /// Sale de los chats de canales que ya no se ven.
@@ -267,6 +362,7 @@ impl App {
                     }
                     chat.bump_lines();
                 }
+                self.mark_paused_user_deleted(&channel, &login);
                 let what = match seconds {
                     Some(s) => format!("{login} fue expulsado {s} s."),
                     None => format!("{login} fue baneado."),
@@ -275,9 +371,9 @@ impl App {
             }
             ChatEvent::ClearAll { channel } => {
                 if let Some(chat) = self.chats.get_mut(&channel) {
-                    chat.lines.clear();
-                    chat.bump_lines();
+                    chat.clear_lines();
                 }
+                self.resume_pauses_showing(&channel);
                 self.system_line(&channel, "Un moderador limpió el chat.");
             }
             ChatEvent::Delete {
@@ -290,6 +386,7 @@ impl App {
                     l.deleted = true;
                     chat.bump_lines();
                 }
+                self.mark_paused_message_deleted(&channel, &message_id);
             }
             ChatEvent::RoomState {
                 channel,
@@ -437,11 +534,7 @@ impl App {
                 chat.chatters.pop_front();
             }
         }
-        chat.lines.push_back(line);
-        while chat.lines.len() > MAX_CHAT_LINES {
-            chat.lines.pop_front();
-        }
-        chat.bump_lines();
+        chat.push_chat_line(line);
         if let Some(m) = detected {
             self.record_moment(&channel, m);
         }
@@ -508,5 +601,511 @@ mod tests {
         let past_cap = chat.last_moment_at.expect("marca tras el tope");
         assert_eq!(chat.moments.len(), 60);
         assert!(past_cap >= at_cap);
+    }
+
+    fn numbered_line(channel: &str, n: usize) -> crate::chat::ChatLine {
+        let mut l = super::make_system_line(channel, "");
+        l.id = format!("msg-{n}");
+        l.login = "ana".into();
+        l.display = "Ana".into();
+        l.text = format!("mensaje {n}");
+        l.kind = crate::chat::LineKind::Normal;
+        l.system_text = None;
+        l
+    }
+
+    #[test]
+    fn paused_buffer_keeps_lines_up_to_double_cap_and_bounds_memory() {
+        assert_eq!(super::PAUSED_MAX_CHAT_LINES, 2 * super::MAX_CHAT_LINES);
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.set_paused(true);
+
+        let above_normal = super::MAX_CHAT_LINES + 400;
+        for n in 0..above_normal {
+            assert_eq!(chat.push_chat_line(numbered_line("ibai", n)), 0);
+        }
+        assert_eq!(chat.lines.len(), above_normal);
+        assert_eq!(chat.dropped_lines, 0);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-0"));
+
+        // Al superar el límite de pausa se descartan sólo las más antiguas para acotar memoria.
+        let extra = super::PAUSED_MAX_CHAT_LINES - above_normal + 25;
+        let mut total_dropped = 0;
+        for n in above_normal..(above_normal + extra) {
+            total_dropped += chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), super::PAUSED_MAX_CHAT_LINES);
+        assert_eq!(total_dropped, 25);
+        assert_eq!(chat.dropped_lines, 25);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-25"));
+        assert_eq!(
+            chat.total_pushed(),
+            (above_normal + extra) as u64,
+            "total_pushed debe reflejar líneas descartadas más las presentes"
+        );
+    }
+
+    #[test]
+    fn resuming_trims_paused_buffer_back_to_normal_cap() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.set_paused(true);
+        let total = super::MAX_CHAT_LINES + 350;
+        for n in 0..total {
+            chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), total);
+        let version_before = chat.lines_version;
+
+        let trimmed = chat.set_paused(false);
+        assert_eq!(trimmed, 350);
+        assert_eq!(chat.lines.len(), super::MAX_CHAT_LINES);
+        assert_eq!(chat.dropped_lines, 350);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-350"));
+        assert_eq!(
+            chat.lines.back().map(|l| l.id.as_str()),
+            Some(format!("msg-{}", total - 1).as_str())
+        );
+        assert_ne!(
+            chat.lines_version, version_before,
+            "recortar al reanudar debe invalidar la caché de líneas"
+        );
+    }
+
+    #[test]
+    fn unpaused_chat_keeps_normal_cap() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        for n in 0..(super::MAX_CHAT_LINES + 10) {
+            chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.lines.len(), super::MAX_CHAT_LINES);
+        assert_eq!(chat.dropped_lines, 10);
+        assert_eq!(chat.lines.front().map(|l| l.id.as_str()), Some("msg-10"));
+    }
+
+    #[test]
+    fn seq_of_line_by_seq_resume_and_clear_lines_stay_coherent() {
+        let mut chat = super::ChannelChat::new("ibai", 1.0);
+        chat.set_paused(true);
+        for n in 0..5 {
+            chat.push_chat_line(numbered_line("ibai", n));
+        }
+        assert_eq!(chat.seq_of(0), 0);
+        assert_eq!(chat.seq_of(4), 4);
+        assert_eq!(chat.line_by_seq(2).map(|l| l.id.as_str()), Some("msg-2"));
+
+        // Simulamos expulsión de 2 líneas.
+        chat.lines.pop_front();
+        chat.lines.pop_front();
+        chat.dropped_lines += 2;
+        assert_eq!(chat.seq_of(0), 2);
+        assert!(chat.line_by_seq(1).is_none());
+        assert_eq!(chat.line_by_seq(2).map(|l| l.id.as_str()), Some("msg-2"));
+
+        chat.clear_lines();
+        assert!(chat.lines.is_empty());
+        assert!(!chat.paused);
+        assert!(chat.pause_view.is_none());
+        assert_eq!(chat.dropped_lines, 5);
+        assert_eq!(chat.total_pushed(), 5);
+    }
+
+    #[test]
+    fn insert_history_in_paused_single_and_combined_secondary_does_not_inflate_new_count() {
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::super::chat_pause::test_support::test_app();
+        let mut chat_a = super::ChannelChat::new("canal_a", 1.0);
+        let mut chat_b = super::ChannelChat::new("canal_b", 1.0);
+        for n in 0..180 {
+            chat_a.push_chat_line(numbered_line("canal_a", n));
+            chat_b.push_chat_line(numbered_line("canal_b", n));
+        }
+        let mut cache = super::super::chat_list::CombinedLinesCache::default();
+        let filter = super::super::chat_list::LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        let mut step = |ca: &mut super::ChannelChat,
+                        cb: &mut super::ChannelChat,
+                        time: f64,
+                        events: Vec<eframe::egui::Event>| {
+            let mut paused = None;
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    paused = super::super::chat_pause::chat_scroll_view(
+                        ui,
+                        super::super::chat_pause::ChatSetMut {
+                            primary: ca,
+                            others: std::slice::from_mut(cb),
+                        },
+                        &mut cache,
+                        &filter,
+                        200.0,
+                        false,
+                        |ui, lines| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for &l in lines {
+                                ui.label(&l.text);
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            paused
+        };
+
+        for i in 0..4 {
+            step(&mut chat_a, &mut chat_b, i as f64 * 0.05, vec![]);
+        }
+        let center = eframe::egui::pos2(150.0, 100.0);
+        step(
+            &mut chat_a,
+            &mut chat_b,
+            0.25,
+            vec![eframe::egui::Event::PointerMoved(center)],
+        );
+        step(
+            &mut chat_a,
+            &mut chat_b,
+            0.30,
+            vec![eframe::egui::Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0.0, 500.0),
+                phase: eframe::egui::TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Wheel,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step(&mut chat_a, &mut chat_b, 0.30 + i as f64 * 0.05, vec![]);
+        }
+        assert!(chat_a.pause_view.is_some());
+        let frozen_before = chat_a.pause_view.as_ref().expect("pv").rows().len();
+
+        app.chats.insert("canal_a".into(), chat_a);
+        app.chats.insert("canal_b".into(), chat_b);
+
+        // Llega historial tardío para el canal secundario (canal_b) y para el principal (canal_a).
+        let hist_b: Vec<_> = (0..15)
+            .map(|i| {
+                let mut l = numbered_line("canal_b", 1_000 + i);
+                l.historical = true;
+                l
+            })
+            .collect();
+        let hist_a: Vec<_> = (0..10)
+            .map(|i| {
+                let mut l = numbered_line("canal_a", 2_000 + i);
+                l.historical = true;
+                l
+            })
+            .collect();
+        app.insert_history("canal_b", hist_b);
+        app.insert_history("canal_a", hist_a);
+
+        let mut chat_a = app.chats.remove("canal_a").expect("canal_a");
+        let mut chat_b = app.chats.remove("canal_b").expect("canal_b");
+        assert!(chat_a.pause_view.is_some(), "la pausa debe mantenerse");
+        assert_eq!(
+            chat_a.pause_view.as_ref().expect("pv").rows().len(),
+            frozen_before,
+            "las filas congeladas no deben alterarse al insertar historial"
+        );
+        let paused = step(&mut chat_a, &mut chat_b, 1.00, vec![]).expect("sigue en pausa");
+        assert_eq!(
+            paused.1, 0,
+            "el historial antepuesto no debe inflar el contador de nuevos mensajes"
+        );
+
+        // Un mensaje en directo posterior sí se cuenta exactamente como 1 nuevo.
+        chat_b.push_chat_line(numbered_line("canal_b", 9_999));
+        let paused2 = step(&mut chat_a, &mut chat_b, 1.05, vec![]).expect("sigue en pausa");
+        assert_eq!(paused2.1, 1);
+    }
+
+    #[test]
+    fn clear_all_in_pause_clears_lines_resumes_and_keeps_dropped_coherent() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        let mut chat = super::ChannelChat::new("canal_a", 1.0);
+        chat.set_paused(true);
+        for n in 0..10 {
+            chat.push_chat_line(numbered_line("canal_a", n));
+        }
+        // Pausamos también una vista combinada sobre canal_b para comprobar que ClearAll en un
+        // canal secundario limpia esa pausa y evita dejar mensajes borrados congelados.
+        let mut chat_b = super::ChannelChat::new("canal_b", 1.0);
+        chat_b.set_paused(true);
+        chat_b.push_chat_line(numbered_line("canal_b", 0));
+
+        // Simulamos la instantánea en canal_a y en canal_b mediante scroll real.
+        let ctx = eframe::egui::Context::default();
+        let mut cache = super::super::chat_list::CombinedLinesCache::default();
+        let filter = super::super::chat_list::LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        for n in 10..200 {
+            chat.push_chat_line(numbered_line("canal_a", n));
+        }
+        let mut step = |c: &mut super::ChannelChat, time: f64, events: Vec<eframe::egui::Event>| {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    super::super::chat_pause::chat_scroll_view(
+                        ui,
+                        super::super::chat_pause::ChatSetMut {
+                            primary: c,
+                            others: &mut [],
+                        },
+                        &mut cache,
+                        &filter,
+                        200.0,
+                        false,
+                        |ui, lines| {
+                            for &l in lines {
+                                ui.label(&l.text);
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        };
+        for i in 0..4 {
+            step(&mut chat, i as f64 * 0.05, vec![]);
+        }
+        let center = eframe::egui::pos2(150.0, 100.0);
+        step(
+            &mut chat,
+            0.25,
+            vec![eframe::egui::Event::PointerMoved(center)],
+        );
+        step(
+            &mut chat,
+            0.30,
+            vec![eframe::egui::Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0.0, 500.0),
+                phase: eframe::egui::TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Wheel,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step(&mut chat, 0.30 + i as f64 * 0.05, vec![]);
+        }
+        assert!(chat.paused && chat.pause_view.is_some());
+
+        app.chats.insert("canal_a".into(), chat);
+        app.handle_chat(crate::chat::ChatEvent::ClearAll {
+            channel: "canal_a".into(),
+        });
+
+        let chat = app.chats.get("canal_a").expect("canal_a");
+        assert!(!chat.paused, "ClearAll debe sacar del modo pausa");
+        assert!(chat.pause_view.is_none());
+        assert_eq!(chat.dropped_lines, 200);
+        assert_eq!(chat.lines.len(), 1);
+        assert_eq!(
+            chat.lines[0].system_text.as_deref(),
+            Some("Un moderador limpió el chat.")
+        );
+        // También comprobamos ClearAll sobre canal_a cuando canal_b mantiene una pausa combinada
+        // que incluye a canal_a: canal_b debe salir de pausa para no congelar mensajes borrados.
+        let mut chat_a2 = super::ChannelChat::new("canal_a", 1.0);
+        let mut chat_b2 = super::ChannelChat::new("canal_b", 1.0);
+        for n in 0..180 {
+            chat_a2.push_chat_line(numbered_line("canal_a", n));
+            chat_b2.push_chat_line(numbered_line("canal_b", n));
+        }
+        let mut step_comb = |ca: &mut super::ChannelChat,
+                             cb: &mut super::ChannelChat,
+                             time: f64,
+                             events: Vec<eframe::egui::Event>| {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    super::super::chat_pause::chat_scroll_view(
+                        ui,
+                        super::super::chat_pause::ChatSetMut {
+                            primary: cb,
+                            others: std::slice::from_mut(ca),
+                        },
+                        &mut cache,
+                        &filter,
+                        200.0,
+                        false,
+                        |ui, lines| {
+                            for &l in lines {
+                                ui.label(&l.text);
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        };
+        for i in 0..4 {
+            step_comb(&mut chat_a2, &mut chat_b2, 2.0 + i as f64 * 0.05, vec![]);
+        }
+        step_comb(
+            &mut chat_a2,
+            &mut chat_b2,
+            2.25,
+            vec![eframe::egui::Event::PointerMoved(center)],
+        );
+        step_comb(
+            &mut chat_a2,
+            &mut chat_b2,
+            2.30,
+            vec![eframe::egui::Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0.0, 500.0),
+                phase: eframe::egui::TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Wheel,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step_comb(&mut chat_a2, &mut chat_b2, 2.30 + i as f64 * 0.05, vec![]);
+        }
+        assert!(chat_b2.paused && chat_b2.pause_view.is_some());
+        app.chats.insert("canal_a".into(), chat_a2);
+        app.chats.insert("canal_b".into(), chat_b2);
+        app.handle_chat(crate::chat::ChatEvent::ClearAll {
+            channel: "canal_a".into(),
+        });
+        assert!(!app.chats["canal_a"].paused);
+        assert!(!app.chats["canal_b"].paused);
+        assert!(app.chats["canal_b"].pause_view.is_none());
+    }
+
+    #[test]
+    fn delete_and_clear_user_mark_frozen_paused_rows_as_deleted() {
+        let ctx = eframe::egui::Context::default();
+        let mut app = super::super::chat_pause::test_support::test_app();
+        let mut chat = super::ChannelChat::new("canal_a", 1.0);
+        for n in 0..200 {
+            let mut l = numbered_line("canal_a", n);
+            if n == 195 {
+                l.login = "troll".into();
+            }
+            chat.push_chat_line(l);
+        }
+        let mut cache = super::super::chat_list::CombinedLinesCache::default();
+        let filter = super::super::chat_list::LineFilter {
+            me: "yo",
+            only_mentions: false,
+            hide_bots: false,
+            bots: &[],
+            hidden_words: &[],
+            ignored: &[],
+        };
+        let mut step = |c: &mut super::ChannelChat, time: f64, events: Vec<eframe::egui::Event>| {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::egui::CentralPanel::default().show(ui, |ui| {
+                    super::super::chat_pause::chat_scroll_view(
+                        ui,
+                        super::super::chat_pause::ChatSetMut {
+                            primary: c,
+                            others: &mut [],
+                        },
+                        &mut cache,
+                        &filter,
+                        200.0,
+                        false,
+                        |ui, lines| {
+                            for &l in lines {
+                                ui.label(&l.text);
+                            }
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        };
+        for i in 0..4 {
+            step(&mut chat, i as f64 * 0.05, vec![]);
+        }
+        let center = eframe::egui::pos2(150.0, 100.0);
+        step(
+            &mut chat,
+            0.25,
+            vec![eframe::egui::Event::PointerMoved(center)],
+        );
+        step(
+            &mut chat,
+            0.30,
+            vec![eframe::egui::Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0.0, 500.0),
+                phase: eframe::egui::TouchPhase::Move,
+                source: eframe::egui::MouseWheelSource::Wheel,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }],
+        );
+        for i in 1..=10 {
+            step(&mut chat, 0.30 + i as f64 * 0.05, vec![]);
+        }
+
+        app.chats.insert("canal_a".into(), chat);
+        app.handle_chat(crate::chat::ChatEvent::Delete {
+            channel: "canal_a".into(),
+            message_id: "msg-190".into(),
+        });
+        app.handle_chat(crate::chat::ChatEvent::ClearUser {
+            channel: "canal_a".into(),
+            login: "troll".into(),
+            seconds: Some(600),
+        });
+
+        let pv = app.chats["canal_a"]
+            .pause_view
+            .as_ref()
+            .expect("sigue en pausa");
+        assert!(pv.rows().iter().any(|r| r.id == "msg-190" && r.deleted));
+        assert!(pv.rows().iter().any(|r| r.login == "troll" && r.deleted));
     }
 }

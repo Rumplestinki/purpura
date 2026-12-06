@@ -4,6 +4,7 @@ mod about;
 mod background;
 mod browse;
 mod chat_list;
+mod chat_pause;
 mod chat_store;
 mod chat_view;
 mod controls;
