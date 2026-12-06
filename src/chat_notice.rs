@@ -175,55 +175,10 @@ fn format_resub(plan: &SubPlan, cumulative_months: u64, streak_months: Option<u6
 
 /// Extrae el evento estructurado de un `USERNOTICE` de Twitch.
 pub(crate) fn from_usernotice_event(m: &UserNoticeMessage) -> ChatNotice {
+    if let Some(notice) = sub_notice(&m.event).or_else(|| gift_notice(&m.event)) {
+        return notice;
+    }
     match &m.event {
-        UserNoticeEvent::SubOrResub {
-            is_resub: false,
-            sub_plan,
-            ..
-        } => ChatNotice::Sub {
-            plan: SubPlan::parse(sub_plan),
-        },
-        UserNoticeEvent::SubOrResub {
-            is_resub: true,
-            cumulative_months,
-            streak_months,
-            sub_plan,
-            ..
-        } => ChatNotice::Resub {
-            plan: SubPlan::parse(sub_plan),
-            cumulative_months: *cumulative_months,
-            streak_months: *streak_months,
-        },
-        UserNoticeEvent::SubGift {
-            is_sender_anonymous,
-            recipient,
-            sub_plan,
-            ..
-        } => ChatNotice::SubGift {
-            plan: SubPlan::parse(sub_plan),
-            recipient: recipient.name.clone(),
-            anonymous: *is_sender_anonymous,
-        },
-        UserNoticeEvent::SubMysteryGift {
-            mass_gift_count,
-            sub_plan,
-            ..
-        } => ChatNotice::SubMysteryGift {
-            plan: SubPlan::parse(sub_plan),
-            count: *mass_gift_count,
-            anonymous: false,
-        },
-        UserNoticeEvent::AnonSubMysteryGift {
-            mass_gift_count,
-            sub_plan,
-        } => ChatNotice::SubMysteryGift {
-            plan: SubPlan::parse(sub_plan),
-            count: *mass_gift_count,
-            anonymous: true,
-        },
-        UserNoticeEvent::GiftPaidUpgrade { .. } | UserNoticeEvent::AnonGiftPaidUpgrade { .. } => {
-            ChatNotice::GiftPaidUpgrade
-        }
         UserNoticeEvent::Raid { viewer_count, .. } => ChatNotice::Raid {
             viewers: *viewer_count,
         },
@@ -231,6 +186,68 @@ pub(crate) fn from_usernotice_event(m: &UserNoticeMessage) -> ChatNotice {
             color: color.clone(),
         },
         _ => parse_fallback_usernotice(m),
+    }
+}
+
+/// Suscripción nueva o renovada.
+fn sub_notice(event: &UserNoticeEvent) -> Option<ChatNotice> {
+    match event {
+        UserNoticeEvent::SubOrResub {
+            is_resub: false,
+            sub_plan,
+            ..
+        } => Some(ChatNotice::Sub {
+            plan: SubPlan::parse(sub_plan),
+        }),
+        UserNoticeEvent::SubOrResub {
+            is_resub: true,
+            cumulative_months,
+            streak_months,
+            sub_plan,
+            ..
+        } => Some(ChatNotice::Resub {
+            plan: SubPlan::parse(sub_plan),
+            cumulative_months: *cumulative_months,
+            streak_months: *streak_months,
+        }),
+        _ => None,
+    }
+}
+
+/// Suscripciones regaladas, a una persona o a la comunidad, y su continuación.
+fn gift_notice(event: &UserNoticeEvent) -> Option<ChatNotice> {
+    match event {
+        UserNoticeEvent::SubGift {
+            is_sender_anonymous,
+            recipient,
+            sub_plan,
+            ..
+        } => Some(ChatNotice::SubGift {
+            plan: SubPlan::parse(sub_plan),
+            recipient: recipient.name.clone(),
+            anonymous: *is_sender_anonymous,
+        }),
+        UserNoticeEvent::SubMysteryGift {
+            mass_gift_count,
+            sub_plan,
+            ..
+        } => Some(mystery_gift(sub_plan, *mass_gift_count, false)),
+        UserNoticeEvent::AnonSubMysteryGift {
+            mass_gift_count,
+            sub_plan,
+        } => Some(mystery_gift(sub_plan, *mass_gift_count, true)),
+        UserNoticeEvent::GiftPaidUpgrade { .. } | UserNoticeEvent::AnonGiftPaidUpgrade { .. } => {
+            Some(ChatNotice::GiftPaidUpgrade)
+        }
+        _ => None,
+    }
+}
+
+fn mystery_gift(sub_plan: &str, count: u64, anonymous: bool) -> ChatNotice {
+    ChatNotice::SubMysteryGift {
+        plan: SubPlan::parse(sub_plan),
+        count,
+        anonymous,
     }
 }
 

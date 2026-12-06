@@ -467,19 +467,8 @@ fn draw_line_author(
         .color
         .map(style::readable)
         .unwrap_or_else(|| style::name_color(&line.login));
-    let name = ui.add(
-        egui::Label::new(author_label_job(
-            &line.display,
-            color,
-            font,
-            line.kind != LineKind::Action,
-            ui.text_valign(),
-        ))
-        .sense(Sense::click()),
-    );
-    if name.clicked() {
-        *action = LineAction::Card(Box::new(UserCard::from_line(line)));
-    }
+    let with_colon = line.kind != LineKind::Action;
+    let name = draw_clickable_author(ui, line, color, font, with_colon, action);
     name.context_menu(|ui| draw_line_context_menu(ui, line, is_mod, can_reply, action));
     color
 }
@@ -513,7 +502,6 @@ pub(super) fn draw_tokens(
     text_color: Color32,
     images: &mut ImageCache,
 ) {
-    let emote_h = (font * 2.0).round();
     for tok in tokens {
         match tok {
             Token::Text(t) => {
@@ -521,26 +509,8 @@ pub(super) fn draw_tokens(
             }
             Token::Emote {
                 code, url, source, ..
-            } => match widgets::inline_image(ui, images, url, ImgKind::Emote, emote_h) {
-                Some(r) => {
-                    r.on_hover_text(format!("{code} ({source})"));
-                }
-                None => {
-                    ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
-                }
-            },
-            Token::Link(url) => {
-                let target = crate::chat::link_target(url);
-                let tip = target.as_deref().unwrap_or("Abrir en el navegador");
-                if ui
-                    .link(RichText::new(url).size(font))
-                    .on_hover_text(tip)
-                    .clicked()
-                    && let Some(target) = target
-                {
-                    let _ = open::that(target);
-                }
-            }
+            } => draw_emote_token(ui, images, code, url, source, font),
+            Token::Link(url) => draw_link_token(ui, url, font),
             Token::Mention(m) => {
                 ui.label(
                     RichText::new(m)
@@ -551,6 +521,56 @@ pub(super) fn draw_tokens(
             }
         }
     }
+}
+
+/// Emote del doble del tamaño de letra; si la imagen aún no está, su código en gris.
+fn draw_emote_token(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    code: &str,
+    url: &str,
+    source: &str,
+    font: f32,
+) {
+    let emote_h = (font * 2.0).round();
+    match widgets::inline_image(ui, images, url, ImgKind::Emote, emote_h) {
+        Some(r) => {
+            r.on_hover_text(format!("{code} ({source})"));
+        }
+        None => {
+            ui.label(RichText::new(code).size(font).color(style::TEXT_DIM));
+        }
+    }
+}
+
+/// Enlace que se abre en el navegador; el tooltip enseña adónde lleva.
+fn draw_link_token(ui: &mut egui::Ui, url: &str, font: f32) {
+    let target = crate::chat::link_target(url);
+    let tip = target.as_deref().unwrap_or("Abrir en el navegador");
+    let clicked = ui
+        .link(RichText::new(url).size(font))
+        .on_hover_text(tip)
+        .clicked();
+    if clicked && let Some(target) = target {
+        let _ = open::that(target);
+    }
+}
+
+/// Nombre del autor con su color; al pulsarlo abre su ficha.
+pub(super) fn draw_clickable_author(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    color: Color32,
+    font: f32,
+    with_colon: bool,
+    action: &mut LineAction,
+) -> egui::Response {
+    let job = author_label_job(&line.display, color, font, with_colon, ui.text_valign());
+    let name = ui.add(egui::Label::new(job).sense(Sense::click()));
+    if name.clicked() {
+        *action = LineAction::Card(Box::new(UserCard::from_line(line)));
+    }
+    name
 }
 
 /// Construye el `LayoutJob` del nombre de usuario en el chat, pegando `:` en fuente normal

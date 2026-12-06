@@ -207,9 +207,9 @@ fn build_own_chat_line(
     reply: Option<ReplyTarget>,
     global_emotes: &crate::emotes::EmoteMap,
 ) -> ChatLine {
-    let (is_action, body) = match text.strip_prefix("/me ") {
-        Some(b) => (true, b.to_string()),
-        None => (false, text.to_string()),
+    let (kind, body) = match text.strip_prefix("/me ") {
+        Some(b) => (LineKind::Action, b.to_string()),
+        None => (LineKind::Normal, text.to_string()),
     };
     let own_twitch = chat.own_twitch_cache.get(
         &chat.twitch_emotes,
@@ -218,11 +218,9 @@ fn build_own_chat_line(
     );
     let (twitch_emotes, tokens) =
         super::input_preview::tokenize_own_message(&body, own_twitch, &chat.emotes, global_emotes);
+    let now = chrono::Local::now();
     ChatLine {
-        id: format!(
-            "own-{}",
-            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
-        ),
+        id: format!("own-{}", now.timestamp_nanos_opt().unwrap_or(0)),
         channel: chat.login.clone(),
         user_id: user_id.to_string(),
         login: login.to_string(),
@@ -231,14 +229,10 @@ fn build_own_chat_line(
         badges: Vec::new(),
         text: body,
         twitch_emotes,
-        kind: if is_action {
-            LineKind::Action
-        } else {
-            LineKind::Normal
-        },
+        kind,
         system_text: None,
         notice: None,
-        time: chrono::Local::now(),
+        time: now,
         reply_to: reply.map(|r| ReplyRef {
             author: r.author,
             text: r.text,

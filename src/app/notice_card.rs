@@ -1,9 +1,9 @@
 //! Tarjetas de aviso de Twitch (`USERNOTICE`: suscripciones, regalos, raids y anuncios).
 
-use eframe::egui::{self, Color32, RichText, Sense};
+use eframe::egui::{self, Color32, RichText};
 
-use super::chat_view::{LineAction, author_label_job, draw_badges, draw_tokens};
-use super::{BadgeMap, UserCard, style, widgets};
+use super::chat_view::{LineAction, draw_badges, draw_clickable_author, draw_tokens};
+use super::{BadgeMap, style, widgets};
 use crate::chat::{ChatLine, ChatNotice};
 use crate::images::ImageCache;
 
@@ -130,19 +130,7 @@ fn draw_notice_header(
             ui.label(RichText::new(vis.icon).size(font));
         }
         if notice.shows_sender_in_header() && !line.display.is_empty() {
-            let name = ui.add(
-                egui::Label::new(author_label_job(
-                    &line.display,
-                    author_color,
-                    font,
-                    false,
-                    ui.text_valign(),
-                ))
-                .sense(Sense::click()),
-            );
-            if name.clicked() {
-                *action = LineAction::Card(Box::new(UserCard::from_line(line)));
-            }
+            draw_clickable_author(ui, line, author_color, font, false, action);
         }
         let label = if is_announcement {
             RichText::new(header_text)
@@ -199,21 +187,8 @@ fn draw_announcement_sender(
             font + 2.0,
         );
     }
-    if line.display.is_empty() {
-        return;
-    }
-    let name = ui.add(
-        egui::Label::new(author_label_job(
-            &line.display,
-            author_color,
-            font,
-            true,
-            ui.text_valign(),
-        ))
-        .sense(Sense::click()),
-    );
-    if name.clicked() {
-        *action = LineAction::Card(Box::new(UserCard::from_line(line)));
+    if !line.display.is_empty() {
+        draw_clickable_author(ui, line, author_color, font, true, action);
     }
 }
 
