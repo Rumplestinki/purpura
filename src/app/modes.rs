@@ -12,6 +12,10 @@ pub(super) const AUDIO_ONLY: &str = "audio_only";
 /// Ancho máximo de la columna del modo escucha (en ventanas anchas queda centrada).
 const LISTEN_MAX_W: f32 = 960.0;
 const LISTEN_CARD_H: f32 = 132.0;
+/// Icono del botón que vuelve a mostrar el chat contraído (flecha desde la barra: «|←»).
+pub(super) const EXPAND_ICON: &str = "⇤";
+/// Sitio que ocupa el botón «⇤» en la franja de información (botón y separación).
+const SHOW_CHAT_BUTTON_W: f32 = 38.0;
 
 impl App {
     /// Modo cine activo: sólo en la página del reproductor con algo en marcha.
@@ -30,6 +34,38 @@ impl App {
     pub(super) fn toggle_chat(&mut self) {
         self.cfg.chat_hidden = !self.cfg.chat_hidden;
         self.mark_dirty();
+    }
+
+    /// Ancho que reserva la franja de información para el botón «⇤» (0 si no se ve).
+    pub(super) fn show_chat_button_width(&self) -> f32 {
+        if self.show_chat_button_visible() {
+            SHOW_CHAT_BUTTON_W
+        } else {
+            0.0
+        }
+    }
+
+    /// El chat está contraído (no en otra ventana ni en modo cine) y hay chat que mostrar.
+    fn show_chat_button_visible(&self) -> bool {
+        self.cfg.chat_hidden
+            && !self.chat_window
+            && !self.theater_active()
+            && self.focused_chat_login().is_some()
+    }
+
+    /// Botón «⇤» en el extremo derecho de la franja bajo el vídeo con el chat contraído.
+    pub(super) fn show_chat_button(&mut self, ui: &mut egui::Ui) {
+        if !self.show_chat_button_visible() {
+            return;
+        }
+        if ui
+            .add(widgets::ghost_button(EXPAND_ICON, 15.0))
+            .on_hover_text("Mostrar chat (H)")
+            .clicked()
+        {
+            self.toggle_chat();
+            ui.ctx().request_repaint();
+        }
     }
 
     /// El reproductor principal está en modo escucha (sólo audio) y no hay mosaico.
@@ -178,5 +214,31 @@ impl App {
         if back_to_video {
             self.toggle_listen(idx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::chat_pause::test_support::test_app;
+    use super::super::{Page, tile};
+
+    #[test]
+    fn show_chat_button_only_with_chat_collapsed_outside_theater_and_popped_window() {
+        let mut app = test_app();
+        app.tiles.push(tile::tests::new_for_test(1, "canal"));
+        app.page = Page::Watch;
+        assert_eq!(app.show_chat_button_width(), 0.0, "chat visible");
+
+        app.toggle_chat();
+        assert!(app.show_chat_button_width() > 0.0, "chat contraído");
+        app.cfg.theater = true;
+        assert_eq!(app.show_chat_button_width(), 0.0, "modo cine");
+        app.cfg.theater = false;
+        app.chat_window = true;
+        assert_eq!(app.show_chat_button_width(), 0.0, "chat en otra ventana");
+        app.chat_window = false;
+
+        app.toggle_chat();
+        assert_eq!(app.show_chat_button_width(), 0.0, "chat mostrado otra vez");
     }
 }

@@ -23,6 +23,15 @@ const MOMENT_PULSE_SECS: f32 = 0.25;
 
 /// Título de la cabecera del chat sin la pestaña «Momentos» (como Twitch).
 const CHAT_TITLE: &str = "Chat del stream";
+/// Icono del botón de contraer el chat (flecha hacia la barra: «→|» de Twitch).
+pub(super) const COLLAPSE_ICON: &str = "⇥";
+
+/// Botón de contraer el chat, el primero de su cabecera. Devuelve si se ha pulsado.
+fn collapse_button(ui: &mut egui::Ui) -> bool {
+    ui.add(widgets::ghost_button(COLLAPSE_ICON, 15.0))
+        .on_hover_text("Contraer chat (H)")
+        .clicked()
+}
 
 /// Pestañas «Chat» y «Momentos (n)»; la segunda se tiñe un momento al registrarse uno.
 fn draw_chat_tabs(ui: &mut egui::Ui, tabs: &mut widgets::TabGroup, chat: &mut ChannelChat) {
@@ -143,8 +152,9 @@ impl App {
         self.chats.insert(login.to_string(), chat);
     }
 
-    /// Cabecera del chat en una sola fila: el título o las pestañas y, a la derecha,
-    /// herramientas y modos (el canal ya se ve bajo el vídeo: no hace falta repetirlo aquí).
+    /// Cabecera del chat en una sola fila: contraer (arriba a la izquierda, como Twitch), el
+    /// título o las pestañas y, a la derecha, herramientas y modos (el canal ya se ve bajo el
+    /// vídeo: no hace falta repetirlo aquí).
     fn draw_chat_header(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         let modes = chat_modes(chat);
         let popped = self.chat_window;
@@ -152,6 +162,11 @@ impl App {
             widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            // En la ventana aparte no se contrae: se cierra la ventana.
+            if !popped && collapse_button(ui) {
+                self.toggle_chat();
+                ui.ctx().request_repaint();
+            }
             if self.cfg.moments_tab {
                 draw_chat_tabs(ui, &mut tabs, chat);
             } else {
@@ -791,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn header_without_moments_has_twitch_title_instead_of_tabs() {
+    fn header_without_moments_has_collapse_button_and_twitch_title() {
         let mut app = super::super::chat_pause::test_support::test_app();
         app.chats.insert("canal".into(), {
             let mut chat = ChannelChat::new("canal", 1.0);
@@ -799,15 +814,26 @@ mod tests {
             chat
         });
         let texts = chat_texts(&mut app);
+        assert_eq!(texts.first().map(String::as_str), Some(COLLAPSE_ICON));
         assert!(texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
         assert!(!texts.iter().any(|t| t.contains("Momentos")), "{texts:?}");
         assert_eq!(app.chats["canal"].tab, ChatTab::Chat, "vuelve al chat");
 
         app.cfg.moments_tab = true;
         let texts = chat_texts(&mut app);
+        assert_eq!(texts.first().map(String::as_str), Some(COLLAPSE_ICON));
         assert!(texts.iter().any(|t| t == "Chat"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Momentos (0)"), "{texts:?}");
         assert!(!texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+    }
+
+    #[test]
+    fn popped_chat_window_has_no_collapse_button() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chat_window = true;
+        let texts = chat_texts(&mut app);
+        assert!(!texts.iter().any(|t| t == COLLAPSE_ICON), "{texts:?}");
+        assert!(texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
     }
 
     #[test]
@@ -817,6 +843,28 @@ mod tests {
         assert!(!chat_texts(&mut app).iter().any(|t| t == strip));
         app.chats.get_mut("canal").expect("canal").only_mentions = true;
         assert!(chat_texts(&mut app).iter().any(|t| t == strip));
+    }
+
+    #[test]
+    fn collapse_and_expand_icons_have_real_glyphs() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let icons = [COLLAPSE_ICON, super::super::modes::EXPAND_ICON];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for icon in icons {
+                ui.label(RichText::new(icon).size(15.0));
+            }
+        });
+        out.textures_delta.clear();
+        for icon in icons {
+            let glyph = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == icon => {
+                    t.galley.rows.first()?.glyphs.first().map(|g| g.chr)
+                }
+                _ => None,
+            });
+            assert_eq!(glyph, icon.chars().next(), "glifo de {icon}");
+        }
     }
 
     #[test]
