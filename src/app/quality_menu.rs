@@ -13,14 +13,14 @@ const QUALITY_MENU_W: f32 = 220.0;
 const QUALITY_MENU_GAP: f32 = 6.0;
 /// Margen interior del marco del menú (puntos).
 const QUALITY_MENU_PAD: i8 = 8;
-/// Margen vertical reservado respecto al alto de ventana antes de activar desplazamiento.
-const QUALITY_MENU_SCREEN_MARGIN: f32 = 120.0;
-/// Alto mínimo útil de la lista del menú en ventanas muy pequeñas (puntos).
-const QUALITY_MENU_MIN_H: f32 = 240.0;
+/// Hueco que el menú deja libre respecto al borde superior del área de contenido (puntos).
+const QUALITY_MENU_EDGE_MARGIN: f32 = 8.0;
 /// Alto de cada fila clicable del menú de calidad (puntos).
 const QUALITY_ROW_H: f32 = 26.0;
 /// Separación vertical entre filas del menú (puntos).
 const QUALITY_ROW_GAP: f32 = 2.0;
+/// Alto mínimo de la lista con desplazamiento en ventanas muy bajas: dos filas (puntos).
+const QUALITY_LIST_MIN_H: f32 = QUALITY_ROW_H * 2.0 + QUALITY_ROW_GAP;
 /// Tamaño tipográfico del título del menú.
 const QUALITY_HEADING_SIZE: f32 = 13.5;
 /// Espacio debajo del título antes de las opciones.
@@ -47,6 +47,13 @@ pub(super) struct QualityMenuOutput {
     pub action: Option<QualityMenuAction>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub rect: Option<egui::Rect>,
+    /// Rectángulo de la última opción de la lista (la última de «Los demás del mosaico» en el
+    /// mosaico), en la posición que ocupa aunque el desplazamiento la deje fuera de la vista.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub last_row: Option<egui::Rect>,
+    /// Parte visible de la lista de opciones (el recorte del `ScrollArea`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub list_visible: Option<egui::Rect>,
 }
 
 /// Acción disparada desde el menú vertical de calidad.
@@ -160,22 +167,32 @@ fn paint_row_text(
     );
 }
 
+/// Dibuja las calidades del reproductor y devuelve el rectángulo de la última fila.
 fn draw_primary_section(
     ui: &mut egui::Ui,
     qualities: &[String],
     current: &str,
     action: &mut Option<QualityMenuAction>,
-) {
+) -> Option<egui::Rect> {
+    let mut last = None;
     for q in quality_options(qualities) {
         let label = quality_option_label(&q);
-        if quality_menu_row(ui, &label, q == current).clicked() {
+        let resp = quality_menu_row(ui, &label, q == current);
+        last = Some(resp.rect);
+        if resp.clicked() {
             *action = Some(QualityMenuAction::SetPrimary(q));
             ui.close();
         }
     }
+    last
 }
 
-fn draw_secondary_section(ui: &mut egui::Ui, others: &str, action: &mut Option<QualityMenuAction>) {
+/// Dibuja «Los demás del mosaico» y devuelve el rectángulo de su última fila.
+fn draw_secondary_section(
+    ui: &mut egui::Ui,
+    others: &str,
+    action: &mut Option<QualityMenuAction>,
+) -> Option<egui::Rect> {
     ui.add_space(QUALITY_SECTION_GAP);
     ui.separator();
     ui.add_space(4.0);
@@ -187,12 +204,16 @@ fn draw_secondary_section(ui: &mut egui::Ui, others: &str, action: &mut Option<Q
     )
     .on_hover_text("Calidad de los directos pequeños del mosaico");
     ui.add_space(QUALITY_ROW_GAP);
+    let mut last = None;
     for q in mosaic::SECONDARY_CHOICES.iter().copied() {
-        if quality_menu_row(ui, q, q == others).clicked() {
+        let resp = quality_menu_row(ui, q, q == others);
+        last = Some(resp.rect);
+        if resp.clicked() {
             *action = Some(QualityMenuAction::SetSecondary(q));
             ui.close();
         }
     }
+    last
 }
 
 fn menu_popup_frame(ctx: &egui::Context) -> egui::Frame {
@@ -215,7 +236,9 @@ pub(super) fn draw(anchor: &egui::Response, menu: QualityMenu<'_>) -> QualityMen
         .clicked()
         .then_some(egui::SetOpenCommand::Bool(!was_open));
     let mut action: Option<QualityMenuAction> = None;
-    let max_h = (ctx.content_rect().height() - QUALITY_MENU_SCREEN_MARGIN).max(QUALITY_MENU_MIN_H);
+    let frame = menu_popup_frame(&ctx);
+    let room =
+        menu_room_above(anchor.rect.top(), ctx.content_rect()) - frame.total_margin().sum().y;
 
     let resp = egui::Popup::from_response(anchor)
         .id(id)
@@ -223,35 +246,65 @@ pub(super) fn draw(anchor: &egui::Response, menu: QualityMenu<'_>) -> QualityMen
         .align(egui::RectAlign::TOP_END)
         .gap(QUALITY_MENU_GAP)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(menu_popup_frame(&ctx))
-        .show(|ui| {
-            ui.set_width(QUALITY_MENU_W);
-            ui.spacing_mut().item_spacing.y = QUALITY_ROW_GAP;
-            ui.label(widgets::heading("Calidad", QUALITY_HEADING_SIZE));
-            ui.add_space(QUALITY_HEADING_GAP);
-            egui::ScrollArea::vertical()
-                .id_salt(("quality_list", id))
-                .max_height(max_h)
-                .show(ui, |ui| draw_menu_list(ui, &menu, &mut action));
-        });
+        .frame(frame)
+        .show(|ui| draw_menu_body(ui, id, &menu, room, &mut action));
 
+    let (last_row, list_visible) = resp
+        .as_ref()
+        .map_or((None, None), |r| (r.inner.0, Some(r.inner.1)));
     QualityMenuOutput {
         action,
         rect: resp.map(|r| r.response.rect),
+        last_row,
+        list_visible,
     }
 }
 
+/// Alto que el menú puede ocupar encima del botón (marco incluido) sin salirse por arriba.
+fn menu_room_above(anchor_top: f32, content: egui::Rect) -> f32 {
+    (anchor_top - QUALITY_MENU_GAP - content.top() - QUALITY_MENU_EDGE_MARGIN).max(0.0)
+}
+
+/// Contenido del menú: título y lista. `room` es el alto disponible dentro del marco.
+///
+/// El `Area` del `Popup` limita su contenido al tamaño del fotograma anterior (y en la pasada
+/// de medida, a `default_area_size`), así que el `ScrollArea` no puede tomar su alto de lo que
+/// queda libre: se le fija con `min_scrolled_height` el alto real que cabe encima del botón,
+/// y sólo se encoge si la lista es más corta. Devuelve la última fila y la parte visible.
+fn draw_menu_body(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    menu: &QualityMenu<'_>,
+    room: f32,
+    action: &mut Option<QualityMenuAction>,
+) -> (Option<egui::Rect>, egui::Rect) {
+    ui.set_width(QUALITY_MENU_W);
+    ui.spacing_mut().item_spacing.y = QUALITY_ROW_GAP;
+    let top = ui.cursor().top();
+    ui.label(widgets::heading("Calidad", QUALITY_HEADING_SIZE));
+    ui.add_space(QUALITY_HEADING_GAP);
+    let list_h = (room - (ui.cursor().top() - top)).max(QUALITY_LIST_MIN_H);
+    let list = egui::ScrollArea::vertical()
+        .id_salt(("quality_list", id))
+        .max_height(list_h)
+        .min_scrolled_height(list_h)
+        .show(ui, |ui| draw_menu_list(ui, menu, action));
+    (list.inner, list.inner_rect)
+}
+
 /// Lista del menú: calidades del reproductor y, en el mosaico, la de los demás.
+/// Devuelve el rectángulo de la última fila dibujada.
 fn draw_menu_list(
     ui: &mut egui::Ui,
     menu: &QualityMenu<'_>,
     action: &mut Option<QualityMenuAction>,
-) {
+) -> Option<egui::Rect> {
     ui.set_width(QUALITY_MENU_W);
     ui.spacing_mut().item_spacing.y = QUALITY_ROW_GAP;
-    draw_primary_section(ui, menu.qualities, menu.current, action);
-    if let Some(others) = menu.others {
-        draw_secondary_section(ui, others, action);
+    let last_primary = draw_primary_section(ui, menu.qualities, menu.current, action);
+    match menu.others {
+        Some(others) => draw_secondary_section(ui, others, action),
+        None => last_primary,
     }
 }
 
@@ -287,10 +340,7 @@ mod tests {
         others: Option<&str>,
     ) -> (egui::Rect, bool, QualityMenuOutput, std::time::Duration) {
         let mut btn_rect = egui::Rect::NOTHING;
-        let mut menu_out = QualityMenuOutput {
-            action: None,
-            rect: None,
-        };
+        let mut menu_out = empty_output();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             time: Some(time),
@@ -321,6 +371,175 @@ mod tests {
             .expect("viewport raíz")
             .repaint_delay;
         (btn_rect, is_open(ctx, 0), menu_out, delay)
+    }
+
+    fn empty_output() -> QualityMenuOutput {
+        QualityMenuOutput {
+            action: None,
+            rect: None,
+            last_row: None,
+            list_visible: None,
+        }
+    }
+
+    /// Calidades que ofrece un directo de Twitch como el de xqc (más «best» al principio).
+    fn twitch_qualities() -> Vec<String> {
+        [
+            "1080p60",
+            "720p60",
+            "480p30",
+            "360p30",
+            "160p30",
+            "audio_only",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    /// Contexto con el estilo real de la app (fuentes, espaciados y duración de animaciones).
+    fn app_styled_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        ctx
+    }
+
+    /// Un fotograma con el botón de calidad en `btn`, su sitio real en la barra de controles.
+    fn run_menu_at(
+        ctx: &egui::Context,
+        time: f64,
+        size: egui::Vec2,
+        btn: egui::Rect,
+        events: Vec<egui::Event>,
+        others: Option<&str>,
+    ) -> (QualityMenuOutput, std::time::Duration) {
+        let qualities = twitch_qualities();
+        let mut menu_out = empty_output();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let resp = ui.put(btn, egui::Button::new("⚙ Auto"));
+            menu_out = draw(
+                &resp,
+                QualityMenu {
+                    tile_idx: 0,
+                    qualities: &qualities,
+                    current: BEST_QUALITY,
+                    others,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("viewport raíz")
+            .repaint_delay;
+        (menu_out, delay)
+    }
+
+    /// Abre el menú con un clic y deja pasar varios fotogramas (pasada de medida del `Popup`,
+    /// colocación y fundido). Devuelve la salida y el retardo de repintado del último.
+    fn open_menu_at(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        btn: egui::Rect,
+        others: Option<&str>,
+    ) -> (QualityMenuOutput, std::time::Duration) {
+        let _ = run_menu_at(ctx, 0.0, size, btn, vec![], others);
+        let _ = run_menu_at(ctx, 0.1, size, btn, click_events(btn.center()), others);
+        for t in [0.15, 0.2, 0.6, 1.2] {
+            let _ = run_menu_at(ctx, t, size, btn, vec![], others);
+        }
+        assert!(is_open(ctx, 0), "el clic debe abrir el menú");
+        run_menu_at(ctx, 2.0, size, btn, vec![], others)
+    }
+
+    /// Botón «⚙ Auto» donde lo pone la app a 1600×900 (área cliente 1584×861), en el mosaico
+    /// y con un solo directo: abajo, a la derecha de la barra de controles.
+    fn real_button_1600() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(938.0, 769.0), egui::vec2(56.0, 28.0))
+    }
+
+    fn assert_menu_whole_above_button(out: &QualityMenuOutput, btn: egui::Rect, case: &str) {
+        let menu = out.rect.expect("rectángulo del menú");
+        let last = out.last_row.expect("última fila");
+        let visible = out.list_visible.expect("parte visible de la lista");
+        assert!(
+            visible.contains_rect(last) && menu.contains_rect(last),
+            "{case}: la última opción {last:?} debe verse entera dentro de la lista visible \
+             {visible:?} y del menú {menu:?}"
+        );
+        assert!(
+            menu.bottom() <= btn.top() + 1.0,
+            "{case}: el menú {menu:?} debe quedar encima del botón {btn:?}"
+        );
+        assert!(
+            menu.top() >= 0.0,
+            "{case}: el menú {menu:?} se sale por arriba"
+        );
+    }
+
+    #[test]
+    fn mosaic_menu_shows_every_option_without_scroll_at_real_size() {
+        let size = egui::vec2(1584.0, 861.0);
+        let btn = real_button_1600();
+
+        let ctx = app_styled_ctx();
+        let (out, delay) = open_menu_at(&ctx, size, btn, Some("480p"));
+        assert_menu_whole_above_button(&out, btn, "mosaico");
+        assert_eq!(
+            delay,
+            std::time::Duration::MAX,
+            "con el menú abierto y quieto no debe haber repintados"
+        );
+
+        let ctx = app_styled_ctx();
+        let (out, _) = open_menu_at(&ctx, size, btn, None);
+        assert_menu_whole_above_button(&out, btn, "un solo directo");
+    }
+
+    /// Botón de calidad en un área cliente de `size`, igual de cerca del borde de abajo que a
+    /// 1600×900 (92 puntos entre su borde superior y el final de la ventana).
+    fn button_near_bottom(size: egui::Vec2) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(700.0, size.y - 92.0), egui::vec2(56.0, 28.0))
+    }
+
+    #[test]
+    fn mosaic_menu_scrolls_only_when_it_does_not_fit_and_stays_inside_window() {
+        // 1280×560 de ventana (1264×521 de área cliente): todavía cabe entero.
+        let size = egui::vec2(1264.0, 521.0);
+        let btn = button_near_bottom(size);
+        let ctx = app_styled_ctx();
+        let (out, _) = open_menu_at(&ctx, size, btn, Some("480p"));
+        assert_menu_whole_above_button(&out, btn, "ventana de 1280×560");
+
+        // 1280×460 de ventana (1264×421): no cabe, así que la lista se desplaza dentro.
+        let size = egui::vec2(1264.0, 421.0);
+        let btn = button_near_bottom(size);
+        let ctx = app_styled_ctx();
+        let (out, _) = open_menu_at(&ctx, size, btn, Some("480p"));
+
+        let menu = out.rect.expect("rectángulo del menú");
+        let last = out.last_row.expect("última fila");
+        let visible = out.list_visible.expect("parte visible de la lista");
+        assert!(
+            last.bottom() > visible.bottom(),
+            "en una ventana baja la lista debe desplazarse: última {last:?}, visible {visible:?}"
+        );
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        assert!(
+            screen.contains_rect(menu),
+            "el menú {menu:?} no debe salirse de la ventana {screen:?}"
+        );
+        assert!(
+            menu.bottom() <= btn.top() + 1.0,
+            "el menú debe seguir encima del botón"
+        );
     }
 
     #[test]
