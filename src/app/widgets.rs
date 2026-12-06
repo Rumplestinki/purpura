@@ -415,13 +415,28 @@ pub fn search_field(
     width: f32,
 ) -> egui::Response {
     let id = ui.next_auto_id().with("search_field");
+    search_field_with(ui, text, icon, hint, width, id, false).0
+}
+
+/// Como [`search_field`], con un `id` fijo (para saber antes de pintarlo si tiene el foco) y,
+/// si `keep_focus_on_escape`, sin soltar el foco con Esc. Devuelve también el rectángulo del
+/// marco, para colgar debajo una lista.
+pub fn search_field_with(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    icon: &str,
+    hint: &str,
+    width: f32,
+    id: egui::Id,
+    keep_focus_on_escape: bool,
+) -> (egui::Response, egui::Rect) {
     let focused = ui.memory(|m| m.has_focus(id));
     let stroke = if focused {
         egui::Stroke::new(1.0, style::accent())
     } else {
         egui::Stroke::new(1.0, style::border())
     };
-    egui::Frame::new()
+    let framed = egui::Frame::new()
         .fill(style::input_bg())
         .stroke(stroke)
         .corner_radius(style::R_CONTROL)
@@ -442,18 +457,21 @@ pub fn search_field(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(icon).color(style::TEXT_FAINT));
-                    ui.add(
-                        egui::TextEdit::singleline(text)
-                            .id(id)
-                            .frame(egui::Frame::NONE)
-                            .hint_text(hint)
-                            .desired_width(ui.available_width()),
-                    )
+                    let edit = egui::TextEdit::singleline(text)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(hint)
+                        .desired_width(ui.available_width());
+                    let filter = edit.get_event_filter();
+                    ui.add(edit.event_filter(egui::EventFilter {
+                        escape: filter.escape || keep_focus_on_escape,
+                        ..filter
+                    }))
                 },
             )
             .inner
-        })
-        .inner
+        });
+    (framed.inner, framed.response.rect)
 }
 
 /// Deslizador compacto (volumen) con el mismo aspecto que la línea de tiempo.

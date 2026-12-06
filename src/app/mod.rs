@@ -19,6 +19,7 @@ mod moderation;
 mod modes;
 mod mosaic;
 mod notice_card;
+mod open_channel;
 mod park;
 mod player;
 mod player_actions;
@@ -315,6 +316,8 @@ pub struct App {
     chat_window_framed: bool,
 
     pub open_input: String,
+    /// Sugerencias del campo «Abrir canal».
+    open_suggest: open_channel::OpenSuggest,
     pub search_input: String,
     pub notices: VecDeque<(Instant, String)>,
     pending_channel: Option<String>,
@@ -462,6 +465,7 @@ impl App {
             chat_window: false,
             chat_window_framed: false,
             open_input: String::new(),
+            open_suggest: Default::default(),
             search_input: String::new(),
             notices: VecDeque::new(),
             pending_channel_since: open_channel.as_ref().map(|_| Instant::now()),

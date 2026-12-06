@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::{
-    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, PlayerEv, feeds, session, user_card,
+    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, PlayerEv, feeds, open_channel, session,
+    user_card,
 };
 use crate::alerts::{self, LiveSnapshot};
 use crate::auth::{self, DeviceCode, Session};
@@ -104,6 +105,11 @@ pub enum Event {
     Search {
         query: String,
         result: Result<Vec<helix::ChannelResult>, String>,
+    },
+    /// Sugerencias del campo «Abrir canal» para el texto `query`.
+    OpenSuggestions {
+        query: String,
+        result: Result<Vec<open_channel::Suggestion>, String>,
     },
     ChannelPage {
         login: String,
@@ -256,6 +262,7 @@ impl App {
                     };
                 }
             }
+            Event::OpenSuggestions { query, result } => self.handle_open_suggestions(query, result),
             Event::ChannelPage { login, result } => self.handle_channel_page_loaded(login, result),
             Event::StreamInfo { login, stream } => match stream {
                 Some(s) => {
