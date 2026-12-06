@@ -22,8 +22,7 @@ pub(super) enum LineAction {
     Card(Box<UserCard>),
     OpenChannel(String),
     Unban(String),
-    Reply(String, String),
-    ReplyMessage(ReplyTarget),
+    Reply(ReplyTarget),
     Mention(String),
     Delete(String),
     Timeout(String, String, u32),
@@ -181,21 +180,6 @@ pub(super) fn set_reply_target(chat: &mut ChannelChat, target: ReplyTarget) {
     chat.reply_to = Some(target);
 }
 
-pub(super) fn resolve_reply_from_chat(
-    chat: &ChannelChat,
-    id: String,
-    author: String,
-) -> ReplyTarget {
-    let text = chat
-        .lines
-        .iter()
-        .rev()
-        .find(|l| l.id == id)
-        .map(|l| l.text.clone())
-        .unwrap_or_default();
-    ReplyTarget { id, author, text }
-}
-
 /// Prepara la orden IRC y la línea local propia al enviar un mensaje, consumiendo `chat.reply_to`
 /// y conservando tanto el id para `reply-parent-msg-id` como el texto original respondido.
 pub(super) fn prepare_outgoing_chat(
@@ -287,7 +271,7 @@ pub(super) fn draw_line_context_menu(
     action: &mut LineAction,
 ) {
     if can_reply && ui.button("↩ Responder").clicked() {
-        *action = LineAction::ReplyMessage(ReplyTarget::from_line(line));
+        *action = LineAction::Reply(ReplyTarget::from_line(line));
         ui.close();
     }
     if ui.button("@ Mencionar").clicked() {
@@ -329,11 +313,7 @@ impl App {
             LineAction::Unban(login) => {
                 self.moderate(chat, super::moderation::Moderation::Unban(login))
             }
-            LineAction::Reply(id, name) => {
-                let target = resolve_reply_from_chat(chat, id, name);
-                set_reply_target(chat, target);
-            }
-            LineAction::ReplyMessage(target) => set_reply_target(chat, target),
+            LineAction::Reply(target) => set_reply_target(chat, target),
             LineAction::Mention(name) => {
                 if !chat.input.is_empty() && !chat.input.ends_with(' ') {
                     chat.input.push(' ');
@@ -770,16 +750,8 @@ mod tests {
         orig.text = "¿A qué hora empieza el torneo?".into();
         orig.kind = LineKind::Normal;
         orig.system_text = None;
+        set_reply_target(&mut chat, ReplyTarget::from_line(&orig));
         chat.lines.push_back(orig);
-
-        set_reply_target(
-            &mut chat,
-            ReplyTarget {
-                id: "parent-77".into(),
-                author: "Ana".into(),
-                text: "¿A qué hora empieza el torneo?".into(),
-            },
-        );
         assert_eq!(
             chat.reply_to,
             Some(ReplyTarget {
@@ -817,8 +789,5 @@ mod tests {
                 text: "¿A qué hora empieza el torneo?".into(),
             })
         );
-
-        let resolved = resolve_reply_from_chat(&chat, "parent-77".into(), "Ana".into());
-        assert_eq!(resolved.text, "¿A qué hora empieza el torneo?");
     }
 }

@@ -387,7 +387,7 @@ pub(super) fn draw_line_with_ctx(
     if matches!(action, LineAction::None)
         && let Some(target) = draw_hover_reply_button(ui, row_resp.response.rect, line, can_reply)
     {
-        action = LineAction::ReplyMessage(target);
+        action = LineAction::Reply(target);
     }
     action
 }

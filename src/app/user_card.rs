@@ -8,7 +8,7 @@ use eframe::egui::{self, RichText};
 use super::chat_store::ChannelChat;
 use super::chat_view::LineAction;
 use super::{App, ChatTab, Event, UserCard, style, widgets};
-use crate::chat::ChatLine;
+use crate::chat::{ChatLine, ReplyTarget};
 use crate::helix::{BanInfo, User};
 
 /// Lo que llega de la API al abrir la tarjeta.
@@ -261,7 +261,11 @@ impl App {
                             card_mod_actions(ui, &card, &mut actions);
                         }
                         ui.add_space(6.0);
-                        let last = mine.last().map(|l| (l.id.clone(), l.display.clone()));
+                        // Sólo mensajes de Twitch: los locales (`own-…`) no tienen id al que responder.
+                        let last = mine
+                            .last()
+                            .filter(|l| super::reply::can_reply_to_line(l, None, None))
+                            .map(|l| ReplyTarget::from_line(l));
                         self.card_user_actions(
                             ui,
                             &card,
@@ -412,7 +416,7 @@ impl App {
         &self,
         ui: &mut egui::Ui,
         card: &UserCard,
-        last: Option<(String, String)>,
+        last: Option<ReplyTarget>,
         same_channel: bool,
         actions: &mut Vec<LineAction>,
     ) {
@@ -422,13 +426,13 @@ impl App {
             }
             // Sólo se responde en el canal en el que se escribe.
             if same_channel
-                && let Some((id, name)) = last.filter(|(id, _)| !id.is_empty())
+                && let Some(target) = last
                 && ui
                     .button("↩ Responder")
                     .on_hover_text("Responder a su último mensaje")
                     .clicked()
             {
-                actions.push(LineAction::Reply(id, name));
+                actions.push(LineAction::Reply(target));
             }
             let ignored = self.cfg.ignored_users.contains(&card.login);
             let label = if ignored {
