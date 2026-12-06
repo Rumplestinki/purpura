@@ -77,8 +77,9 @@ por canal.
 **Escritorio:**
 
 - **Bandeja del sistema:** al cerrar la ventana Purpura sigue en la bandeja para avisarte de
-  los directos. Si estabas viendo algo, el directo con el sonido sigue en **sólo audio** y los
-  demás del mosaico se detienen; al volver a abrirla, todo vuelve como estaba (en vivo).
+  los directos. Lo que estabas viendo se pausa (los directos se detienen), salvo si lo habías
+  puesto en **sólo audio**: eso sigue sonando. Al volver a abrirla, los directos vuelven en
+  vivo y los vídeos siguen donde estaban.
   Para salir del todo: clic derecho en el icono → Salir.
   Se puede desactivar en Ajustes → Escritorio.
 - **Notificaciones de Windows** a nombre de Purpura, con el avatar del canal; al pulsarla se

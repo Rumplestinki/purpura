@@ -302,7 +302,7 @@ pub struct App {
     pending_click: Option<(u64, Instant)>,
     /// Directo del mosaico que se ve solo, en grande (`None`: el mosaico entero).
     solo: Option<u64>,
-    /// Lo que se detuvo o pasó a sólo audio al cerrar la ventana a la bandeja.
+    /// Lo que se detuvo o se pausó al cerrar la ventana a la bandeja.
     parked: park::Parked,
     last_dblclick: Option<Instant>,
     /// Último clic en un vídeo (directo y momento), para reconocer el doble clic aunque
