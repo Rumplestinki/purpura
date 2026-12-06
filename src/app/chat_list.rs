@@ -480,29 +480,27 @@ impl App {
 /// Franja fina sobre la lista con «Solo menciones» activo: lo recuerda y deja volver a todo
 /// el chat. Devuelve si se ha pulsado «Ver todo».
 pub(super) fn mentions_strip(ui: &mut egui::Ui) -> bool {
-    let mut show_all = false;
-    egui::Frame::new()
+    let text = egui::RichText::new("Mostrando solo tus menciones")
+        .size(12.0)
+        .color(style::TEXT);
+    let see_all = egui::RichText::new("Ver todo").size(12.0);
+    let frame = egui::Frame::new()
         .fill(style::accent_dim())
         .corner_radius(style::R_TAG)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    egui::RichText::new("Mostrando solo tus menciones")
-                        .size(12.0)
-                        .color(style::TEXT),
-                );
-                ui.label(widgets::dim("·").size(12.0));
-                show_all = ui
-                    .link(egui::RichText::new("Ver todo").size(12.0))
-                    .on_hover_text("Volver a ver todo el chat")
-                    .clicked();
-            });
-        });
+        .inner_margin(egui::Margin::symmetric(8, 2));
+    let show_all = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(text);
+            ui.label(widgets::dim("·").size(12.0));
+            let link = ui.link(see_all);
+            link.on_hover_text("Volver a ver todo el chat").clicked()
+        })
+        .inner
+    });
     ui.add_space(2.0);
-    show_all
+    show_all.inner
 }
 
 fn empty_list(ui: &mut egui::Ui, only_mentions: bool) {
