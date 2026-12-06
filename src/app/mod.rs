@@ -23,6 +23,7 @@ mod player_actions;
 mod player_events;
 mod player_view;
 mod power;
+mod quality_menu;
 mod rail;
 mod session;
 mod settings;

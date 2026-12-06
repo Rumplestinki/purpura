@@ -368,9 +368,10 @@ impl App {
             quality,
             want_disk_cache,
         );
-        tile.show_quality = false;
         tile.meta = Meta::default();
-        (tile.id, tile.epoch)
+        let res = (tile.id, tile.epoch);
+        super::quality_menu::close(&self.bridge.ctx, idx);
+        res
     }
 
     fn spawn_source_tasks(&self, launch: SourceLaunch) {

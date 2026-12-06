@@ -5,8 +5,12 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::player_actions::{CACHE_START_MARGIN_SECS, GO_LIVE_MARGIN_SECS};
+use super::quality_menu::{self, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
-use super::{App, Page, layout, modes, mosaic, style, widgets};
+use super::{App, Page, layout, modes, style, widgets};
+
+pub(super) use super::quality_menu::quality_label;
 
 /// Acción diferida: se ejecuta después de dibujar, cuando ya no hay préstamos de la interfaz.
 type Deferred = Box<dyn FnOnce(&mut App)>;
@@ -31,15 +35,155 @@ pub fn speed_label(speed: f64) -> String {
     format!("{}×", text.replace('.', ","))
 }
 
-/// Límites y posición de la línea de tiempo: en directo, el búfer de retroceso.
-fn timeline(p: &Props, live: bool) -> (f64, f64, f64) {
-    if live {
-        match (p.cache, p.time_pos) {
-            (Some((s, e)), Some(x)) => (s, e, x),
-            _ => (0.0, 0.0, 0.0),
+/// Margen en segundos respecto al final del búfer para considerar que el directo va al día.
+///
+/// En directo de baja latencia (`streamlink --twitch-low-latency` + `mpv`), los segmentos HLS
+/// llegan en bloques de ~2 s y `cache_end - time_pos` oscila en diente de sierra entre 0,07 s y
+/// 2,09 s (p50 = 1,08 s, p95 = 2,07 s, máx = 2,09 s medidos en directo real). Sin baja latencia
+/// (180 muestras en directo real), el desfase medido fue min = -1,633 s, p50 = 1,25 s,
+/// p90 = 3,333 s, p95 = 3,633 s y máx = 4,15 s. Un margen de 6 s absorbe ambos regímenes y
+/// ráfagas puntuales, mantiene el tirador fijo al 100 % y coincide con «● EN DIRECTO»; un salto
+/// atrás de 10 s (← / ⏪) lo separa al instante.
+const LIVE_EDGE_MARGIN_SECS: f64 = 6.0;
+
+/// Estado calculado de la barra de tiempo para un fotograma.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Timeline {
+    /// Extremo izquierdo visible de la barra (segundos).
+    lo: f64,
+    /// Extremo derecho visible de la barra (segundos).
+    hi: f64,
+    /// Inicio del tramo realmente disponible en el búfer (en VOD/clips coincide con `lo`).
+    buf_lo: f64,
+    /// Posición real del reproductor (segundos).
+    pos: f64,
+    /// Fracción [0, 1] donde empieza el tramo disponible del búfer (0.0 en VOD/clips).
+    buf_start_frac: f32,
+    /// Fracción [0, 1] del tirador y del tramo reproducido (1.0 en el borde del directo).
+    pos_frac: f32,
+    /// Indica si la reproducción va al día con el borde del directo.
+    at_live: bool,
+    /// `true` en directos; `false` en VOD y clips.
+    live: bool,
+}
+
+/// Acción al pulsar sobre la línea de tiempo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SeekAction {
+    GoLive,
+    Seek(f64),
+}
+
+impl Timeline {
+    fn empty() -> Self {
+        Self {
+            lo: 0.0,
+            hi: 0.0,
+            buf_lo: 0.0,
+            pos: 0.0,
+            buf_start_frac: 0.0,
+            pos_frac: 0.0,
+            at_live: true,
+            live: false,
         }
+    }
+
+    /// Instante correspondiente a una fracción [0, 1] sobre la barra visible.
+    fn time_at(&self, frac: f32) -> f64 {
+        self.lo + f64::from(frac.clamp(0.0, 1.0)) * (self.hi - self.lo)
+    }
+
+    /// Destino de salto al pulsar la barra en `frac`: respeta los márgenes del búfer en directo.
+    fn seek_target(&self, frac: f32) -> f64 {
+        let t = self.time_at(frac);
+        if self.live {
+            let min = (self.buf_lo + CACHE_START_MARGIN_SECS).min(self.hi);
+            let max = (self.hi - GO_LIVE_MARGIN_SECS).max(min);
+            t.clamp(min, max)
+        } else {
+            t.clamp(self.lo, self.hi)
+        }
+    }
+
+    /// Acción exacta al pulsar la barra en `frac`: en el borde del directo vuelve al directo.
+    fn click_action(&self, frac: f32) -> SeekAction {
+        if self.live && self.time_at(frac) >= self.hi - GO_LIVE_MARGIN_SECS {
+            SeekAction::GoLive
+        } else {
+            SeekAction::Seek(self.seek_target(frac))
+        }
+    }
+}
+
+fn compute_live_timeline(p: &Props, rewind_minutes: u32) -> Timeline {
+    let (Some((cache_start, cache_end)), Some(pos)) = (p.cache, p.time_pos) else {
+        return Timeline::empty();
+    };
+    if cache_end <= 0.0 || cache_end < cache_start {
+        return Timeline::empty();
+    }
+    let window = f64::from(rewind_minutes.max(1)) * 60.0;
+    let hi = cache_end;
+    let lo = cache_start.min(hi - window);
+    let span = (hi - lo).max(f64::EPSILON);
+    let buf_lo = cache_start.clamp(lo, hi);
+    let buf_start_frac = ((buf_lo - lo) / span).clamp(0.0, 1.0) as f32;
+    let behind = (hi - pos).max(0.0);
+    let at_live = behind < LIVE_EDGE_MARGIN_SECS;
+    let pos_frac = if at_live {
+        1.0
     } else {
-        (0.0, p.duration.unwrap_or(0.0), p.time_pos.unwrap_or(0.0))
+        (((pos - lo) / span) as f32).clamp(buf_start_frac, 1.0)
+    };
+    Timeline {
+        lo,
+        hi,
+        buf_lo,
+        pos,
+        buf_start_frac,
+        pos_frac,
+        at_live,
+        live: true,
+    }
+}
+
+fn compute_vod_timeline(p: &Props) -> Timeline {
+    let hi = p.duration.unwrap_or(0.0).max(0.0);
+    let pos = p.time_pos.unwrap_or(0.0);
+    let pos_frac = if hi > 0.0 {
+        (pos / hi).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    Timeline {
+        lo: 0.0,
+        hi,
+        buf_lo: 0.0,
+        pos,
+        buf_start_frac: 0.0,
+        pos_frac,
+        at_live: false,
+        live: false,
+    }
+}
+
+/// Límites y posición de la línea de tiempo: en directo, al menos `rewind_minutes` y todo el
+/// búfer accesible cuando supera la ventana; en VOD y clips, de `0` a `duration`.
+fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
+    if live {
+        compute_live_timeline(p, rewind_minutes)
+    } else {
+        compute_vod_timeline(p)
+    }
+}
+
+/// Texto del tooltip al pasar el puntero sobre la línea de tiempo (limitado al tramo saltable).
+fn seek_tooltip(tl: &Timeline, frac: f32) -> String {
+    let t = tl.seek_target(frac);
+    if tl.live {
+        format!("-{}", widgets::clock((tl.hi - t).max(0.0)))
+    } else {
+        widgets::clock(t)
     }
 }
 
@@ -64,10 +208,10 @@ struct Bar {
 }
 
 impl App {
-    pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
-        let Some(t) = self.tiles.get(idx) else { return };
+    fn build_bar(&self, ui: &egui::Ui, idx: usize) -> Option<Bar> {
+        let t = self.tiles.get(idx)?;
         let listening = t.quality == modes::AUDIO_ONLY;
-        let bar = Bar {
+        Some(Bar {
             idx,
             active: matches!(t.status, TileStatus::Playing | TileStatus::Starting),
             props: t.props(),
@@ -86,38 +230,37 @@ impl App {
             theater_button: !self.fullscreen && self.page == Page::Watch,
             theater_on: self.theater_active(),
             listen_button: self.can_listen(idx),
+        })
+    }
+
+    pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let Some(bar) = self.build_bar(ui, idx) else {
+            return;
         };
-        let show_quality = t.show_quality;
-        let qualities = t.qualities.clone();
+        let qualities = self.tiles[idx].qualities.clone();
         // En el mosaico, también la calidad de los demás.
         let others = (self.tiles.len() > 1).then(|| self.cfg.secondary_quality.clone());
         let mut act: Vec<Deferred> = Vec::new();
-
-        let (lo, hi, pos) = if bar.active {
-            timeline(&bar.props, bar.live)
+        let tl = if bar.active {
+            compute_timeline(&bar.props, bar.live, self.cfg.rewind_minutes)
         } else {
-            (0.0, 0.0, 0.0)
+            Timeline::empty()
         };
-        seek_bar(ui, &bar, lo, hi, pos, &mut act);
+        seek_bar(ui, &bar, tl, &mut act);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if show_quality {
-                quality_row(
-                    ui,
-                    idx,
-                    &qualities,
-                    &bar.quality,
-                    others.as_deref(),
-                    &mut act,
-                );
-                return;
-            }
             if bar.active {
-                left_group(ui, &bar, lo, hi, pos, &mut act);
+                left_group(ui, &bar, tl, &mut act);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                right_group(ui, &bar, &mut act);
+                let menu = QualityMenu {
+                    tile_idx: idx,
+                    qualities: &qualities,
+                    current: &bar.quality,
+                    others: others.as_deref(),
+                };
+                right_group(ui, &bar, menu, &mut act);
             });
         });
         for f in act {
@@ -126,7 +269,33 @@ impl App {
     }
 }
 
-fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut Vec<Deferred>) {
+fn paint_seek_track(ui: &egui::Ui, track: egui::Rect, tl: Timeline, live: bool, grow: f32) {
+    let painter = ui.painter();
+    painter.rect_filled(track, 3, style::panel_hi());
+    if tl.hi <= tl.lo {
+        return;
+    }
+    let buf_x = track.left() + track.width() * tl.buf_start_frac;
+    let pos_x = track.left() + track.width() * tl.pos_frac;
+    if live && track.right() > buf_x {
+        let available = egui::Rect::from_min_max(egui::pos2(buf_x, track.top()), track.max);
+        painter.rect_filled(available, 3, style::border_hi());
+    }
+    if pos_x > buf_x {
+        let filled = egui::Rect::from_min_max(
+            egui::pos2(buf_x, track.top()),
+            egui::pos2(pos_x, track.bottom()),
+        );
+        painter.rect_filled(filled, 3, style::accent());
+    }
+    painter.circle_filled(
+        egui::pos2(pos_x, track.center().y),
+        3.0 + 3.5 * grow,
+        Color32::WHITE,
+    );
+}
+
+fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), SEEK_H),
@@ -135,51 +304,90 @@ fn seek_bar(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut 
     let grow = ui.ctx().animate_bool_with_time(
         resp.id.with("grow"),
         resp.hovered() || resp.dragged(),
-        0.1,
+        style::motion(0.1),
     );
-    let painter = ui.painter();
     // Margen para que el tirador no se salga por los lados.
     let track = egui::Rect::from_center_size(
         rect.center(),
         egui::vec2((rect.width() - 14.0).max(8.0), 3.0 + 3.0 * grow),
     );
-    painter.rect_filled(track, 3, style::panel_hi());
-    if hi <= lo {
+    paint_seek_track(ui, track, tl, bar.live, grow);
+    if tl.hi <= tl.lo {
         return;
     }
-    let frac = ((pos - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-    let filled = egui::Rect::from_min_max(
-        track.min,
-        egui::pos2(track.left() + track.width() * frac, track.bottom()),
-    );
-    painter.rect_filled(filled, 3, style::accent());
-    painter.circle_filled(
-        egui::pos2(filled.right(), track.center().y),
-        3.0 + 3.5 * grow,
-        Color32::WHITE,
-    );
-    let at =
-        |x: f32| lo + f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0)) * (hi - lo);
+    let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0);
     if let Some(ptr) = resp.interact_pointer_pos()
         && (resp.clicked() || resp.drag_stopped())
     {
-        let target = at(ptr.x);
-        act.push(Box::new(move |a| a.seek_absolute(idx, target)));
+        match tl.click_action(frac_at(ptr.x)) {
+            SeekAction::GoLive => act.push(Box::new(move |a| a.go_live(idx))),
+            SeekAction::Seek(target) => act.push(Box::new(move |a| a.seek_absolute(idx, target))),
+        }
     }
     if resp.hovered()
         && let Some(ptr) = resp.hover_pos()
     {
-        let t = at(ptr.x);
-        let tip = if bar.live {
-            format!("-{}", widgets::clock((hi - t).max(0.0)))
-        } else {
-            widgets::clock(t)
-        };
-        resp.on_hover_text_at_pointer(tip);
+        resp.on_hover_text_at_pointer(seek_tooltip(&tl, frac_at(ptr.x)));
     }
 }
 
-fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mut Vec<Deferred>) {
+fn draw_volume_controls(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
+    let (idx, p) = (bar.idx, &bar.props);
+    let muted = p.mute || p.volume <= 0.0;
+    if ui
+        .add(widgets::ghost_button(if muted { "🔇" } else { "🔊" }, 15.0))
+        .on_hover_text("Silenciar (M)")
+        .clicked()
+    {
+        act.push(Box::new(move |a| {
+            a.player_key(Some(idx), "m", &a.bridge.ctx.clone())
+        }));
+    }
+    if bar.set.volume_slider {
+        let mut vol = p.volume;
+        let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, layout::VOLUME_W)
+            .on_hover_text(format!("Volumen {vol:.0} %"));
+        if slider.changed() {
+            act.push(Box::new(move |a| a.set_volume(idx, vol)));
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn draw_live_or_clock(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
+    let idx = bar.idx;
+    if !bar.live {
+        ui.label(
+            widgets::dim(format!(
+                "{} / {}",
+                widgets::clock(tl.pos),
+                widgets::clock(tl.hi)
+            ))
+            .size(12.5),
+        );
+        return;
+    }
+    let behind = (tl.hi - tl.pos).max(0.0);
+    let txt = if tl.at_live {
+        RichText::new("● EN DIRECTO").color(style::LIVE)
+    } else {
+        RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
+    };
+    let hint = if tl.at_live {
+        "Estás al día con el directo"
+    } else {
+        "Vas por detrás: pulsa para ir al directo (L)"
+    };
+    if ui
+        .add(egui::Button::new(txt.family(style::bold()).size(12.5)).frame(false))
+        .on_hover_text(hint)
+        .clicked()
+    {
+        act.push(Box::new(move |a| a.go_live(idx)));
+    }
+}
+
+fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
     let (idx, p) = (bar.idx, &bar.props);
     let play = if p.pause { "▶" } else { "⏸" };
     if ui
@@ -202,58 +410,20 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, lo: f64, hi: f64, pos: f64, act: &mu
             }
         }
     }
-    let muted = p.mute || p.volume <= 0.0;
-    if ui
-        .add(widgets::ghost_button(if muted { "🔇" } else { "🔊" }, 15.0))
-        .on_hover_text("Silenciar (M)")
-        .clicked()
-    {
-        act.push(Box::new(move |a| {
-            a.player_key(Some(idx), "m", &a.bridge.ctx.clone())
-        }));
-    }
-    if bar.set.volume_slider {
-        let mut vol = p.volume;
-        let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, layout::VOLUME_W)
-            .on_hover_text(format!("Volumen {vol:.0} %"));
-        if slider.changed() {
-            act.push(Box::new(move |a| a.set_volume(idx, vol)));
-        }
-        ui.add_space(6.0);
-    }
-    if bar.live {
-        let behind = (hi - pos).max(0.0);
-        let at_live = hi <= 0.0 || behind < 6.0;
-        let txt = if at_live {
-            RichText::new("● EN DIRECTO").color(style::LIVE)
-        } else {
-            RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
-        };
-        let hint = if at_live {
-            "Estás al día con el directo"
-        } else {
-            "Vas por detrás: pulsa para ir al directo (L)"
-        };
-        if ui
-            .add(egui::Button::new(txt.family(style::bold()).size(12.5)).frame(false))
-            .on_hover_text(hint)
-            .clicked()
-        {
-            act.push(Box::new(move |a| a.go_live(idx)));
-        }
-    } else {
-        let _ = lo;
-        ui.label(
-            widgets::dim(format!("{} / {}", widgets::clock(pos), widgets::clock(hi))).size(12.5),
-        );
-    }
+    draw_volume_controls(ui, bar, act);
+    draw_live_or_clock(ui, bar, tl, act);
     if p.buffering {
         widgets::loading(ui);
     }
 }
 
-/// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
-fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
+/// Botón de icono que se queda marcado mientras su modo está activo; devuelve si se pulsó.
+fn toggle_icon(ui: &mut egui::Ui, icon: &str, size: f32, on: bool, tip: &str) -> bool {
+    let b = widgets::ghost_button(icon, size).selected(on);
+    ui.add(b).on_hover_text(tip).clicked()
+}
+
+fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
     if ui
         .add(widgets::ghost_button("⛶", 15.0))
@@ -268,8 +438,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
         } else {
             "Modo cine: sólo vídeo y chat (T)"
         };
-        let b = widgets::ghost_button("▭", 16.0).selected(bar.theater_on);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "▭", 16.0, bar.theater_on, tip) {
             act.push(Box::new(|a| a.toggle_theater()));
         }
     }
@@ -281,8 +450,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
         } else {
             "Mostrar chat (H)"
         };
-        let b = widgets::ghost_button("💬", 14.0).selected(bar.chat_shown && bar.chat_fits);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "💬", 14.0, bar.chat_shown && bar.chat_fits, tip) {
             act.push(Box::new(|a| a.toggle_chat()));
         }
     }
@@ -292,8 +460,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
         } else {
             "Sólo audio: escuchar con el chat, gasta menos datos y CPU (A)"
         };
-        let b = widgets::ghost_button("🎧", 14.0).selected(bar.listening);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "🎧", 14.0, bar.listening, tip) {
             act.push(Box::new(move |a| a.toggle_listen(idx)));
         }
     }
@@ -305,6 +472,33 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     {
         act.push(Box::new(|a| a.toggle_pip(&a.bridge.ctx.clone())));
     }
+}
+
+fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Deferred>) {
+    match action {
+        QualityMenuAction::SetPrimary(q) => {
+            act.push(Box::new(move |a| apply_primary_quality(a, idx, &q)));
+        }
+        QualityMenuAction::SetSecondary(q) => {
+            act.push(Box::new(move |a| a.set_secondary_quality(q)));
+        }
+    }
+}
+
+/// Cambia la calidad del reproductor `idx`. Sólo el que tiene el foco (o un vídeo suelto)
+/// cambia también la preferida; otro del mosaico cambia sólo él.
+fn apply_primary_quality(a: &mut App, idx: usize, q: &str) {
+    if idx == a.focused || a.tiles.len() == 1 {
+        a.cfg.preferred_quality = q.to_string();
+        a.mark_dirty();
+    }
+    a.set_quality(idx, q);
+}
+
+/// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
+fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Vec<Deferred>) {
+    let idx = bar.idx;
+    view_mode_buttons(ui, bar, act);
     if !bar.active {
         return;
     }
@@ -335,12 +529,12 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     } else {
         "⚙".to_string()
     };
-    if ui
-        .add(widgets::ghost_button(qtext, 13.0))
-        .on_hover_text(format!("Calidad: {qlabel}"))
-        .clicked()
-    {
-        act.push(Box::new(move |a| a.tiles[idx].show_quality = true));
+    let open = quality_menu::is_open(ui.ctx(), idx);
+    let qbtn = ui
+        .add(widgets::ghost_button(qtext, 13.0).selected(open))
+        .on_hover_text(format!("Calidad: {qlabel}"));
+    if let Some(action) = quality_menu::draw(&qbtn, menu).action {
+        push_quality_action(idx, action, act);
     }
 }
 
@@ -351,66 +545,6 @@ fn group_separator(ui: &mut egui::Ui) {
         rect.y_range(),
         egui::Stroke::new(1.0, style::border_hi()),
     );
-}
-
-pub(super) fn quality_label(q: &str) -> String {
-    match q {
-        "best" => "Auto".into(),
-        modes::AUDIO_ONLY => "Sólo audio".into(),
-        _ => q.split(',').next().unwrap_or("").to_string(),
-    }
-}
-
-/// Fila de calidades del reproductor. En el mosaico (`others`) añade la de los demás.
-fn quality_row(
-    ui: &mut egui::Ui,
-    idx: usize,
-    qualities: &[String],
-    current: &str,
-    others: Option<&str>,
-    act: &mut Vec<Deferred>,
-) {
-    if ui.add(widgets::ghost_button("✕", 13.0)).clicked() {
-        act.push(Box::new(move |a| a.tiles[idx].show_quality = false));
-    }
-    ui.label(widgets::dim("Calidad:"));
-    let mut options = vec!["best".to_string()];
-    options.extend(qualities.iter().cloned());
-    // Con muchas calidades o ventana estrecha, la fila se desplaza en horizontal.
-    egui::ScrollArea::horizontal()
-        .id_salt("quality_options")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for q in options {
-                    let label = match q.as_str() {
-                        "best" => "Auto (mejor)".to_string(),
-                        "audio_only" => "Sólo audio".into(),
-                        _ => q.clone(),
-                    };
-                    if ui.selectable_label(q == current, label).clicked() {
-                        act.push(Box::new(move |a| {
-                            // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
-                            // otro del mosaico cambia sólo él.
-                            if idx == a.focused || a.tiles.len() == 1 {
-                                a.cfg.preferred_quality = q.clone();
-                                a.mark_dirty();
-                            }
-                            a.set_quality(idx, &q);
-                        }));
-                    }
-                }
-                if let Some(others) = others {
-                    group_separator(ui);
-                    ui.label(widgets::dim("Los demás:"))
-                        .on_hover_text("Calidad de los directos pequeños del mosaico");
-                    for q in mosaic::SECONDARY_CHOICES {
-                        if ui.selectable_label(q == others, q).clicked() {
-                            act.push(Box::new(move |a| a.set_secondary_quality(q)));
-                        }
-                    }
-                }
-            });
-        });
 }
 
 #[cfg(test)]
@@ -429,9 +563,197 @@ mod tests {
     }
 
     #[test]
-    fn quality_labels_are_short() {
-        assert_eq!(quality_label("best"), "Auto");
-        assert_eq!(quality_label("audio_only"), "Sólo audio");
-        assert_eq!(quality_label("720p60,720p,best"), "720p60");
+    fn live_timeline_at_edge_snaps_to_one() {
+        let p = Props {
+            cache: Some((100.0, 400.0)),
+            time_pos: Some(398.5),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.pos_frac, 1.0);
+        assert!(tl.at_live);
+        assert_eq!(tl.lo, 100.0);
+        assert_eq!(tl.hi, 400.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+    }
+
+    #[test]
+    fn live_timeline_with_30s_buffer_at_edge_snaps_to_one_and_marks_buffer_start() {
+        let p = Props {
+            cache: Some((0.0, 30.0)),
+            time_pos: Some(28.5),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.pos_frac, 1.0);
+        assert!(tl.at_live);
+        assert_eq!(tl.lo, -270.0);
+        assert_eq!(tl.hi, 30.0);
+        assert!(
+            (tl.buf_start_frac - 0.9).abs() < 1e-5,
+            "got {}",
+            tl.buf_start_frac
+        );
+    }
+
+    #[test]
+    fn live_timeline_rewound_60s_in_300s_window_returns_expected_fraction() {
+        let p_full = Props {
+            cache: Some((100.0, 400.0)),
+            time_pos: Some(340.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p_full, true, 5);
+        assert!(!tl.at_live);
+        assert!((tl.pos_frac - 0.8).abs() < 1e-5, "got {}", tl.pos_frac);
+        assert_eq!(tl.buf_start_frac, 0.0);
+
+        // Con búfer parcial de 120 s dentro de la ventana de 300 s y retroceso de 60 s.
+        let p_partial = Props {
+            cache: Some((0.0, 120.0)),
+            time_pos: Some(60.0),
+            ..Props::default()
+        };
+        let tl_partial = compute_timeline(&p_partial, true, 5);
+        assert!(!tl_partial.at_live);
+        assert!((tl_partial.buf_start_frac - 0.6).abs() < 1e-5);
+        assert!((tl_partial.pos_frac - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_timeline_allows_full_buffer_when_buffer_exceeds_window() {
+        let p = Props {
+            cache: Some((0.0, 480.0)),
+            time_pos: Some(30.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.lo, 0.0);
+        assert_eq!(tl.hi, 480.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+        assert!(!tl.at_live);
+        assert!(
+            (tl.pos_frac - (30.0 / 480.0)).abs() < 1e-5,
+            "got {}",
+            tl.pos_frac
+        );
+        assert!((tl.seek_target(30.0 / 480.0) - 30.0).abs() < 1e-4);
+        // Retroceso de 7:30 en un búfer de 8 min con ventana de 5: el punto, la etiqueta y el
+        // clic en esa zona coinciden (antes el punto se quedaba clavado a la izquierda).
+        assert_eq!(seek_tooltip(&tl, tl.pos_frac), "-07:30");
+        assert!(
+            matches!(tl.click_action(tl.pos_frac), SeekAction::Seek(t) if (t - 30.0).abs() < 1e-3)
+        );
+        assert!(
+            matches!(tl.click_action(0.0), SeekAction::Seek(t) if t == CACHE_START_MARGIN_SECS)
+        );
+
+        let edge = Props {
+            cache: Some((0.0, 480.0)),
+            time_pos: Some(478.5),
+            ..Props::default()
+        };
+        let tl_edge = compute_timeline(&edge, true, 5);
+        assert!(tl_edge.at_live);
+        assert_eq!(tl_edge.pos_frac, 1.0);
+    }
+
+    #[test]
+    fn live_timeline_seek_margins_tooltip_and_edge_cases() {
+        let p = Props {
+            cache: Some((10.0, 40.0)),
+            time_pos: Some(39.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        // Ventana [-260, 40], búfer [10, 40]: márgenes 10.5 ..= 38.5.
+        assert_eq!(tl.seek_target(0.0), 10.5);
+        assert_eq!(tl.seek_target(0.2), 10.5);
+        assert!((tl.seek_target(0.95) - 25.0).abs() < 1e-5);
+        assert_eq!(tl.seek_target(1.0), 38.5);
+        assert_eq!(tl.click_action(0.0), SeekAction::Seek(10.5));
+        assert_eq!(tl.click_action(1.0), SeekAction::GoLive);
+        assert!(matches!(tl.click_action(0.95), SeekAction::Seek(t) if (t - 25.0).abs() < 1e-5));
+
+        // El tooltip limita tiempos fuera del búfer para no mostrar «-05:00» inalcanzables.
+        assert_eq!(seek_tooltip(&tl, 0.0), "-00:29");
+        assert_eq!(seek_tooltip(&tl, 0.95), "-00:15");
+        assert_eq!(seek_tooltip(&tl, 1.0), "-00:01");
+
+        // rewind_minutes en extremos (0 y 60), búfer invertido y pos > hi.
+        let min_win = compute_timeline(
+            &Props {
+                cache: Some((0.0, 30.0)),
+                time_pos: Some(15.0),
+                ..Props::default()
+            },
+            true,
+            0,
+        );
+        assert_eq!(min_win.lo, -30.0);
+
+        let hour_win = compute_timeline(
+            &Props {
+                cache: Some((0.0, 30.0)),
+                time_pos: Some(15.0),
+                ..Props::default()
+            },
+            true,
+            60,
+        );
+        assert_eq!(hour_win.lo, -3570.0);
+
+        let inverted = compute_timeline(
+            &Props {
+                cache: Some((50.0, 40.0)),
+                time_pos: Some(40.0),
+                ..Props::default()
+            },
+            true,
+            5,
+        );
+        assert_eq!(inverted, Timeline::empty());
+
+        let ahead = compute_timeline(
+            &Props {
+                cache: Some((0.0, 400.0)),
+                time_pos: Some(405.0),
+                ..Props::default()
+            },
+            true,
+            5,
+        );
+        assert!(ahead.at_live);
+        assert_eq!(ahead.pos_frac, 1.0);
+    }
+
+    #[test]
+    fn vod_timeline_behavior_is_unchanged() {
+        let p = Props {
+            duration: Some(120.0),
+            time_pos: Some(30.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, false, 5);
+        assert_eq!(tl.lo, 0.0);
+        assert_eq!(tl.hi, 120.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+        assert!((tl.pos_frac - 0.25).abs() < 1e-5);
+        assert!(!tl.at_live);
+        assert!((tl.seek_target(0.5) - 60.0).abs() < 1e-5);
+        assert_eq!(tl.click_action(1.0), SeekAction::Seek(120.0));
+        assert_eq!(seek_tooltip(&tl, 0.5), "01:00");
+    }
+
+    #[test]
+    fn live_timeline_without_cache_or_pos_is_empty() {
+        let p = Props {
+            cache: None,
+            time_pos: Some(10.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert!(tl.hi <= tl.lo);
+        assert!(tl.at_live);
     }
 }

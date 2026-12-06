@@ -10,6 +10,13 @@ use super::tile::{PlayerEv, Source, Tile, TileStatus};
 use super::{App, Event, Page};
 use crate::win;
 
+/// Margen desde el inicio del búfer al saltar en un directo.
+pub(super) const CACHE_START_MARGIN_SECS: f64 = 0.5;
+/// Margen desde el final del búfer para saltos relativos hacia delante.
+pub(super) const CACHE_END_MARGIN_SECS: f64 = 1.0;
+/// Margen desde el final del búfer al volver al directo (`go_live` o clic en el borde).
+pub(super) const GO_LIVE_MARGIN_SECS: f64 = 1.5;
+
 /// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
 /// Windows, para que un doble clic sólo cambie la pantalla completa.
 fn click_delay() -> Duration {
@@ -24,41 +31,7 @@ impl App {
     pub(super) fn video_gesture(&mut self, idx: usize, g: win::VideoMouse, ctx: &egui::Context) {
         use win::VideoMouse;
         match g {
-            VideoMouse::Click => {
-                // Si el primer clic recargó el vídeo (al darle el foco sube de calidad), el
-                // segundo ya no llega como doble clic: se reconoce aquí por el tiempo.
-                let id = self.tiles.get(idx).map(|t| t.id);
-                if let (Some(id), Some((last, at))) = (id, self.last_click)
-                    && id == last
-                    && at.elapsed() <= win::double_click_time()
-                {
-                    return self.video_gesture(idx, VideoMouse::DoubleClick, ctx);
-                }
-                self.last_click = id.map(|id| (id, Instant::now()));
-                if let Some(main) = self.main_hwnd {
-                    win::reclaim_focus(main);
-                }
-                // egui no ve este clic (es de la ventana del vídeo): soltar el foco del cuadro
-                // del chat, para que los atajos vuelvan a funcionar, y cerrar los menús.
-                ctx.memory_mut(|m| {
-                    if let Some(id) = m.focused() {
-                        m.surrender_focus(id);
-                    }
-                });
-                egui::Popup::close_all(ctx);
-                let was_focused = idx == self.focused;
-                self.focus_tile(idx);
-                if self.page != Page::Watch && self.pip.is_none() {
-                    self.navigate(Page::Watch);
-                } else if was_focused && !self.just_double_clicked() {
-                    // Pausa o reanuda, pero no al momento: si llega el segundo clic de un doble
-                    // clic (pantalla completa), no se pausa.
-                    if let Some(t) = self.tiles.get(idx) {
-                        self.pending_click = Some((t.id, Instant::now()));
-                        ctx.request_repaint_after(click_delay());
-                    }
-                }
-            }
+            VideoMouse::Click => self.video_click(idx, ctx),
             VideoMouse::DoubleClick => {
                 self.last_click = None;
                 self.pending_click = None;
@@ -86,6 +59,48 @@ impl App {
             VideoMouse::Wheel(steps) => {
                 let target = if self.audible(idx) { idx } else { self.focused };
                 self.change_volume(target, 5.0 * f64::from(steps));
+            }
+        }
+    }
+
+    fn video_click(&mut self, idx: usize, ctx: &egui::Context) {
+        if let Some(main) = self.main_hwnd {
+            win::reclaim_focus(main);
+        }
+        // egui no ve este clic (es de la ventana del vídeo): soltar el foco del cuadro
+        // del chat, para que los atajos vuelvan a funcionar, y cerrar los menús.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        let had_popup = egui::Popup::is_any_open(ctx);
+        egui::Popup::close_all(ctx);
+        if had_popup {
+            self.last_click = None;
+            self.pending_click = None;
+            return;
+        }
+        // Si el primer clic recargó el vídeo (al darle el foco sube de calidad), el
+        // segundo ya no llega como doble clic: se reconoce aquí por el tiempo.
+        let id = self.tiles.get(idx).map(|t| t.id);
+        if let (Some(id), Some((last, at))) = (id, self.last_click)
+            && id == last
+            && at.elapsed() <= win::double_click_time()
+        {
+            return self.video_gesture(idx, win::VideoMouse::DoubleClick, ctx);
+        }
+        self.last_click = id.map(|id| (id, Instant::now()));
+        let was_focused = idx == self.focused;
+        self.focus_tile(idx);
+        if self.page != Page::Watch && self.pip.is_none() {
+            self.navigate(Page::Watch);
+        } else if was_focused && !self.just_double_clicked() {
+            // Pausa o reanuda, pero no al momento: si llega el segundo clic de un doble
+            // clic (pantalla completa), no se pausa.
+            if let Some(t) = self.tiles.get(idx) {
+                self.pending_click = Some((t.id, Instant::now()));
+                ctx.request_repaint_after(click_delay());
             }
         }
     }
@@ -170,7 +185,9 @@ impl App {
             "a" => return self.toggle_listen(idx),
             "i" => return self.toggle_about(),
             "esc" => {
-                if self.fullscreen {
+                if egui::Popup::is_any_open(ctx) {
+                    egui::Popup::close_all(ctx);
+                } else if self.fullscreen {
                     self.toggle_fullscreen(ctx);
                 } else if self.pip.is_some() {
                     self.toggle_pip(ctx);
@@ -207,7 +224,8 @@ impl App {
                 .cache
                 .filter(|_| matches!(t.source, Some(Source::Live { .. })))
             {
-                target = target.clamp(s + 0.5, (e - 1.0).max(s + 0.5));
+                let min = s + CACHE_START_MARGIN_SECS;
+                target = target.clamp(min, (e - CACHE_END_MARGIN_SECS).max(min));
             }
             m.command(json!(["seek", target, "absolute"]));
         }
@@ -221,8 +239,12 @@ impl App {
 
     pub fn go_live(&mut self, idx: usize) {
         let Some(t) = self.tiles.get(idx) else { return };
-        if let (Some(m), Some((_, end))) = (t.mpv(), t.props().cache) {
-            m.command(json!(["seek", (end - 1.5).max(0.0), "absolute"]));
+        if let (Some(m), Some((start, end))) = (t.mpv(), t.props().cache) {
+            m.command(json!([
+                "seek",
+                (end - GO_LIVE_MARGIN_SECS).max(start),
+                "absolute"
+            ]));
             m.set("pause", false);
         }
     }
@@ -327,5 +349,35 @@ impl App {
             self.place(self.focused, rect, ppp);
         }
         self.end_placement();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+
+    use crate::app::chat_pause::test_support::test_app;
+    use crate::app::tile::tests::new_for_test as test_live_tile;
+    use crate::win::VideoMouse;
+
+    #[test]
+    fn clicking_video_with_open_menu_closes_menu_without_toggling_pause() {
+        let mut app = test_app();
+        let ctx = app.bridge.ctx.clone();
+        app.tiles.push(test_live_tile(1, "ibai"));
+        let popup_id = egui::Id::unique(("menu_calidad", 0usize));
+        egui::Popup::open_id(&ctx, popup_id);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        app.video_gesture(0, VideoMouse::Click, &ctx);
+
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "el clic debe cerrar el menú"
+        );
+        assert!(
+            app.pending_click.is_none(),
+            "con el menú abierto, el clic sobre el vídeo no debe programar pausa/reanudación"
+        );
     }
 }
