@@ -30,6 +30,7 @@ mod rail;
 mod reply;
 mod session;
 mod settings;
+mod settings_about;
 mod settings_lists;
 mod shell;
 mod sidebar;
