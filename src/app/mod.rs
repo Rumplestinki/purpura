@@ -23,6 +23,7 @@ mod player_actions;
 mod player_events;
 mod player_view;
 mod power;
+mod quality_menu;
 mod rail;
 mod session;
 mod settings;
@@ -761,8 +762,134 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
-    use super::user_resized;
+    use super::*;
     use eframe::egui;
+
+    pub(super) fn test_app(ctx: &egui::Context) -> App {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime de prueba");
+        let rt = runtime.handle().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bridge = Bridge {
+            rt: rt.clone(),
+            tx,
+            ctx: ctx.clone(),
+        };
+        let http = crate::http_client();
+        let store = SessionStore::default();
+        let helix = Helix::new(http.clone(), store.clone());
+        let (chat_tx, _chat_rx) = tokio::sync::mpsc::unbounded_channel();
+        let images = ImageCache::new(http.clone(), rt, ctx.clone());
+        App {
+            cfg: Config::default(),
+            cfg_dirty: false,
+            last_save: Instant::now(),
+            runtime: Some(runtime),
+            bridge,
+            rx,
+            http,
+            store,
+            helix,
+            session_seen: 0,
+            session_epoch: 0,
+            session_checked: true,
+            chat_tx,
+            images,
+            main_hwnd: None,
+            tools: Tools {
+                streamlink: None,
+                mpv: None,
+                input_conf: None,
+                mpv_media_controls: None,
+            },
+            page: Page::Watch,
+            page_epoch: 0,
+            back_stack: Vec::new(),
+            explore_tab: ExploreTab::Categories,
+            followed_live: Vec::new(),
+            followed_live_ver: 0,
+            followed: Vec::new(),
+            followed_ver: 0,
+            offline_count_cache: sidebar::OfflineCountCache::default(),
+            avatars: HashMap::new(),
+            avatars_cache: feeds::CacheTracker::default(),
+            layout: layout::Layout::compute(
+                1280.0,
+                760.0,
+                layout::Prefs {
+                    sidebar_width: 240.0,
+                    sidebar_collapsed: false,
+                    chat_wanted: false,
+                    chat_width: 340.0,
+                    theater: false,
+                },
+            ),
+            followed_polled: None,
+            followed_channels_polled: None,
+            alert_state: alerts::AlertState::new(),
+            followed_error: None,
+            top_games: Loadable::Idle,
+            streams: HashMap::new(),
+            streams_cache: feeds::CacheTracker::default(),
+            search: (String::new(), Loadable::Idle),
+            channel_pages: HashMap::new(),
+            channel_pages_cache: feeds::CacheTracker::default(),
+            about: HashMap::new(),
+            about_cache: feeds::CacheTracker::default(),
+            stream_info: HashMap::new(),
+            stream_info_polled: None,
+            login_state: LoginState::Idle,
+            login_attempt: 0,
+            client_id_input: String::new(),
+            chats: HashMap::new(),
+            global_emotes: EmoteMap::new(),
+            global_emotes_ver: 0,
+            recent_emotes_ver: 0,
+            hidden_words_cache: chat_list::NormalizedWords::default(),
+            combined_chat_cache: chat_list::CombinedLinesCache::default(),
+            global_badges: BadgeMap::new(),
+            channel_badges: HashMap::new(),
+            channel_badges_cache: feeds::CacheTracker::default(),
+            tiles: Vec::new(),
+            focused: 0,
+            next_tile_id: 1,
+            fullscreen: false,
+            pip: None,
+            power: power::PowerState::default(),
+            last_reminder_check: None,
+            desktop_ready: false,
+            tray: None,
+            media: None,
+            hidden: false,
+            system_animations: false,
+            quitting: false,
+            pending_show: false,
+            pending_quit: false,
+            pending_media: Vec::new(),
+            pending_click: None,
+            solo: None,
+            parked: park::Parked::default(),
+            last_dblclick: None,
+            last_click: None,
+            role_focus: None,
+            chat_window: false,
+            chat_window_framed: false,
+            open_input: String::new(),
+            search_input: String::new(),
+            notices: VecDeque::new(),
+            pending_channel: None,
+            pending_channel_since: None,
+            mini_rect: None,
+            sidebar_gen: 0,
+            sidebar_drag_from: None,
+        }
+    }
+
+    pub(super) fn test_live_tile(id: u64, login: &str) -> Tile {
+        tile::tests::new_for_test(id, login)
+    }
 
     pub(super) fn run_ui_once(
         ctx: &egui::Context,

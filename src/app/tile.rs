@@ -157,7 +157,6 @@ pub struct Tile {
     pub(super) placed: bool,
     pub meta: Meta,
     pub(super) last_vod_save: Instant,
-    pub show_quality: bool,
     /// Calidad a la que volver al salir del modo escucha.
     pub listen_prev: Option<String>,
     /// Calidad a la que volver al enchufar el equipo (se bajó por ir con batería).
@@ -201,7 +200,6 @@ impl Tile {
             placed: false,
             meta: Meta::default(),
             last_vod_save: Instant::now(),
-            show_quality: false,
             listen_prev: None,
             extra_audio: false,
             cut: (0, 0, Vec::new()),
@@ -329,10 +327,39 @@ pub(super) fn tile_uses_disk_cache(idx: usize, focused: usize, total: usize) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
+
+    pub(in crate::app) fn new_for_test(id: u64, login: &str) -> Tile {
+        Tile {
+            id,
+            host: 0,
+            mpv: None,
+            props: Arc::new(Mutex::new(Props::default())),
+            source: Some(Source::Live {
+                login: login.into(),
+            }),
+            epoch: 1,
+            status: TileStatus::Playing,
+            qualities: vec!["1080p60".into(), "720p60".into(), "audio_only".into()],
+            quality: "best".into(),
+            server: None,
+            last_rect: None,
+            hidden: false,
+            placed: false,
+            meta: Meta::default(),
+            last_vod_save: Instant::now(),
+            listen_prev: None,
+            battery_prev: None,
+            speed: 1.0,
+            extra_audio: false,
+            cut: (0, 0, Vec::new()),
+            log_slot: 0,
+            disk_cache: true,
+        }
+    }
 
     #[test]
     fn parses_channel_inputs() {

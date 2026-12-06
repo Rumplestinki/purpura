@@ -505,4 +505,122 @@ mod tests {
             NoticeRepaint::Never
         );
     }
+
+    #[test]
+    fn esc_closes_open_popup_without_exiting_modes() {
+        use crate::app::tests::{test_app, test_live_tile};
+
+        let esc_input = |time: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 600.0),
+            )),
+            time: Some(time),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1. Pantalla completa: Esc cierra el menú y mantiene fullscreen.
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            app.tiles.push(test_live_tile(1, "ibai"));
+            app.fullscreen = true;
+            let popup_id = egui::Id::unique(("menu_calidad", 0usize));
+            egui::Popup::open_id(&ctx, popup_id);
+            let mut out = ctx.run_ui(esc_input(0.1), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+            assert!(
+                !egui::Popup::is_id_open(&ctx, popup_id),
+                "Esc debe cerrar el menú"
+            );
+            assert!(
+                app.fullscreen,
+                "Esc con el menú abierto no debe salir de pantalla completa"
+            );
+
+            let mut out2 = ctx.run_ui(esc_input(0.2), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                app.draw(ui);
+            });
+            out2.textures_delta.clear();
+            assert!(
+                !app.fullscreen,
+                "un segundo Esc sin menú sí debe salir de pantalla completa"
+            );
+        }
+
+        // 2. Modo cine: Esc cierra el menú y mantiene modo cine.
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            app.tiles.push(test_live_tile(1, "ibai"));
+            app.cfg.theater = true;
+            let popup_id = egui::Id::unique(("menu_calidad", 0usize));
+            egui::Popup::open_id(&ctx, popup_id);
+            let mut out = ctx.run_ui(esc_input(0.1), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+            assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+            assert!(
+                app.theater_active(),
+                "Esc con el menú abierto no debe salir del modo cine"
+            );
+        }
+
+        // 3. Directo en grande del mosaico (solo): Esc cierra el menú y mantiene el foco en solo.
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            app.tiles.push(test_live_tile(1, "ibai"));
+            app.tiles.push(test_live_tile(2, "auron"));
+            app.solo = Some(1);
+            let popup_id = egui::Id::unique(("menu_calidad", 0usize));
+            egui::Popup::open_id(&ctx, popup_id);
+            let mut out = ctx.run_ui(esc_input(0.1), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+            assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+            assert!(
+                app.solo_idx().is_some(),
+                "Esc con el menú abierto no debe salir del directo en grande"
+            );
+        }
+
+        // 4. PiP: Esc cierra cualquier menú abierto sin salir de PiP.
+        {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            app.tiles.push(test_live_tile(1, "ibai"));
+            app.pip = Some(SavedWindow {
+                pos: egui::pos2(0.0, 0.0),
+                size: egui::vec2(480.0, 298.0),
+            });
+            let popup_id = egui::Id::unique(("menu_calidad", 0usize));
+            egui::Popup::open_id(&ctx, popup_id);
+            let mut out = ctx.run_ui(esc_input(0.1), |ui| {
+                app.handle_shortcuts(ui.ctx());
+                app.draw(ui);
+            });
+            out.textures_delta.clear();
+            assert!(!egui::Popup::is_id_open(&ctx, popup_id));
+            assert!(
+                app.pip.is_some(),
+                "Esc con un menú abierto no debe salir de PiP"
+            );
+        }
+    }
 }

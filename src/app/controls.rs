@@ -5,20 +5,18 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::player_actions::{CACHE_START_MARGIN_SECS, GO_LIVE_MARGIN_SECS};
+use super::quality_menu::{self, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
-use super::{App, Page, layout, modes, mosaic, style, widgets};
+use super::{App, Page, layout, modes, style, widgets};
+
+pub(super) use super::quality_menu::quality_label;
 
 /// Acción diferida: se ejecuta después de dibujar, cuando ya no hay préstamos de la interfaz.
 type Deferred = Box<dyn FnOnce(&mut App)>;
 
 /// Alto de la franja de la línea de tiempo.
 const SEEK_H: f32 = 12.0;
-/// Duración de la animación de apertura del menú vertical de calidad (120 ms).
-const QUALITY_MENU_ANIM_SECS: f32 = 0.12;
-/// Ancho del contenido del menú vertical de calidad (puntos).
-const QUALITY_MENU_W: f32 = 220.0;
-/// Alto máximo de la lista desplazable del menú de calidad (puntos).
-const QUALITY_MENU_MAX_H: f32 = 300.0;
 /// Velocidades de los vídeos y clips (se recorren con cada clic).
 pub const SPEEDS: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -41,9 +39,11 @@ pub fn speed_label(speed: f64) -> String {
 ///
 /// En directo de baja latencia (`streamlink --twitch-low-latency` + `mpv`), los segmentos HLS
 /// llegan en bloques de ~2 s y `cache_end - time_pos` oscila en diente de sierra entre 0,07 s y
-/// 2,09 s (p50 = 1,08 s, p95 = 2,07 s, máx = 2,09 s medidos en directo real). Un margen de 6 s
-/// absorbe ese desfase y ráfagas puntuales sin baja latencia, mantiene el tirador fijo al 100 %
-/// y coincide con el indicador «● EN DIRECTO»; un salto atrás de 10 s (← / ⏪) lo separa al instante.
+/// 2,09 s (p50 = 1,08 s, p95 = 2,07 s, máx = 2,09 s medidos en directo real). Sin baja latencia
+/// (180 muestras en directo real), el desfase medido fue min = -1,633 s, p50 = 1,25 s,
+/// p90 = 3,333 s, p95 = 3,633 s y máx = 4,15 s. Un margen de 6 s absorbe ambos regímenes y
+/// ráfagas puntuales, mantiene el tirador fijo al 100 % y coincide con «● EN DIRECTO»; un salto
+/// atrás de 10 s (← / ⏪) lo separa al instante.
 const LIVE_EDGE_MARGIN_SECS: f64 = 6.0;
 
 /// Estado calculado de la barra de tiempo para un fotograma.
@@ -63,6 +63,15 @@ struct Timeline {
     pos_frac: f32,
     /// Indica si la reproducción va al día con el borde del directo.
     at_live: bool,
+    /// `true` en directos; `false` en VOD y clips.
+    live: bool,
+}
+
+/// Acción al pulsar sobre la línea de tiempo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SeekAction {
+    GoLive,
+    Seek(f64),
 }
 
 impl Timeline {
@@ -75,68 +84,106 @@ impl Timeline {
             buf_start_frac: 0.0,
             pos_frac: 0.0,
             at_live: true,
+            live: false,
         }
     }
 
-    /// Instante correspondiente a una fracción [0, 1] sobre la barra visible (para tooltip).
+    /// Instante correspondiente a una fracción [0, 1] sobre la barra visible.
     fn time_at(&self, frac: f32) -> f64 {
         self.lo + f64::from(frac.clamp(0.0, 1.0)) * (self.hi - self.lo)
     }
 
-    /// Destino de salto al pulsar la barra en `frac`: en directo se limita al inicio del búfer.
+    /// Destino de salto al pulsar la barra en `frac`: respeta los márgenes del búfer en directo.
     fn seek_target(&self, frac: f32) -> f64 {
-        self.time_at(frac).clamp(self.buf_lo, self.hi)
+        let t = self.time_at(frac);
+        if self.live {
+            let min = (self.buf_lo + CACHE_START_MARGIN_SECS).min(self.hi);
+            let max = (self.hi - GO_LIVE_MARGIN_SECS).max(min);
+            t.clamp(min, max)
+        } else {
+            t.clamp(self.lo, self.hi)
+        }
+    }
+
+    /// Acción exacta al pulsar la barra en `frac`: en el borde del directo vuelve al directo.
+    fn click_action(&self, frac: f32) -> SeekAction {
+        if self.live && self.time_at(frac) >= self.hi - GO_LIVE_MARGIN_SECS {
+            SeekAction::GoLive
+        } else {
+            SeekAction::Seek(self.seek_target(frac))
+        }
     }
 }
 
-/// Límites y posición de la línea de tiempo: en directo, ventana fija de `rewind_minutes`
-/// anclada al final del búfer; en VOD y clips, de `0` a `duration`.
+fn compute_live_timeline(p: &Props, rewind_minutes: u32) -> Timeline {
+    let (Some((cache_start, cache_end)), Some(pos)) = (p.cache, p.time_pos) else {
+        return Timeline::empty();
+    };
+    if cache_end <= 0.0 || cache_end < cache_start {
+        return Timeline::empty();
+    }
+    let window = f64::from(rewind_minutes.max(1)) * 60.0;
+    let hi = cache_end;
+    let lo = cache_start.min(hi - window);
+    let span = (hi - lo).max(f64::EPSILON);
+    let buf_lo = cache_start.clamp(lo, hi);
+    let buf_start_frac = ((buf_lo - lo) / span).clamp(0.0, 1.0) as f32;
+    let behind = (hi - pos).max(0.0);
+    let at_live = behind < LIVE_EDGE_MARGIN_SECS;
+    let pos_frac = if at_live {
+        1.0
+    } else {
+        (((pos - lo) / span) as f32).clamp(buf_start_frac, 1.0)
+    };
+    Timeline {
+        lo,
+        hi,
+        buf_lo,
+        pos,
+        buf_start_frac,
+        pos_frac,
+        at_live,
+        live: true,
+    }
+}
+
+fn compute_vod_timeline(p: &Props) -> Timeline {
+    let hi = p.duration.unwrap_or(0.0).max(0.0);
+    let pos = p.time_pos.unwrap_or(0.0);
+    let pos_frac = if hi > 0.0 {
+        (pos / hi).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    Timeline {
+        lo: 0.0,
+        hi,
+        buf_lo: 0.0,
+        pos,
+        buf_start_frac: 0.0,
+        pos_frac,
+        at_live: false,
+        live: false,
+    }
+}
+
+/// Límites y posición de la línea de tiempo: en directo, al menos `rewind_minutes` y todo el
+/// búfer accesible cuando supera la ventana; en VOD y clips, de `0` a `duration`.
 fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
     if live {
-        let (Some((cache_start, cache_end)), Some(pos)) = (p.cache, p.time_pos) else {
-            return Timeline::empty();
-        };
-        if cache_end <= 0.0 || cache_end < cache_start {
-            return Timeline::empty();
-        }
-        let window = f64::from(rewind_minutes.max(1)) * 60.0;
-        let hi = cache_end;
-        let lo = hi - window;
-        let buf_lo = cache_start.clamp(lo, hi);
-        let buf_start_frac = ((buf_lo - lo) / window).clamp(0.0, 1.0) as f32;
-        let behind = (hi - pos).max(0.0);
-        let at_live = behind < LIVE_EDGE_MARGIN_SECS;
-        let pos_frac = if at_live {
-            1.0
-        } else {
-            (((pos - lo) / window) as f32).clamp(buf_start_frac, 1.0)
-        };
-        Timeline {
-            lo,
-            hi,
-            buf_lo,
-            pos,
-            buf_start_frac,
-            pos_frac,
-            at_live,
-        }
+        compute_live_timeline(p, rewind_minutes)
     } else {
-        let hi = p.duration.unwrap_or(0.0).max(0.0);
-        let pos = p.time_pos.unwrap_or(0.0);
-        let pos_frac = if hi > 0.0 {
-            (pos / hi).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        Timeline {
-            lo: 0.0,
-            hi,
-            buf_lo: 0.0,
-            pos,
-            buf_start_frac: 0.0,
-            pos_frac,
-            at_live: false,
-        }
+        compute_vod_timeline(p)
+    }
+}
+
+/// Texto del tooltip al pasar el puntero sobre la línea de tiempo (limitado al tramo saltable).
+fn seek_tooltip(tl: &Timeline, frac: f32) -> String {
+    let t = tl.seek_target(frac);
+    if tl.live {
+        format!("-{}", widgets::clock((tl.hi - t).max(0.0)))
+    } else {
+        widgets::clock(t)
     }
 }
 
@@ -161,10 +208,10 @@ struct Bar {
 }
 
 impl App {
-    pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
-        let Some(t) = self.tiles.get(idx) else { return };
+    fn build_bar(&self, ui: &egui::Ui, idx: usize) -> Option<Bar> {
+        let t = self.tiles.get(idx)?;
         let listening = t.quality == modes::AUDIO_ONLY;
-        let bar = Bar {
+        Some(Bar {
             idx,
             active: matches!(t.status, TileStatus::Playing | TileStatus::Starting),
             props: t.props(),
@@ -183,13 +230,17 @@ impl App {
             theater_button: !self.fullscreen && self.page == Page::Watch,
             theater_on: self.theater_active(),
             listen_button: self.can_listen(idx),
+        })
+    }
+
+    pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let Some(bar) = self.build_bar(ui, idx) else {
+            return;
         };
-        let show_quality = t.show_quality;
-        let qualities = t.qualities.clone();
+        let qualities = self.tiles[idx].qualities.clone();
         // En el mosaico, también la calidad de los demás.
         let others = (self.tiles.len() > 1).then(|| self.cfg.secondary_quality.clone());
         let mut act: Vec<Deferred> = Vec::new();
-
         let tl = if bar.active {
             compute_timeline(&bar.props, bar.live, self.cfg.rewind_minutes)
         } else {
@@ -203,10 +254,11 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let menu = QualityMenuData {
+                let menu = QualityMenu {
+                    tile_idx: idx,
                     qualities: &qualities,
+                    current: &bar.quality,
                     others: others.as_deref(),
-                    open: show_quality,
                 };
                 right_group(ui, &bar, menu, &mut act);
             });
@@ -217,30 +269,15 @@ impl App {
     }
 }
 
-fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
-    let idx = bar.idx;
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), SEEK_H),
-        Sense::click_and_drag(),
-    );
-    let grow = ui.ctx().animate_bool_with_time(
-        resp.id.with("grow"),
-        resp.hovered() || resp.dragged(),
-        style::motion(0.1),
-    );
+fn paint_seek_track(ui: &egui::Ui, track: egui::Rect, tl: Timeline, live: bool, grow: f32) {
     let painter = ui.painter();
-    // Margen para que el tirador no se salga por los lados.
-    let track = egui::Rect::from_center_size(
-        rect.center(),
-        egui::vec2((rect.width() - 14.0).max(8.0), 3.0 + 3.0 * grow),
-    );
     painter.rect_filled(track, 3, style::panel_hi());
     if tl.hi <= tl.lo {
         return;
     }
     let buf_x = track.left() + track.width() * tl.buf_start_frac;
     let pos_x = track.left() + track.width() * tl.pos_frac;
-    if bar.live && track.right() > buf_x {
+    if live && track.right() > buf_x {
         let available = egui::Rect::from_min_max(egui::pos2(buf_x, track.top()), track.max);
         painter.rect_filled(available, 3, style::border_hi());
     }
@@ -256,23 +293,97 @@ fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>)
         3.0 + 3.5 * grow,
         Color32::WHITE,
     );
+}
+
+fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
+    let idx = bar.idx;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), SEEK_H),
+        Sense::click_and_drag(),
+    );
+    let grow = ui.ctx().animate_bool_with_time(
+        resp.id.with("grow"),
+        resp.hovered() || resp.dragged(),
+        style::motion(0.1),
+    );
+    // Margen para que el tirador no se salga por los lados.
+    let track = egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2((rect.width() - 14.0).max(8.0), 3.0 + 3.0 * grow),
+    );
+    paint_seek_track(ui, track, tl, bar.live, grow);
+    if tl.hi <= tl.lo {
+        return;
+    }
     let frac_at = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0);
     if let Some(ptr) = resp.interact_pointer_pos()
         && (resp.clicked() || resp.drag_stopped())
     {
-        let target = tl.seek_target(frac_at(ptr.x));
-        act.push(Box::new(move |a| a.seek_absolute(idx, target)));
+        match tl.click_action(frac_at(ptr.x)) {
+            SeekAction::GoLive => act.push(Box::new(move |a| a.go_live(idx))),
+            SeekAction::Seek(target) => act.push(Box::new(move |a| a.seek_absolute(idx, target))),
+        }
     }
     if resp.hovered()
         && let Some(ptr) = resp.hover_pos()
     {
-        let t = tl.time_at(frac_at(ptr.x));
-        let tip = if bar.live {
-            format!("-{}", widgets::clock((tl.hi - t).max(0.0)))
-        } else {
-            widgets::clock(t)
-        };
-        resp.on_hover_text_at_pointer(tip);
+        resp.on_hover_text_at_pointer(seek_tooltip(&tl, frac_at(ptr.x)));
+    }
+}
+
+fn draw_volume_controls(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
+    let (idx, p) = (bar.idx, &bar.props);
+    let muted = p.mute || p.volume <= 0.0;
+    if ui
+        .add(widgets::ghost_button(if muted { "🔇" } else { "🔊" }, 15.0))
+        .on_hover_text("Silenciar (M)")
+        .clicked()
+    {
+        act.push(Box::new(move |a| {
+            a.player_key(Some(idx), "m", &a.bridge.ctx.clone())
+        }));
+    }
+    if bar.set.volume_slider {
+        let mut vol = p.volume;
+        let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, layout::VOLUME_W)
+            .on_hover_text(format!("Volumen {vol:.0} %"));
+        if slider.changed() {
+            act.push(Box::new(move |a| a.set_volume(idx, vol)));
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn draw_live_or_clock(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
+    let idx = bar.idx;
+    if !bar.live {
+        ui.label(
+            widgets::dim(format!(
+                "{} / {}",
+                widgets::clock(tl.pos),
+                widgets::clock(tl.hi)
+            ))
+            .size(12.5),
+        );
+        return;
+    }
+    let behind = (tl.hi - tl.pos).max(0.0);
+    let txt = if tl.at_live {
+        RichText::new("● EN DIRECTO").color(style::LIVE)
+    } else {
+        RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
+    };
+    let hint = if tl.at_live {
+        "Estás al día con el directo"
+    } else {
+        "Vas por detrás: pulsa para ir al directo (L)"
+    };
+    if ui
+        .add(egui::Button::new(txt.family(style::bold()).size(12.5)).frame(false))
+        .on_hover_text(hint)
+        .clicked()
+    {
+        act.push(Box::new(move |a| a.go_live(idx)));
     }
 }
 
@@ -299,68 +410,20 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred
             }
         }
     }
-    let muted = p.mute || p.volume <= 0.0;
-    if ui
-        .add(widgets::ghost_button(if muted { "🔇" } else { "🔊" }, 15.0))
-        .on_hover_text("Silenciar (M)")
-        .clicked()
-    {
-        act.push(Box::new(move |a| {
-            a.player_key(Some(idx), "m", &a.bridge.ctx.clone())
-        }));
-    }
-    if bar.set.volume_slider {
-        let mut vol = p.volume;
-        let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, layout::VOLUME_W)
-            .on_hover_text(format!("Volumen {vol:.0} %"));
-        if slider.changed() {
-            act.push(Box::new(move |a| a.set_volume(idx, vol)));
-        }
-        ui.add_space(6.0);
-    }
-    if bar.live {
-        let behind = (tl.hi - tl.pos).max(0.0);
-        let txt = if tl.at_live {
-            RichText::new("● EN DIRECTO").color(style::LIVE)
-        } else {
-            RichText::new(format!("-{}", widgets::clock(behind))).color(style::WARN)
-        };
-        let hint = if tl.at_live {
-            "Estás al día con el directo"
-        } else {
-            "Vas por detrás: pulsa para ir al directo (L)"
-        };
-        if ui
-            .add(egui::Button::new(txt.family(style::bold()).size(12.5)).frame(false))
-            .on_hover_text(hint)
-            .clicked()
-        {
-            act.push(Box::new(move |a| a.go_live(idx)));
-        }
-    } else {
-        ui.label(
-            widgets::dim(format!(
-                "{} / {}",
-                widgets::clock(tl.pos),
-                widgets::clock(tl.hi)
-            ))
-            .size(12.5),
-        );
-    }
+    draw_volume_controls(ui, bar, act);
+    draw_live_or_clock(ui, bar, tl, act);
     if p.buffering {
         widgets::loading(ui);
     }
 }
 
-/// Datos de sólo lectura para el menú vertical de calidad.
-struct QualityMenuData<'a> {
-    qualities: &'a [String],
-    others: Option<&'a str>,
-    open: bool,
+/// Botón de icono que se queda marcado mientras su modo está activo; devuelve si se pulsó.
+fn toggle_icon(ui: &mut egui::Ui, icon: &str, size: f32, on: bool, tip: &str) -> bool {
+    let b = widgets::ghost_button(icon, size).selected(on);
+    ui.add(b).on_hover_text(tip).clicked()
 }
 
-/// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
-fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mut Vec<Deferred>) {
+fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
     if ui
         .add(widgets::ghost_button("⛶", 15.0))
@@ -375,8 +438,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
         } else {
             "Modo cine: sólo vídeo y chat (T)"
         };
-        let b = widgets::ghost_button("▭", 16.0).selected(bar.theater_on);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "▭", 16.0, bar.theater_on, tip) {
             act.push(Box::new(|a| a.toggle_theater()));
         }
     }
@@ -388,8 +450,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
         } else {
             "Mostrar chat (H)"
         };
-        let b = widgets::ghost_button("💬", 14.0).selected(bar.chat_shown && bar.chat_fits);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "💬", 14.0, bar.chat_shown && bar.chat_fits, tip) {
             act.push(Box::new(|a| a.toggle_chat()));
         }
     }
@@ -399,8 +460,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
         } else {
             "Sólo audio: escuchar con el chat, gasta menos datos y CPU (A)"
         };
-        let b = widgets::ghost_button("🎧", 14.0).selected(bar.listening);
-        if ui.add(b).on_hover_text(tip).clicked() {
+        if toggle_icon(ui, "🎧", 14.0, bar.listening, tip) {
             act.push(Box::new(move |a| a.toggle_listen(idx)));
         }
     }
@@ -412,6 +472,31 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
     {
         act.push(Box::new(|a| a.toggle_pip(&a.bridge.ctx.clone())));
     }
+}
+
+fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Deferred>) {
+    match action {
+        QualityMenuAction::SetPrimary(q) => {
+            act.push(Box::new(move |a| {
+                // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
+                // otro del mosaico cambia sólo él.
+                if idx == a.focused || a.tiles.len() == 1 {
+                    a.cfg.preferred_quality = q.clone();
+                    a.mark_dirty();
+                }
+                a.set_quality(idx, &q);
+            }));
+        }
+        QualityMenuAction::SetSecondary(q) => {
+            act.push(Box::new(move |a| a.set_secondary_quality(q)));
+        }
+    }
+}
+
+/// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
+fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Vec<Deferred>) {
+    let idx = bar.idx;
+    view_mode_buttons(ui, bar, act);
     if !bar.active {
         return;
     }
@@ -442,41 +527,12 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenuData<'_>, act: &mu
     } else {
         "⚙".to_string()
     };
+    let open = quality_menu::is_open(ui.ctx(), idx);
     let qbtn = ui
-        .add(widgets::ghost_button(qtext, 13.0).selected(menu.open))
+        .add(widgets::ghost_button(qtext, 13.0).selected(open))
         .on_hover_text(format!("Calidad: {qlabel}"));
-    let (now_open, menu_action, _) = draw_quality_menu(
-        &qbtn,
-        menu.qualities,
-        &bar.quality,
-        menu.others,
-        menu.open,
-        style::motion_enabled(),
-    );
-    if now_open != menu.open {
-        act.push(Box::new(move |a| {
-            if let Some(t) = a.tiles.get_mut(idx) {
-                t.show_quality = now_open;
-            }
-        }));
-    }
-    if let Some(action) = menu_action {
-        match action {
-            QualityMenuAction::SetPrimary(q) => {
-                act.push(Box::new(move |a| {
-                    // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
-                    // otro del mosaico cambia sólo él.
-                    if idx == a.focused || a.tiles.len() == 1 {
-                        a.cfg.preferred_quality = q.clone();
-                        a.mark_dirty();
-                    }
-                    a.set_quality(idx, &q);
-                }));
-            }
-            QualityMenuAction::SetSecondary(q) => {
-                act.push(Box::new(move |a| a.set_secondary_quality(q)));
-            }
-        }
+    if let Some(action) = quality_menu::draw(&qbtn, menu).action {
+        push_quality_action(idx, action, act);
     }
 }
 
@@ -487,196 +543,6 @@ fn group_separator(ui: &mut egui::Ui) {
         rect.y_range(),
         egui::Stroke::new(1.0, style::border_hi()),
     );
-}
-
-pub(super) fn quality_label(q: &str) -> String {
-    match q {
-        "best" => "Auto".into(),
-        modes::AUDIO_ONLY => "Sólo audio".into(),
-        _ => q.split(',').next().unwrap_or("").to_string(),
-    }
-}
-
-/// Etiqueta de una calidad dentro del menú vertical desplegable.
-fn quality_option_label(q: &str) -> String {
-    match q {
-        "best" => "Automática (mejor)".into(),
-        modes::AUDIO_ONLY => "Sólo audio".into(),
-        _ => q.to_string(),
-    }
-}
-
-/// Lista de opciones del menú de calidad: «best» primero seguida de las disponibles.
-fn quality_options(qualities: &[String]) -> Vec<String> {
-    let mut options = Vec::with_capacity(qualities.len() + 1);
-    options.push("best".to_string());
-    for q in qualities {
-        if q != "best" {
-            options.push(q.clone());
-        }
-    }
-    options
-}
-
-/// Duración de la animación del menú de calidad: sólo anima al abrir con movimiento activo.
-fn quality_menu_anim_duration(open: bool, motion_enabled: bool) -> f32 {
-    if open && motion_enabled {
-        QUALITY_MENU_ANIM_SECS
-    } else {
-        0.0
-    }
-}
-
-/// Acción disparada desde el menú vertical de calidad.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum QualityMenuAction {
-    SetPrimary(String),
-    SetSecondary(&'static str),
-}
-
-/// Fila clicable del menú vertical de calidad con marca «✓» en la selección actual.
-fn quality_menu_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let w = ui.available_width().max(QUALITY_MENU_W);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() {
-            style::hover()
-        } else if selected {
-            style::highlight_bg()
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(style::R_TAG), fill);
-        }
-        let painter = ui.painter();
-        if selected {
-            painter.text(
-                egui::pos2(rect.left() + 10.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "✓",
-                style::bold_font(12.5),
-                style::accent_soft(),
-            );
-        }
-        let font = if selected {
-            style::bold_font(13.0)
-        } else {
-            egui::FontId::proportional(13.0)
-        };
-        let color = if selected || resp.hovered() {
-            style::TEXT
-        } else {
-            style::TEXT_DIM
-        };
-        painter.text(
-            egui::pos2(rect.left() + 26.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            font,
-            color,
-        );
-    }
-    resp
-}
-
-/// Dibuja el menú vertical de calidad anclado encima del botón `anchor`.
-fn draw_quality_menu(
-    anchor: &egui::Response,
-    qualities: &[String],
-    current: &str,
-    others: Option<&str>,
-    external_open: bool,
-    motion_enabled: bool,
-) -> (bool, Option<QualityMenuAction>, Option<egui::Rect>) {
-    let popup_id = egui::Popup::default_response_id(anchor);
-    let ctx = anchor.ctx.clone();
-    let mem_open = if egui::Popup::is_id_open(&ctx, popup_id) && !external_open && !anchor.clicked()
-    {
-        egui::Popup::close_id(&ctx, popup_id);
-        false
-    } else {
-        egui::Popup::is_id_open(&ctx, popup_id)
-    };
-    // Usar `Bool(!mem_open)` en vez de `Toggle` marca `just_opened = true` al reabrir
-    // justo en el fotograma siguiente a un cierre con Esc.
-    let open_cmd = anchor
-        .clicked()
-        .then_some(egui::SetOpenCommand::Bool(!mem_open));
-    let anim_id = popup_id.with("open_anim");
-    let anim_dur = quality_menu_anim_duration(true, motion_enabled);
-    let mut action: Option<QualityMenuAction> = None;
-
-    let popup_frame = egui::Frame::new()
-        .fill(style::surface())
-        .stroke(egui::Stroke::new(1.0, style::border_hi()))
-        .corner_radius(style::R_CARD)
-        .shadow(ctx.global_style().visuals.popup_shadow)
-        .inner_margin(egui::Margin::same(8));
-
-    let resp = egui::Popup::from_response(anchor)
-        .id(popup_id)
-        .open_memory(open_cmd)
-        .align(egui::RectAlign::TOP_END)
-        .gap(6.0)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(popup_frame)
-        .show(|ui| {
-            let anim = ui.ctx().animate_bool_with_time(anim_id, true, anim_dur);
-            if anim < 1.0 {
-                ui.multiply_opacity(anim);
-            }
-            ui.set_width(QUALITY_MENU_W);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(widgets::heading("Calidad", 13.5));
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("quality_list", popup_id))
-                    .max_height(QUALITY_MENU_MAX_H)
-                    .show(ui, |ui| {
-                        ui.set_width(QUALITY_MENU_W);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for q in quality_options(qualities) {
-                            let label = quality_option_label(&q);
-                            if quality_menu_row(ui, &label, q == current).clicked() {
-                                action = Some(QualityMenuAction::SetPrimary(q));
-                                ui.close();
-                            }
-                        }
-                        if let Some(others) = others {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Los demás del mosaico")
-                                    .family(style::bold())
-                                    .size(12.0)
-                                    .color(style::TEXT_DIM),
-                            )
-                            .on_hover_text("Calidad de los directos pequeños del mosaico");
-                            ui.add_space(2.0);
-                            for q in mosaic::SECONDARY_CHOICES.iter().rev().copied() {
-                                if quality_menu_row(ui, q, q == others).clicked() {
-                                    action = Some(QualityMenuAction::SetSecondary(q));
-                                    ui.close();
-                                }
-                            }
-                        }
-                    });
-            });
-        });
-
-    let is_open = egui::Popup::is_id_open(&ctx, popup_id);
-    if !is_open {
-        ctx.animate_bool_with_time(
-            anim_id,
-            false,
-            quality_menu_anim_duration(false, motion_enabled),
-        );
-    }
-    (is_open, action, resp.map(|r| r.response.rect))
 }
 
 #[cfg(test)]
@@ -695,16 +561,9 @@ mod tests {
     }
 
     #[test]
-    fn quality_labels_are_short() {
-        assert_eq!(quality_label("best"), "Auto");
-        assert_eq!(quality_label("audio_only"), "Sólo audio");
-        assert_eq!(quality_label("720p60,720p,best"), "720p60");
-    }
-
-    #[test]
     fn live_timeline_at_edge_snaps_to_one() {
         let p = Props {
-            cache: Some((0.0, 400.0)),
+            cache: Some((100.0, 400.0)),
             time_pos: Some(398.5),
             ..Props::default()
         };
@@ -738,7 +597,7 @@ mod tests {
     #[test]
     fn live_timeline_rewound_60s_in_300s_window_returns_expected_fraction() {
         let p_full = Props {
-            cache: Some((0.0, 400.0)),
+            cache: Some((100.0, 400.0)),
             time_pos: Some(340.0),
             ..Props::default()
         };
@@ -760,18 +619,110 @@ mod tests {
     }
 
     #[test]
-    fn live_timeline_click_before_buffer_clamps_to_buffer_start() {
+    fn live_timeline_allows_full_buffer_when_buffer_exceeds_window() {
+        let p = Props {
+            cache: Some((0.0, 480.0)),
+            time_pos: Some(30.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&p, true, 5);
+        assert_eq!(tl.lo, 0.0);
+        assert_eq!(tl.hi, 480.0);
+        assert_eq!(tl.buf_start_frac, 0.0);
+        assert!(!tl.at_live);
+        assert!(
+            (tl.pos_frac - (30.0 / 480.0)).abs() < 1e-5,
+            "got {}",
+            tl.pos_frac
+        );
+        assert!((tl.seek_target(30.0 / 480.0) - 30.0).abs() < 1e-4);
+        // Retroceso de 7:30 en un búfer de 8 min con ventana de 5: el punto, la etiqueta y el
+        // clic en esa zona coinciden (antes el punto se quedaba clavado a la izquierda).
+        assert_eq!(seek_tooltip(&tl, tl.pos_frac), "-07:30");
+        assert!(
+            matches!(tl.click_action(tl.pos_frac), SeekAction::Seek(t) if (t - 30.0).abs() < 1e-3)
+        );
+        assert!(
+            matches!(tl.click_action(0.0), SeekAction::Seek(t) if t == CACHE_START_MARGIN_SECS)
+        );
+
+        let edge = Props {
+            cache: Some((0.0, 480.0)),
+            time_pos: Some(478.5),
+            ..Props::default()
+        };
+        let tl_edge = compute_timeline(&edge, true, 5);
+        assert!(tl_edge.at_live);
+        assert_eq!(tl_edge.pos_frac, 1.0);
+    }
+
+    #[test]
+    fn live_timeline_seek_margins_tooltip_and_edge_cases() {
         let p = Props {
             cache: Some((10.0, 40.0)),
             time_pos: Some(39.0),
             ..Props::default()
         };
         let tl = compute_timeline(&p, true, 5);
-        // Ventana [-260, 40], búfer [10, 40] (desde frac 0.9 hasta 1.0).
-        assert_eq!(tl.seek_target(0.2), 10.0);
-        assert_eq!(tl.seek_target(0.0), 10.0);
+        // Ventana [-260, 40], búfer [10, 40]: márgenes 10.5 ..= 38.5.
+        assert_eq!(tl.seek_target(0.0), 10.5);
+        assert_eq!(tl.seek_target(0.2), 10.5);
         assert!((tl.seek_target(0.95) - 25.0).abs() < 1e-5);
-        assert_eq!(tl.seek_target(1.0), 40.0);
+        assert_eq!(tl.seek_target(1.0), 38.5);
+        assert_eq!(tl.click_action(0.0), SeekAction::Seek(10.5));
+        assert_eq!(tl.click_action(1.0), SeekAction::GoLive);
+        assert!(matches!(tl.click_action(0.95), SeekAction::Seek(t) if (t - 25.0).abs() < 1e-5));
+
+        // El tooltip limita tiempos fuera del búfer para no mostrar «-05:00» inalcanzables.
+        assert_eq!(seek_tooltip(&tl, 0.0), "-00:29");
+        assert_eq!(seek_tooltip(&tl, 0.95), "-00:15");
+        assert_eq!(seek_tooltip(&tl, 1.0), "-00:01");
+
+        // rewind_minutes en extremos (0 y 60), búfer invertido y pos > hi.
+        let min_win = compute_timeline(
+            &Props {
+                cache: Some((0.0, 30.0)),
+                time_pos: Some(15.0),
+                ..Props::default()
+            },
+            true,
+            0,
+        );
+        assert_eq!(min_win.lo, -30.0);
+
+        let hour_win = compute_timeline(
+            &Props {
+                cache: Some((0.0, 30.0)),
+                time_pos: Some(15.0),
+                ..Props::default()
+            },
+            true,
+            60,
+        );
+        assert_eq!(hour_win.lo, -3570.0);
+
+        let inverted = compute_timeline(
+            &Props {
+                cache: Some((50.0, 40.0)),
+                time_pos: Some(40.0),
+                ..Props::default()
+            },
+            true,
+            5,
+        );
+        assert_eq!(inverted, Timeline::empty());
+
+        let ahead = compute_timeline(
+            &Props {
+                cache: Some((0.0, 400.0)),
+                time_pos: Some(405.0),
+                ..Props::default()
+            },
+            true,
+            5,
+        );
+        assert!(ahead.at_live);
+        assert_eq!(ahead.pos_frac, 1.0);
     }
 
     #[test]
@@ -788,6 +739,8 @@ mod tests {
         assert!((tl.pos_frac - 0.25).abs() < 1e-5);
         assert!(!tl.at_live);
         assert!((tl.seek_target(0.5) - 60.0).abs() < 1e-5);
+        assert_eq!(tl.click_action(1.0), SeekAction::Seek(120.0));
+        assert_eq!(seek_tooltip(&tl, 0.5), "01:00");
     }
 
     #[test]
@@ -800,181 +753,5 @@ mod tests {
         let tl = compute_timeline(&p, true, 5);
         assert!(tl.hi <= tl.lo);
         assert!(tl.at_live);
-    }
-
-    #[test]
-    fn quality_option_labels_and_list_order() {
-        assert_eq!(quality_option_label("best"), "Automática (mejor)");
-        assert_eq!(quality_option_label("audio_only"), "Sólo audio");
-        assert_eq!(quality_option_label("1440p60"), "1440p60");
-        assert_eq!(quality_option_label("1080p60"), "1080p60");
-
-        let qs = vec![
-            "1080p60".to_string(),
-            "720p60".to_string(),
-            "audio_only".to_string(),
-        ];
-        assert_eq!(
-            quality_options(&qs),
-            vec!["best", "1080p60", "720p60", "audio_only"]
-        );
-    }
-
-    #[test]
-    fn quality_menu_anim_duration_respects_motion_and_close() {
-        assert_eq!(
-            quality_menu_anim_duration(true, true),
-            QUALITY_MENU_ANIM_SECS
-        );
-        assert_eq!(quality_menu_anim_duration(true, false), 0.0);
-        assert_eq!(quality_menu_anim_duration(false, true), 0.0);
-        assert_eq!(quality_menu_anim_duration(false, false), 0.0);
-    }
-
-    #[test]
-    fn quality_menu_opens_above_button_selects_and_closes_on_click_or_esc() {
-        let ctx = egui::Context::default();
-        let qualities = vec![
-            "1080p60".to_string(),
-            "720p60".to_string(),
-            "audio_only".to_string(),
-        ];
-        let mut ext_open = false;
-
-        let mut run_frame = |time: f64, events: Vec<egui::Event>, current: &str, motion: bool| {
-            ctx.global_style_mut(|s| {
-                s.animation_time = style::motion_duration(motion, 0.1);
-            });
-            let mut btn_rect = egui::Rect::NOTHING;
-            let mut open = false;
-            let mut action = None;
-            let mut menu_rect = None;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(800.0, 600.0),
-                )),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                egui::Panel::bottom("test_bar").show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = ui.button("⚙ Auto");
-                        btn_rect = resp.rect;
-                        let (o, a, r) = draw_quality_menu(
-                            &resp,
-                            &qualities,
-                            current,
-                            Some("480p"),
-                            ext_open,
-                            motion,
-                        );
-                        open = o;
-                        action = a;
-                        menu_rect = r;
-                    });
-                });
-            });
-            ext_open = open;
-            out.textures_delta.clear();
-            let delay = out
-                .viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .expect("viewport raíz")
-                .repaint_delay;
-            (btn_rect, open, action, menu_rect, delay)
-        };
-
-        let click = |pos: egui::Pos2| {
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]
-        };
-
-        // Dos fotogramas de calentamiento: menú cerrado y sin repintados en reposo.
-        let (btn_rect, open, _, _, _) = run_frame(0.0, vec![], "best", false);
-        assert!(!open);
-        let _ = run_frame(0.05, vec![], "best", false);
-        let (_, _, _, _, idle_delay) = run_frame(0.1, vec![], "best", false);
-        assert_eq!(idle_delay, std::time::Duration::MAX);
-
-        // Clic en el botón de calidad → abre el menú encima del botón.
-        let (_, open, _, _, _) = run_frame(0.2, click(btn_rect.center()), "best", false);
-        assert!(open, "el menú debe abrirse al pulsar el botón");
-        // Tras el sizing pass inicial, el menú tiene rectángulo encima del botón y no repinta en bucle.
-        let (_, open, _, _, _) = run_frame(0.25, vec![], "best", false);
-        assert!(open);
-        let (_, open, _, menu_rect, settled_delay) = run_frame(0.3, vec![], "best", false);
-        assert!(open);
-        let menu_rect = menu_rect.expect("el menú abierto debe tener rectángulo");
-        assert!(
-            menu_rect.bottom() <= btn_rect.top() + 1.0,
-            "el menú ({menu_rect:?}) debe anclarse encima del botón ({btn_rect:?})"
-        );
-        assert_eq!(
-            settled_delay,
-            std::time::Duration::MAX,
-            "con animaciones desactivadas y abierto en reposo no debe repintar en bucle"
-        );
-
-        // Esc cierra el menú y en reposo deja de repintar.
-        let esc = vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }];
-        let (_, open, _, _, _) = run_frame(0.4, esc, "best", false);
-        assert!(!open, "Esc debe cerrar el menú");
-
-        // Reabrir y hacer clic fuera → cierra el menú.
-        let (_, open, _, _, _) = run_frame(0.5, click(btn_rect.center()), "best", false);
-        assert!(open);
-        let (_, open, _, _, _) = run_frame(0.55, vec![], "best", false);
-        assert!(open);
-        let (_, open, _, _, _) = run_frame(0.6, click(egui::pos2(10.0, 10.0)), "best", false);
-        assert!(!open, "hacer clic fuera debe cerrar el menú");
-
-        // Reabrir con animación activa (120 ms): al terminar deja de repintar.
-        let (_, open, _, _, _) = run_frame(1.0, click(btn_rect.center()), "best", true);
-        assert!(open);
-        let _ = run_frame(1.05, vec![], "best", true);
-        let (_, open, _, menu_rect, _) = run_frame(1.25, vec![], "best", true);
-        assert!(open);
-        let (_, open, _, _, post_anim_delay) = run_frame(1.30, vec![], "best", true);
-        assert!(open);
-        assert_eq!(
-            post_anim_delay,
-            std::time::Duration::MAX,
-            "tras acabar la animación de apertura no debe seguir repintando"
-        );
-
-        // Clic sobre la segunda opción («1080p60») dentro del menú → aplica calidad y cierra.
-        let menu_rect = menu_rect.expect("rectángulo del menú");
-        let second_row = egui::pos2(
-            menu_rect.center().x,
-            menu_rect.top() + 8.0 + 22.0 + 26.0 + 13.0,
-        );
-        let (_, open, action, _, _) = run_frame(1.4, click(second_row), "best", true);
-        assert_eq!(
-            action,
-            Some(QualityMenuAction::SetPrimary("1080p60".into()))
-        );
-        assert!(!open, "elegir una calidad debe cerrar el menú");
     }
 }
