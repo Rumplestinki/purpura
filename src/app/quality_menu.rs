@@ -545,4 +545,36 @@ mod tests {
         );
         assert!(!open);
     }
+
+    #[test]
+    fn quality_menu_with_motion_settles_to_zero_repaints() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| {
+            s.animation_time = style::motion_duration(true, 0.1);
+        });
+        let size = egui::vec2(800.0, 600.0);
+        let qualities = vec!["1080p60".to_string(), "720p60".to_string()];
+
+        let (btn_rect, _, _, _) =
+            run_menu_frame(&ctx, 0.0, size, vec![], &qualities, "best", Some("480p"));
+        let _ = run_menu_frame(
+            &ctx,
+            0.1,
+            size,
+            click_events(btn_rect.center()),
+            &qualities,
+            "best",
+            Some("480p"),
+        );
+        let _ = run_menu_frame(&ctx, 0.15, size, vec![], &qualities, "best", Some("480p"));
+        let _ = run_menu_frame(&ctx, 0.35, size, vec![], &qualities, "best", Some("480p"));
+        let (_, open, _, settled_delay) =
+            run_menu_frame(&ctx, 0.45, size, vec![], &qualities, "best", Some("480p"));
+        assert!(open);
+        assert_eq!(
+            settled_delay,
+            std::time::Duration::MAX,
+            "tras el fundido nativo del Popup no debe haber repintado continuo"
+        );
+    }
 }
