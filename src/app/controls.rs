@@ -477,20 +477,22 @@ fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
 fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Deferred>) {
     match action {
         QualityMenuAction::SetPrimary(q) => {
-            act.push(Box::new(move |a| {
-                // Sólo el que tiene el foco (o un vídeo suelto) cambia la preferida;
-                // otro del mosaico cambia sólo él.
-                if idx == a.focused || a.tiles.len() == 1 {
-                    a.cfg.preferred_quality = q.clone();
-                    a.mark_dirty();
-                }
-                a.set_quality(idx, &q);
-            }));
+            act.push(Box::new(move |a| apply_primary_quality(a, idx, &q)));
         }
         QualityMenuAction::SetSecondary(q) => {
             act.push(Box::new(move |a| a.set_secondary_quality(q)));
         }
     }
+}
+
+/// Cambia la calidad del reproductor `idx`. Sólo el que tiene el foco (o un vídeo suelto)
+/// cambia también la preferida; otro del mosaico cambia sólo él.
+fn apply_primary_quality(a: &mut App, idx: usize, q: &str) {
+    if idx == a.focused || a.tiles.len() == 1 {
+        a.cfg.preferred_quality = q.to_string();
+        a.mark_dirty();
+    }
+    a.set_quality(idx, q);
 }
 
 /// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.
