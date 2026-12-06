@@ -636,7 +636,10 @@ impl App {
                 self.poll_stream_info();
             }
         }
-        // Momentos: avanza el reloj aunque el chat esté en silencio.
+        // Momentos: avanza el reloj aunque el chat esté en silencio (nada si están apagados).
+        if !self.cfg.moments_active() {
+            return;
+        }
         let mut detected_moments = Vec::new();
         for (channel, chat) in &mut self.chats {
             let t = chat.joined_at.elapsed().as_secs_f64();

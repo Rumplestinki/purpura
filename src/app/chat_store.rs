@@ -499,6 +499,15 @@ impl App {
         }
     }
 
+    /// Detectores de momentos desde cero: al encenderlos, el hueco en que no avanzaron no
+    /// cuenta como un chat en silencio.
+    pub(super) fn restart_moment_detectors(&mut self) {
+        let sensitivity = self.cfg.moments_sensitivity;
+        for chat in self.chats.values_mut() {
+            chat.detector = crate::moments::MomentDetector::new(sensitivity);
+        }
+    }
+
     pub(super) fn record_moment(&mut self, channel: &str, m: crate::moments::Moment) {
         let live_pos = self
             .tiles
@@ -506,7 +515,7 @@ impl App {
             .find(|t| t.live_login() == Some(channel))
             .and_then(|t| t.props().cache.map(|c| c.1));
         if let Some(chat) = self.chats.get_mut(channel) {
-            chat.record_moment(m, live_pos, self.cfg.moments_enabled);
+            chat.record_moment(m, live_pos, self.cfg.moments_active());
         }
     }
 
@@ -521,7 +530,7 @@ impl App {
             !line.login.is_empty() && line.login != me && chat::mentions(&line.text, &me);
         line.highlight = chat::contains_any_ci(&line.text, &self.cfg.highlight_words);
 
-        let moments_on = self.cfg.moments_enabled;
+        let moments_on = self.cfg.moments_active();
         let mut detected = None;
         let Some(chat) = self.chats.get_mut(&channel) else {
             return;
@@ -553,6 +562,52 @@ mod tests {
             ratio: 3.5,
             top_words: vec!["GOLAZO".into()],
         }
+    }
+
+    /// Estado del detector de momentos de `canal` (no expone sus campos).
+    fn detector_state(app: &super::App) -> String {
+        format!("{:?}", app.chats["canal"].detector)
+    }
+
+    fn viewer_line() -> crate::chat::ChatLine {
+        let mut line = super::make_system_line("canal", "");
+        line.kind = crate::chat::LineKind::Normal;
+        line.system_text = None;
+        line.login = "ana".into();
+        line.display = "Ana".into();
+        line.text = "GOLAZO".into();
+        line
+    }
+
+    #[test]
+    fn moments_detector_costs_nothing_while_the_tab_is_off() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        assert!(!app.cfg.moments_tab, "apagada por defecto");
+        app.chats
+            .insert("canal".into(), super::ChannelChat::new("canal", 1.0));
+        let idle = detector_state(&app);
+
+        app.handle_chat(crate::chat::ChatEvent::Line(Box::new(viewer_line())));
+        app.tick_periodic_and_moments();
+        assert_eq!(detector_state(&app), idle, "ni mensajes ni reloj");
+        assert_eq!(app.chats["canal"].lines.len(), 1, "el mensaje sí se ve");
+
+        app.cfg.moments_tab = true;
+        app.handle_chat(crate::chat::ChatEvent::Line(Box::new(viewer_line())));
+        assert_ne!(detector_state(&app), idle, "encendida cuenta el mensaje");
+    }
+
+    #[test]
+    fn restarting_detectors_forgets_the_old_clock() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.cfg.moments_tab = true;
+        app.chats
+            .insert("canal".into(), super::ChannelChat::new("canal", 1.0));
+        let fresh = detector_state(&app);
+        app.handle_chat(crate::chat::ChatEvent::Line(Box::new(viewer_line())));
+        assert_ne!(detector_state(&app), fresh);
+        app.restart_moment_detectors();
+        assert_eq!(detector_state(&app), fresh);
     }
 
     #[test]

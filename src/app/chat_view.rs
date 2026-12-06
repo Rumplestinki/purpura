@@ -21,6 +21,31 @@ const INPUT_ROW_BASE_H: f32 = 64.0;
 /// Pulso de la pestaña «Momentos (n)» al registrarse uno.
 const MOMENT_PULSE_SECS: f32 = 0.25;
 
+/// Título de la cabecera del chat sin la pestaña «Momentos» (como Twitch).
+const CHAT_TITLE: &str = "Chat del stream";
+
+/// Pestañas «Chat» y «Momentos (n)»; la segunda se tiñe un momento al registrarse uno.
+fn draw_chat_tabs(ui: &mut egui::Ui, tabs: &mut widgets::TabGroup, chat: &mut ChannelChat) {
+    if widgets::nav_tab(ui, tabs, "Chat", chat.tab == ChatTab::Chat, 13.0).clicked() {
+        chat.tab = ChatTab::Chat;
+    }
+    let moments_label = if chat.unread_moments > 0 {
+        format!("🔥 Momentos ({})", chat.unread_moments)
+    } else {
+        format!("Momentos ({})", chat.moments.len())
+    };
+    let since_moment = chat.last_moment_at.map(|at| at.elapsed());
+    let (pulse, pulsing) = moment_pulse(since_moment, style::motion(MOMENT_PULSE_SECS));
+    if pulsing {
+        ui.ctx().request_repaint();
+    }
+    let selected = chat.tab == ChatTab::Moments;
+    if widgets::nav_tab_tinted(ui, tabs, &moments_label, selected, 13.0, pulse).clicked() {
+        chat.tab = ChatTab::Moments;
+        chat.unread_moments = 0;
+    }
+}
+
 /// Tinte de acento (0–1) de la pestaña «Momentos (n)» `since` después del último momento y
 /// si hay que repintar en el siguiente fotograma: arranca teñida y vuelve a su color en
 /// `dur` segundos; fuera de esa ventana (o con `dur == 0`) ni tiñe ni repinta.
@@ -101,55 +126,11 @@ impl App {
             widgets::loading(ui);
             return;
         };
-
-        // Pestañas, herramientas y modos del chat en una sola fila (el canal ya se ve bajo el
-        // vídeo: no hace falta repetirlo aquí).
-        let modes = chat_modes(&chat);
-        let mut chat_tabs =
-            widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::nav_tab(ui, &mut chat_tabs, "Chat", chat.tab == ChatTab::Chat, 13.0)
-                .clicked()
-            {
-                chat.tab = ChatTab::Chat;
-            }
-            let moments_label = if chat.unread_moments > 0 {
-                format!("🔥 Momentos ({})", chat.unread_moments)
-            } else {
-                format!("Momentos ({})", chat.moments.len())
-            };
-            let since_moment = chat.last_moment_at.map(|at| at.elapsed());
-            let (pulse, pulsing) = moment_pulse(since_moment, style::motion(MOMENT_PULSE_SECS));
-            if pulsing {
-                ui.ctx().request_repaint();
-            }
-            if widgets::nav_tab_tinted(
-                ui,
-                &mut chat_tabs,
-                &moments_label,
-                chat.tab == ChatTab::Moments,
-                13.0,
-                pulse,
-            )
-            .clicked()
-            {
-                chat.tab = ChatTab::Moments;
-                chat.unread_moments = 0;
-            }
-            let popped = self.chat_window;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.chat_tools_row(ui, &mut chat, popped);
-                mode_tags(ui, &modes);
-            });
-        });
-        let line = ui.cursor().top() - 1.0;
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            line,
-            egui::Stroke::new(1.0, style::border()),
-        );
-        chat_tabs.finish(ui);
+        // Sin la pestaña «Momentos» sólo queda el chat.
+        if !self.cfg.moments_tab {
+            chat.tab = ChatTab::Chat;
+        }
+        self.draw_chat_header(ui, &mut chat);
         ui.add_space(4.0);
 
         match chat.tab {
@@ -160,6 +141,35 @@ impl App {
             }
         }
         self.chats.insert(login.to_string(), chat);
+    }
+
+    /// Cabecera del chat en una sola fila: el título o las pestañas y, a la derecha,
+    /// herramientas y modos (el canal ya se ve bajo el vídeo: no hace falta repetirlo aquí).
+    fn draw_chat_header(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
+        let modes = chat_modes(chat);
+        let popped = self.chat_window;
+        let mut tabs =
+            widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if self.cfg.moments_tab {
+                draw_chat_tabs(ui, &mut tabs, chat);
+            } else {
+                ui.add_space(4.0);
+                ui.label(widgets::heading(CHAT_TITLE, 13.0));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.chat_tools_row(ui, chat, popped);
+                mode_tags(ui, &modes);
+            });
+        });
+        let line = ui.cursor().top() - 1.0;
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            line,
+            egui::Stroke::new(1.0, style::border()),
+        );
+        tabs.finish(ui);
     }
 
     /// Nombre visible del canal (el de la API si ya se conoce).
@@ -757,6 +767,56 @@ mod tests {
                 (0.0, false)
             );
         }
+    }
+
+    /// Textos de la cabecera y la lista del chat de `canal` con la configuración de `app`.
+    fn chat_texts(app: &mut App) -> Vec<String> {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &app.cfg);
+        if !app.chats.contains_key("canal") {
+            app.chats
+                .insert("canal".into(), ChannelChat::new("canal", 1.0));
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_focused_chat(ui, "canal");
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_without_moments_has_twitch_title_instead_of_tabs() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chats.insert("canal".into(), {
+            let mut chat = ChannelChat::new("canal", 1.0);
+            chat.tab = ChatTab::Moments;
+            chat
+        });
+        let texts = chat_texts(&mut app);
+        assert!(texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Momentos")), "{texts:?}");
+        assert_eq!(app.chats["canal"].tab, ChatTab::Chat, "vuelve al chat");
+
+        app.cfg.moments_tab = true;
+        let texts = chat_texts(&mut app);
+        assert!(texts.iter().any(|t| t == "Chat"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Momentos (0)"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+    }
+
+    #[test]
+    fn mentions_strip_appears_only_with_only_mentions() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        let strip = "Mostrando solo tus menciones";
+        assert!(!chat_texts(&mut app).iter().any(|t| t == strip));
+        app.chats.get_mut("canal").expect("canal").only_mentions = true;
+        assert!(chat_texts(&mut app).iter().any(|t| t == strip));
     }
 
     #[test]

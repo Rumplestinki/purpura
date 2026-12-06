@@ -1462,6 +1462,7 @@ mod tests {
         app.chats.insert("canal_b".into(), chat_b);
 
         // 1. Pestaña Momentos: salen de pausa ambos canales y recortan a MAX_CHAT_LINES.
+        app.cfg.moments_tab = true;
         app.chats.get_mut("canal_a").expect("a").tab = super::super::ChatTab::Moments;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_focused_chat(ui, "canal_a");
