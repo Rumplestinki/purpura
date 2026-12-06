@@ -39,6 +39,7 @@ pub(super) struct QualityMenu<'a> {
     pub tile_idx: usize,
     pub qualities: &'a [String],
     pub current: &'a str,
+    pub manual: bool,
     pub others: Option<&'a str>,
 }
 
@@ -59,6 +60,7 @@ pub(super) struct QualityMenuOutput {
 /// Acción disparada desde el menú vertical de calidad.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum QualityMenuAction {
+    Auto,
     SetPrimary(String),
     SetSecondary(&'static str),
 }
@@ -172,6 +174,7 @@ fn draw_primary_section(
     ui: &mut egui::Ui,
     qualities: &[String],
     current: &str,
+    manual: bool,
     action: &mut Option<QualityMenuAction>,
 ) -> Option<egui::Rect> {
     let mut last = None;
@@ -181,6 +184,15 @@ fn draw_primary_section(
         last = Some(resp.rect);
         if resp.clicked() {
             *action = Some(QualityMenuAction::SetPrimary(q));
+            ui.close();
+        }
+    }
+    if manual {
+        let resp = quality_menu_row(ui, "Automática", false)
+            .on_hover_text("Volver a elegir calidad automáticamente según el tamaño del recuadro");
+        last = Some(resp.rect);
+        if resp.clicked() {
+            *action = Some(QualityMenuAction::Auto);
             ui.close();
         }
     }
@@ -301,7 +313,7 @@ fn draw_menu_list(
 ) -> Option<egui::Rect> {
     ui.set_width(QUALITY_MENU_W);
     ui.spacing_mut().item_spacing.y = QUALITY_ROW_GAP;
-    let last_primary = draw_primary_section(ui, menu.qualities, menu.current, action);
+    let last_primary = draw_primary_section(ui, menu.qualities, menu.current, menu.manual, action);
     match menu.others {
         Some(others) => draw_secondary_section(ui, others, action),
         None => last_primary,
@@ -358,6 +370,7 @@ mod tests {
                             tile_idx: 0,
                             qualities,
                             current,
+                            manual: false,
                             others,
                         },
                     );
@@ -429,6 +442,7 @@ mod tests {
                     tile_idx: 0,
                     qualities: &qualities,
                     current: BEST_QUALITY,
+                    manual: false,
                     others,
                 },
             );
@@ -625,6 +639,7 @@ mod tests {
                         tile_idx: 0,
                         qualities: &qualities,
                         current: "best",
+                        manual: false,
                         others: Some("480p"),
                     },
                 );
@@ -795,5 +810,51 @@ mod tests {
             std::time::Duration::MAX,
             "tras el fundido nativo del Popup no debe haber repintado continuo"
         );
+    }
+
+    #[test]
+    fn manual_mode_offers_automatic_option_returning_auto_action() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| {
+            s.animation_time = 0.0;
+        });
+        let size = egui::vec2(800.0, 600.0);
+        let qualities = vec!["1080p60".to_string(), "720p60".to_string()];
+        let run_manual = |events: Vec<egui::Event>, time: f64| -> (egui::Rect, QualityMenuOutput) {
+            let mut btn_rect = egui::Rect::NOTHING;
+            let mut menu_out = empty_output();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("manual_bar").show(ui, |ui| {
+                    let resp = ui.button("⚙ 720p60");
+                    btn_rect = resp.rect;
+                    menu_out = draw(
+                        &resp,
+                        QualityMenu {
+                            tile_idx: 0,
+                            qualities: &qualities,
+                            current: "720p60",
+                            manual: true,
+                            others: None,
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (btn_rect, menu_out)
+        };
+
+        let (btn_rect, _) = run_manual(vec![], 0.0);
+        let _ = run_manual(click_events(btn_rect.center()), 0.1);
+        let _ = run_manual(vec![], 0.15);
+        let (_, out) = run_manual(vec![], 0.2);
+        let last = out.last_row.expect("última fila debe ser Automática");
+        let (_, clicked) = run_manual(click_events(last.center()), 0.25);
+        assert_eq!(clicked.action, Some(QualityMenuAction::Auto));
     }
 }

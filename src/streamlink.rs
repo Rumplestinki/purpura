@@ -1,11 +1,12 @@
 //! Integración con Streamlink, que resuelve los streams de Twitch (mantenido por la comunidad).
 //! Así la app no depende de APIs internas de Twitch: si cambian, basta con actualizar Streamlink.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -276,11 +277,132 @@ struct ProbeMeta {
     category: Option<String>,
 }
 
-/// Resultado de un único `streamlink --json`: calidades, metadatos y URL directa elegida.
+/// Resultado de un único `streamlink --json`: calidades, metadatos, URL elegida y mapa completo.
 #[derive(Debug, Clone)]
 pub struct DirectProbe {
     pub probe: Probe,
     pub url: String,
+    /// Mapa `calidad → url` devuelto por `streamlink --json` para reutilizarlo en caché.
+    pub urls: HashMap<String, String>,
+}
+
+/// Vigencia de la caché en memoria de URLs directas del mosaico ligero (~2 min).
+pub const DIRECT_CACHE_TTL: Duration = Duration::from_secs(120);
+/// Tope acotado de entradas cacheadas en memoria para evitar crecimiento sin límite.
+pub const MAX_DIRECT_CACHE_ENTRIES: usize = 32;
+
+/// Clave de caché en memoria para `probe_direct`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DirectCacheKey {
+    pub url: String,
+    pub codecs: String,
+    pub low_latency: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DirectCacheEntry {
+    probe: Probe,
+    urls: HashMap<String, String>,
+    fetched_at: Instant,
+}
+
+/// Caché en memoria acotada con TTL del mapa `calidad → url` devuelto por `streamlink --json`.
+#[derive(Debug)]
+pub struct DirectUrlCache {
+    entries: HashMap<DirectCacheKey, DirectCacheEntry>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for DirectUrlCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirectUrlCache {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl: DIRECT_CACHE_TTL,
+            max_entries: MAX_DIRECT_CACHE_ENTRIES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max_entries,
+        }
+    }
+
+    pub fn purge_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < self.ttl);
+    }
+
+    pub fn get(
+        &mut self,
+        key: &DirectCacheKey,
+        quality: &str,
+        now: Instant,
+    ) -> Option<DirectProbe> {
+        self.purge_expired(now);
+        let entry = self.entries.get(key)?;
+        let url = select_url_from_map(&entry.urls, quality)?;
+        Some(DirectProbe {
+            probe: entry.probe.clone(),
+            url,
+            urls: entry.urls.clone(),
+        })
+    }
+
+    pub fn insert(
+        &mut self,
+        key: DirectCacheKey,
+        probe: Probe,
+        urls: HashMap<String, String>,
+        now: Instant,
+    ) {
+        if urls.is_empty() || self.max_entries == 0 {
+            return;
+        }
+        self.purge_expired(now);
+        while !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            DirectCacheEntry {
+                probe,
+                urls,
+                fetched_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_url(&mut self, url: &str) {
+        self.entries.retain(|k, _| k.url != url);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Analiza `stdout` y `stderr` de `streamlink --json`, usando las últimas líneas de `stderr`
@@ -337,7 +459,11 @@ pub fn parse_direct_probe(json: &str, quality: &str) -> Result<DirectProbe, Prob
     let streams = parsed.streams.filter(|s| !s.is_empty()).ok_or_else(|| {
         ProbeError::Failed("la respuesta de Streamlink no contiene flujos disponibles".into())
     })?;
-    let url = select_stream_url(&streams, quality).ok_or_else(|| {
+    let urls: HashMap<String, String> = streams
+        .iter()
+        .filter_map(|(k, v)| stream_entry_url(v).map(|u| (k.clone(), u)))
+        .collect();
+    let url = select_url_from_map(&urls, quality).ok_or_else(|| {
         ProbeError::Failed(
             "la respuesta de Streamlink no incluye una URL de reproducción válida".into(),
         )
@@ -352,6 +478,7 @@ pub fn parse_direct_probe(json: &str, quality: &str) -> Result<DirectProbe, Prob
             category: meta.category.unwrap_or_default(),
         },
         url,
+        urls,
     })
 }
 
@@ -360,21 +487,20 @@ fn stream_entry_url(entry: &serde_json::Value) -> Option<String> {
     (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
 }
 
-fn select_stream_url(
-    streams: &serde_json::Map<String, serde_json::Value>,
-    quality: &str,
-) -> Option<String> {
+fn select_url_from_map(urls: &HashMap<String, String>, quality: &str) -> Option<String> {
     let candidates = quality
         .split(',')
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .chain(["best", "worst"]);
     for name in candidates {
-        if let Some(url) = streams.get(name).and_then(stream_entry_url) {
-            return Some(url);
+        if let Some(url) = urls.get(name) {
+            return Some(url.clone());
         }
     }
-    streams.values().find_map(stream_entry_url)
+    urls.iter()
+        .max_by_key(|(k, _)| quality_rank(k))
+        .map(|(_, url)| url.clone())
 }
 
 /// Parsea la salida de `streamlink --json`.
@@ -1143,5 +1269,94 @@ mod tests {
             .await
             .expect("la escritura no debe bloquearse")
             .expect("debe drenarse sin error");
+    }
+
+    #[test]
+    fn direct_url_cache_hits_before_ttl_and_expires_after_120s() {
+        let mut cache = DirectUrlCache::new();
+        let t0 = Instant::now();
+        let key = DirectCacheKey {
+            url: "https://www.twitch.tv/gaules".into(),
+            codecs: "h264".into(),
+            low_latency: true,
+        };
+        let parsed = parse_direct_probe(
+            r#"{
+                "metadata": {"author": "Gaules", "category": "CS2", "title": "Directo"},
+                "streams": {
+                    "480p": {"type": "hls", "url": "https://cdn.example/480p.m3u8"},
+                    "720p60": {"type": "hls", "url": "https://cdn.example/720p60.m3u8"},
+                    "best": {"type": "hls", "url": "https://cdn.example/best.m3u8"}
+                }
+            }"#,
+            "480p",
+        )
+        .expect("probe válido");
+
+        cache.insert(key.clone(), parsed.probe, parsed.urls, t0);
+
+        // Acierto dentro de los 120 s reutilizando otra calidad del mismo mapa.
+        let hit = cache
+            .get(&key, "720p60", t0 + Duration::from_secs(119))
+            .expect("debe acertar antes de 120 s");
+        assert_eq!(hit.url, "https://cdn.example/720p60.m3u8");
+        assert_eq!(hit.probe.qualities, vec!["720p60", "480p"]);
+
+        // Expirado al alcanzar 120 s.
+        assert!(
+            cache.get(&key, "720p60", t0 + DIRECT_CACHE_TTL).is_none(),
+            "la entrada debe expirar a los 120 s"
+        );
+        assert_eq!(cache.len(), 0, "la entrada expirada debe purgarse");
+    }
+
+    #[test]
+    fn direct_url_cache_enforces_capacity_and_invalidates_by_url() {
+        let mut cache = DirectUrlCache::with_limits(DIRECT_CACHE_TTL, 2);
+        let t0 = Instant::now();
+        let make_key = |login: &str| DirectCacheKey {
+            url: format!("https://www.twitch.tv/{login}"),
+            codecs: "h264".into(),
+            low_latency: true,
+        };
+        let urls = HashMap::from([(
+            "480p".to_string(),
+            "https://cdn.example/480.m3u8".to_string(),
+        )]);
+
+        cache.insert(make_key("a"), Probe::default(), urls.clone(), t0);
+        cache.insert(
+            make_key("b"),
+            Probe::default(),
+            urls.clone(),
+            t0 + Duration::from_secs(1),
+        );
+        cache.insert(
+            make_key("c"),
+            Probe::default(),
+            urls,
+            t0 + Duration::from_secs(2),
+        );
+
+        assert_eq!(cache.len(), 2, "debe respetar el tope máximo de entradas");
+        assert!(
+            cache
+                .get(&make_key("a"), "480p", t0 + Duration::from_secs(3))
+                .is_none(),
+            "debe expulsar la entrada más antigua"
+        );
+        assert!(
+            cache
+                .get(&make_key("b"), "480p", t0 + Duration::from_secs(3))
+                .is_some()
+        );
+
+        cache.invalidate_url("https://www.twitch.tv/b");
+        assert!(
+            cache
+                .get(&make_key("b"), "480p", t0 + Duration::from_secs(3))
+                .is_none()
+        );
+        assert_eq!(cache.len(), 1);
     }
 }

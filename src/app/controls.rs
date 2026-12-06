@@ -197,6 +197,7 @@ struct Bar {
     live: bool,
     speed: Option<f64>,
     quality: String,
+    manual: bool,
     listening: bool,
     set: layout::ControlSet,
     chat_button: bool,
@@ -219,6 +220,7 @@ impl App {
             speed: matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. }))
                 .then_some(t.speed),
             quality: t.quality.clone(),
+            manual: t.manual_quality.is_some(),
             listening,
             set: layout::ControlSet::for_width(ui.available_width()),
             // En pantalla completa no hay chat ni modo cine que cambiar.
@@ -258,6 +260,7 @@ impl App {
                     tile_idx: idx,
                     qualities: &qualities,
                     current: &bar.quality,
+                    manual: bar.manual,
                     others: others.as_deref(),
                 };
                 right_group(ui, &bar, menu, &mut act);
@@ -476,6 +479,9 @@ fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
 
 fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Deferred>) {
     match action {
+        QualityMenuAction::Auto => {
+            act.push(Box::new(move |a| a.set_auto_quality(idx)));
+        }
         QualityMenuAction::SetPrimary(q) => {
             act.push(Box::new(move |a| apply_primary_quality(a, idx, &q)));
         }
@@ -485,14 +491,13 @@ fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Defe
     }
 }
 
-/// Cambia la calidad del reproductor `idx`. Sólo el que tiene el foco (o un vídeo suelto)
-/// cambia también la preferida; otro del mosaico cambia sólo él.
+/// Fija la calidad manual del recuadro `idx`; con un único reproductor también actualiza la preferida.
 fn apply_primary_quality(a: &mut App, idx: usize, q: &str) {
-    if idx == a.focused || a.tiles.len() == 1 {
+    if a.tiles.len() == 1 {
         a.cfg.preferred_quality = q.to_string();
         a.mark_dirty();
     }
-    a.set_quality(idx, q);
+    a.set_manual_quality(idx, q);
 }
 
 /// Grupo derecho, de derecha a izquierda: modos de vista | calidad, velocidad y clip.

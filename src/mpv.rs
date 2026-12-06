@@ -134,6 +134,8 @@ pub enum MpvEvent {
 
 /// Espera máxima de una petición IPC (10 s): da margen a `dump-cache` en disco sin colgarse.
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Espera máxima al activar `cache-on-disk` en caliente por IPC al cambiar el foco (2 s).
+const HOT_DISK_CACHE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Intentos de conexión IPC (100 × 100 ms = 10 s): cubre arranques lentos de mpv en frío.
 const IPC_CONNECT_ATTEMPTS: usize = 100;
 /// Pausa entre intentos IPC (100 ms × 100 = 10 s): responde pronto sin quemar CPU.
@@ -314,6 +316,33 @@ impl MpvHandle {
                 bail!("mpv no respondió")
             }
         }
+    }
+
+    /// Activa en caliente la caché en disco (`cache-on-disk=yes`) con confirmación IPC real.
+    pub async fn enable_disk_cache(&self, max_back_mib: u32) -> anyhow::Result<()> {
+        self.enable_disk_cache_with_timeout(max_back_mib, HOT_DISK_CACHE_TIMEOUT)
+            .await
+    }
+
+    async fn enable_disk_cache_with_timeout(
+        &self,
+        max_back_mib: u32,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.request_with_timeout(
+            json!([
+                "set_property",
+                "demuxer-max-back-bytes",
+                format!("{max_back_mib}MiB")
+            ]),
+            timeout,
+        )
+        .await
+        .context("ajustar demuxer-max-back-bytes")?;
+        self.request_with_timeout(json!(["set_property", "cache-on-disk", "yes"]), timeout)
+            .await
+            .context("activar cache-on-disk")?;
+        Ok(())
     }
 
     /// Aplica las propiedades de caché del papel actual justo antes de cargar un flujo.
@@ -1086,5 +1115,132 @@ mod tests {
         .expect("debe detenerse al instante si el reproductor se cerró")
         .expect_err("debe devolver ConnectError::Stopped");
         assert_eq!(err, ConnectError::Stopped);
+    }
+
+    #[tokio::test]
+    async fn enable_disk_cache_confirms_both_properties_via_ipc() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client, server) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::default();
+        let handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        let ipc_task = tokio::spawn(drive_ipc(
+            reader,
+            writer,
+            rx,
+            Arc::clone(&pending),
+            Arc::new(|_| {}),
+        ));
+
+        let server_task = tokio::spawn(async move {
+            let (s_read, mut s_write) = tokio::io::split(server);
+            let mut lines = BufReader::new(s_read).lines();
+            let mut commands = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json válido");
+                let id = msg["request_id"].as_u64().expect("request_id");
+                commands.push(msg["command"].clone());
+                let reply = json!({"request_id": id, "error": "success", "data": null});
+                s_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("escribir respuesta");
+                if commands.len() == 2 {
+                    break;
+                }
+            }
+            commands
+        });
+
+        handle
+            .enable_disk_cache_with_timeout(320, Duration::from_secs(1))
+            .await
+            .expect("debe confirmar ambos set_property");
+
+        let commands = server_task.await.expect("tarea servidor");
+        assert_eq!(
+            commands,
+            vec![
+                json!(["set_property", "demuxer-max-back-bytes", "320MiB"]),
+                json!(["set_property", "cache-on-disk", "yes"]),
+            ]
+        );
+        drop(handle);
+        let _ = ipc_task.await;
+    }
+
+    #[tokio::test]
+    async fn enable_disk_cache_returns_error_on_mpv_rejection_or_timeout() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Timeout si mpv no responde.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::default();
+        let timeout_handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        let err = timeout_handle
+            .enable_disk_cache_with_timeout(320, Duration::from_millis(20))
+            .await
+            .expect_err("sin respuesta debe agotar espera");
+        assert!(format!("{err:#}").contains("no respondió"), "{err:#}");
+        assert!(pending.lock().expect("lock").is_empty());
+
+        // 2. Error devuelto por mpv en `cache-on-disk`.
+        let (client, server) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(client);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending2: Pending = Arc::default();
+        let err_handle = MpvHandle {
+            tx,
+            pending: Arc::clone(&pending2),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        let ipc_task = tokio::spawn(drive_ipc(
+            reader,
+            writer,
+            rx,
+            Arc::clone(&pending2),
+            Arc::new(|_| {}),
+        ));
+        let server_task = tokio::spawn(async move {
+            let (s_read, mut s_write) = tokio::io::split(server);
+            let mut lines = BufReader::new(s_read).lines();
+            for step in 0..2 {
+                let line = lines.next_line().await.expect("leer").expect("línea");
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let id = msg["request_id"].as_u64().expect("request_id");
+                let error = if step == 0 {
+                    "success"
+                } else {
+                    "property unavailable"
+                };
+                let reply = json!({"request_id": id, "error": error});
+                s_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("escribir");
+            }
+        });
+        let err = err_handle
+            .enable_disk_cache_with_timeout(320, Duration::from_secs(1))
+            .await
+            .expect_err("debe propagar el rechazo de mpv");
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("cache-on-disk") && full.contains("property unavailable"),
+            "{full}"
+        );
+        let _ = server_task.await;
+        drop(err_handle);
+        let _ = ipc_task.await;
     }
 }
