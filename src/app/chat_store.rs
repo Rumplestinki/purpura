@@ -46,6 +46,7 @@ pub struct ChannelChat {
     pub twitch_emotes: Vec<helix::TwitchEmote>,
     pub(super) twitch_emotes_ver: u64,
     pub emote_sets: Vec<String>,
+    pub(super) own_twitch_cache: super::input_preview::OwnTwitchEmoteCache,
     pub picker: emote_picker::Picker,
     /// Mostrar sólo los mensajes que me mencionan.
     pub only_mentions: bool,
@@ -86,6 +87,7 @@ impl ChannelChat {
             twitch_emotes: Vec::new(),
             twitch_emotes_ver: 0,
             emote_sets: Vec::new(),
+            own_twitch_cache: super::input_preview::OwnTwitchEmoteCache::default(),
             picker: emote_picker::Picker::default(),
             only_mentions: false,
             user_search: String::new(),
