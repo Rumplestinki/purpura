@@ -406,28 +406,45 @@ impl App {
                 );
             });
             ui.separator();
-            changed |= ui
-                .checkbox(
-                    &mut self.cfg.moments_enabled,
-                    "Detectar momentos destacados (picos de actividad del chat)",
-                )
-                .changed();
-            if widgets::slider(
-                ui,
-                egui::Slider::new(&mut self.cfg.moments_sensitivity, 0.3..=3.0)
-                    .text("Sensibilidad"),
-            )
-            .changed()
-            {
-                for c in self.chats.values_mut() {
-                    c.detector.set_sensitivity(self.cfg.moments_sensitivity);
-                }
-                changed = true;
-            }
+            changed |= self.settings_moments(ui);
         });
         if changed {
             self.mark_dirty();
         }
+    }
+
+    /// Pestaña «Momentos» (apagada por defecto) y, debajo, su detección y sensibilidad.
+    fn settings_moments(&mut self, ui: &mut egui::Ui) -> bool {
+        let was_active = self.cfg.moments_active();
+        let mut changed = ui
+            .checkbox(
+                &mut self.cfg.moments_tab,
+                "Pestaña Momentos (picos de actividad del chat)",
+            )
+            .changed();
+        ui.add_enabled_ui(self.cfg.moments_tab, |ui| {
+            ui.indent("moments_detection", |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut self.cfg.moments_enabled,
+                        "Detectar momentos destacados",
+                    )
+                    .changed();
+                let sensitivity = egui::Slider::new(&mut self.cfg.moments_sensitivity, 0.3..=3.0)
+                    .text("Sensibilidad");
+                if widgets::slider(ui, sensitivity).changed() {
+                    for c in self.chats.values_mut() {
+                        c.detector.set_sensitivity(self.cfg.moments_sensitivity);
+                    }
+                    changed = true;
+                }
+            });
+        });
+        // Apagado, el detector no avanzaba: vuelve a empezar en vez de ver un pico en el hueco.
+        if !was_active && self.cfg.moments_active() {
+            self.restart_moment_detectors();
+        }
+        changed
     }
 
     fn settings_alerts(&mut self, ui: &mut egui::Ui) {

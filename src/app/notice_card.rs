@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, RichText};
 use super::chat_view::{LineAction, draw_badges, draw_clickable_author, draw_tokens};
 use super::{BadgeMap, style, widgets};
 use crate::chat::{ChatLine, ChatNotice};
+use crate::chat_notice::format_thousands_es;
 use crate::images::ImageCache;
 
 /// Aspecto visual de una tarjeta de aviso de Twitch (icono y color de acento).
@@ -15,38 +16,37 @@ struct NoticeVisual {
 }
 
 fn notice_visual(notice: &ChatNotice) -> NoticeVisual {
-    match notice {
+    let icon = match notice {
         ChatNotice::Sub { .. }
         | ChatNotice::Resub { .. }
-        | ChatNotice::GiftPaidUpgrade
-        | ChatNotice::PrimePaidUpgrade { .. } => NoticeVisual {
-            icon: "👑",
-            accent: style::accent(),
-        },
-        ChatNotice::SubGift { .. } | ChatNotice::SubMysteryGift { .. } => NoticeVisual {
-            icon: "🎁",
-            accent: style::accent(),
-        },
-        ChatNotice::Raid { .. } => NoticeVisual {
-            icon: "⚡",
-            accent: style::accent(),
-        },
-        ChatNotice::Announcement { color } => {
-            let accent = match color.as_deref() {
-                Some("BLUE") => Color32::from_rgb(59, 130, 246),
-                Some("GREEN") => Color32::from_rgb(34, 197, 94),
-                Some("ORANGE") => Color32::from_rgb(249, 115, 22),
-                Some("PURPLE") => Color32::from_rgb(139, 92, 246),
-                _ => style::accent(),
-            };
-            NoticeVisual {
-                icon: "📣", accent
-            }
-        }
-        ChatNotice::Other(_) => NoticeVisual {
-            icon: "",
-            accent: style::accent(),
-        },
+        | ChatNotice::GiftPaidUpgrade { .. }
+        | ChatNotice::PrimePaidUpgrade { .. } => "👑",
+        ChatNotice::SubGift { .. }
+        | ChatNotice::SubMysteryGift { .. }
+        | ChatNotice::PayForward { .. }
+        | ChatNotice::RewardGift { .. } => "🎁",
+        ChatNotice::Raid { .. } | ChatNotice::Unraid => "⚡",
+        ChatNotice::Announcement { .. } => "📣",
+        ChatNotice::WatchStreak { .. } => "🔥",
+        ChatNotice::BitsBadgeTier { .. } => "💎",
+        ChatNotice::NewChatter => "👋",
+        ChatNotice::CharityDonation { .. } => "💜",
+        ChatNotice::Unknown { .. } => "",
+    };
+    let accent = match notice {
+        ChatNotice::Announcement { color } => announcement_accent(color.as_deref()),
+        _ => style::accent(),
+    };
+    NoticeVisual { icon, accent }
+}
+
+fn announcement_accent(color: Option<&str>) -> Color32 {
+    match color {
+        Some("BLUE") => Color32::from_rgb(59, 130, 246),
+        Some("GREEN") => Color32::from_rgb(34, 197, 94),
+        Some("ORANGE") => Color32::from_rgb(249, 115, 22),
+        Some("PURPLE") => Color32::from_rgb(139, 92, 246),
+        _ => style::accent(),
     }
 }
 
@@ -116,8 +116,8 @@ fn draw_notice_header(
     action: &mut LineAction,
 ) {
     let font = ctx.font;
-    let is_announcement = matches!(notice, ChatNotice::Announcement { .. });
     let header_text = line.system_text.as_deref().unwrap_or_default();
+    let title = notice.title();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
         if ctx.show_timestamps {
@@ -132,16 +132,45 @@ fn draw_notice_header(
         if notice.shows_sender_in_header() && !line.display.is_empty() {
             draw_clickable_author(ui, line, author_color, font, false, action);
         }
-        let label = if is_announcement {
-            RichText::new(header_text)
-                .size(font - 1.0)
-                .family(style::bold())
-                .color(vis.accent)
-        } else {
-            RichText::new(header_text).size(font).color(style::TEXT)
-        };
-        ui.label(label);
+        if title.is_none() {
+            ui.label(header_label(notice, header_text, font, vis.accent));
+        } else if let Some(points) = notice.points() {
+            draw_points(ui, points, font);
+        }
     });
+    // Con título (racha de visualizaciones), como Twitch: título en negrita y el texto debajo.
+    if let Some(title) = title {
+        ui.label(
+            RichText::new(title)
+                .size(font)
+                .family(style::bold())
+                .color(style::TEXT),
+        );
+        ui.label(RichText::new(header_text).size(font).color(style::TEXT));
+    }
+}
+
+/// Texto de la cabecera: los anuncios lo llevan en negrita con su color.
+fn header_label(notice: &ChatNotice, text: &str, font: f32, accent: Color32) -> RichText {
+    if matches!(notice, ChatNotice::Announcement { .. }) {
+        RichText::new(text)
+            .size(font - 1.0)
+            .family(style::bold())
+            .color(accent)
+    } else {
+        RichText::new(text).size(font).color(style::TEXT)
+    }
+}
+
+/// Puntos de canal ganados («+450»), tras el nombre.
+fn draw_points(ui: &mut egui::Ui, points: u64, font: f32) {
+    ui.label(
+        RichText::new(format!("+{}", format_thousands_es(points)))
+            .size(font - 1.0)
+            .family(style::bold())
+            .color(style::accent_soft()),
+    )
+    .on_hover_text("Puntos de canal ganados");
 }
 
 fn draw_notice_body(
@@ -267,7 +296,33 @@ mod tests {
             .icon,
             "👑"
         );
-        assert_eq!(notice_visual(&ChatNotice::GiftPaidUpgrade).icon, "👑");
+        assert_eq!(
+            notice_visual(&ChatNotice::GiftPaidUpgrade { gifter: None }).icon,
+            "👑"
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::WatchStreak {
+                user: "Ana".into(),
+                streams: 3,
+                points: None,
+            })
+            .icon,
+            "🔥"
+        );
+        assert_eq!(
+            notice_visual(&ChatNotice::BitsBadgeTier { threshold: 100 }).icon,
+            "💎"
+        );
+        assert_eq!(notice_visual(&ChatNotice::NewChatter).icon, "👋");
+        assert_eq!(notice_visual(&ChatNotice::Unraid).icon, "⚡");
+        assert_eq!(
+            notice_visual(&ChatNotice::CharityDonation {
+                amount: "5 USD".into(),
+                charity: "X".into(),
+            })
+            .icon,
+            "💜"
+        );
         assert_eq!(
             notice_visual(&ChatNotice::PrimePaidUpgrade {
                 plan: SubPlan::Tier1
@@ -328,7 +383,7 @@ mod tests {
         let cfg = crate::config::Config::default();
         style::apply(&ctx, &cfg);
 
-        let icons = ["👑", "🎁", "⚡", "📣", "↩", "✕"];
+        let icons = ["👑", "🎁", "⚡", "📣", "🔥", "💎", "👋", "💜", "↩", "✕"];
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in icons {
                 ui.label(RichText::new(icon).size(14.0));
@@ -432,6 +487,44 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "vamos equipo"),
             "mensaje del usuario esperado dentro de la tarjeta: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn watch_streak_card_has_points_title_text_and_message_like_twitch() {
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.display = "met4lix".into();
+        line.login = "met4lix".into();
+        line.text = "a por los 200".into();
+        line.tokens = vec![Token::Text("a por los 200".into())];
+        line.notice = Some(ChatNotice::WatchStreak {
+            user: "met4lix".into(),
+            streams: 120,
+            points: Some(450),
+        });
+        line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+        let texts = render_texts(&line);
+        let expected = [
+            "🔥",
+            "met4lix",
+            "+450",
+            "¡Racha de visualizaciones conseguida!",
+            "¡met4lix ha logrado una racha de 120 streams!",
+            "a por los 200",
+        ];
+        let positions: Vec<usize> = expected
+            .iter()
+            .map(|e| {
+                texts
+                    .iter()
+                    .position(|t| t == e)
+                    .unwrap_or_else(|| panic!("falta «{e}» en {texts:?}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "orden de cabecera, título, texto y mensaje: {texts:?}"
         );
     }
 

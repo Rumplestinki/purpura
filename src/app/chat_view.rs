@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::chat_list::mentions_strip;
 use super::chat_store::ChannelChat;
 use super::input_preview::input_preview_height;
 use super::notice_card::{NoticeRenderCtx, draw_notice_card};
@@ -11,7 +12,7 @@ use super::reply::{
     draw_line_context_menu,
 };
 use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
-use crate::chat::{ChatLine, ChatNotice, LineKind, Token};
+use crate::chat::{ChatLine, LineKind, Token};
 use crate::images::{ImageCache, ImgKind};
 
 /// Alto base reservado para la fila de entrada (campo de texto + espaciado).
@@ -19,6 +20,40 @@ const INPUT_ROW_BASE_H: f32 = 64.0;
 
 /// Pulso de la pestaña «Momentos (n)» al registrarse uno.
 const MOMENT_PULSE_SECS: f32 = 0.25;
+
+/// Título de la cabecera del chat sin la pestaña «Momentos» (como Twitch).
+const CHAT_TITLE: &str = "Chat del stream";
+/// Icono del botón de contraer el chat (flecha hacia la barra: «→|» de Twitch).
+pub(super) const COLLAPSE_ICON: &str = "⇥";
+
+/// Botón de contraer el chat, el primero de su cabecera. Devuelve si se ha pulsado.
+fn collapse_button(ui: &mut egui::Ui) -> bool {
+    ui.add(widgets::ghost_button(COLLAPSE_ICON, 15.0))
+        .on_hover_text("Contraer chat (H)")
+        .clicked()
+}
+
+/// Pestañas «Chat» y «Momentos (n)»; la segunda se tiñe un momento al registrarse uno.
+fn draw_chat_tabs(ui: &mut egui::Ui, tabs: &mut widgets::TabGroup, chat: &mut ChannelChat) {
+    if widgets::nav_tab(ui, tabs, "Chat", chat.tab == ChatTab::Chat, 13.0).clicked() {
+        chat.tab = ChatTab::Chat;
+    }
+    let moments_label = if chat.unread_moments > 0 {
+        format!("🔥 Momentos ({})", chat.unread_moments)
+    } else {
+        format!("Momentos ({})", chat.moments.len())
+    };
+    let since_moment = chat.last_moment_at.map(|at| at.elapsed());
+    let (pulse, pulsing) = moment_pulse(since_moment, style::motion(MOMENT_PULSE_SECS));
+    if pulsing {
+        ui.ctx().request_repaint();
+    }
+    let selected = chat.tab == ChatTab::Moments;
+    if widgets::nav_tab_tinted(ui, tabs, &moments_label, selected, 13.0, pulse).clicked() {
+        chat.tab = ChatTab::Moments;
+        chat.unread_moments = 0;
+    }
+}
 
 /// Tinte de acento (0–1) de la pestaña «Momentos (n)» `since` después del último momento y
 /// si hay que repintar en el siguiente fotograma: arranca teñida y vuelve a su color en
@@ -100,55 +135,11 @@ impl App {
             widgets::loading(ui);
             return;
         };
-
-        // Pestañas, herramientas y modos del chat en una sola fila (el canal ya se ve bajo el
-        // vídeo: no hace falta repetirlo aquí).
-        let modes = chat_modes(&chat);
-        let mut chat_tabs =
-            widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if widgets::nav_tab(ui, &mut chat_tabs, "Chat", chat.tab == ChatTab::Chat, 13.0)
-                .clicked()
-            {
-                chat.tab = ChatTab::Chat;
-            }
-            let moments_label = if chat.unread_moments > 0 {
-                format!("🔥 Momentos ({})", chat.unread_moments)
-            } else {
-                format!("Momentos ({})", chat.moments.len())
-            };
-            let since_moment = chat.last_moment_at.map(|at| at.elapsed());
-            let (pulse, pulsing) = moment_pulse(since_moment, style::motion(MOMENT_PULSE_SECS));
-            if pulsing {
-                ui.ctx().request_repaint();
-            }
-            if widgets::nav_tab_tinted(
-                ui,
-                &mut chat_tabs,
-                &moments_label,
-                chat.tab == ChatTab::Moments,
-                13.0,
-                pulse,
-            )
-            .clicked()
-            {
-                chat.tab = ChatTab::Moments;
-                chat.unread_moments = 0;
-            }
-            let popped = self.chat_window;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.chat_tools_row(ui, &mut chat, popped);
-                mode_tags(ui, &modes);
-            });
-        });
-        let line = ui.cursor().top() - 1.0;
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            line,
-            egui::Stroke::new(1.0, style::border()),
-        );
-        chat_tabs.finish(ui);
+        // Sin la pestaña «Momentos» sólo queda el chat.
+        if !self.cfg.moments_tab {
+            chat.tab = ChatTab::Chat;
+        }
+        self.draw_chat_header(ui, &mut chat);
         ui.add_space(4.0);
 
         match chat.tab {
@@ -159,6 +150,41 @@ impl App {
             }
         }
         self.chats.insert(login.to_string(), chat);
+    }
+
+    /// Cabecera del chat en una sola fila: contraer (arriba a la izquierda, como Twitch), el
+    /// título o las pestañas y, a la derecha, herramientas y modos (el canal ya se ve bajo el
+    /// vídeo: no hace falta repetirlo aquí).
+    fn draw_chat_header(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
+        let modes = chat_modes(chat);
+        let popped = self.chat_window;
+        let mut tabs =
+            widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            // En la ventana aparte no se contrae: se cierra la ventana.
+            if !popped && collapse_button(ui) {
+                self.toggle_chat();
+                ui.ctx().request_repaint();
+            }
+            if self.cfg.moments_tab {
+                draw_chat_tabs(ui, &mut tabs, chat);
+            } else {
+                ui.add_space(4.0);
+                ui.label(widgets::heading(CHAT_TITLE, 13.0));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.chat_tools_row(ui, chat, popped);
+                mode_tags(ui, &modes);
+            });
+        });
+        let line = ui.cursor().top() - 1.0;
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            line,
+            egui::Stroke::new(1.0, style::border()),
+        );
+        tabs.finish(ui);
     }
 
     /// Nombre visible del canal (el de la API si ya se conoce).
@@ -173,6 +199,10 @@ impl App {
     fn draw_chat_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         // La confirmación de moderación va arriba: así se reserva su sitio antes de medir la lista.
         self.draw_pending(ui, chat);
+        if chat.only_mentions && chat.user_card.is_none() && mentions_strip(ui) {
+            chat.only_mentions = false;
+            chat.jump_bottom = true;
+        }
 
         let preview_tokens = self.cached_input_preview(ui.ctx(), chat);
         let preview_h = if preview_tokens.is_some() {
@@ -350,7 +380,7 @@ pub(super) fn draw_line_with_ctx(
     images: &mut ImageCache,
 ) -> LineAction {
     if let Some(notice) = &line.notice
-        && !matches!(notice, ChatNotice::Other(_))
+        && notice.has_card()
     {
         let nctx = NoticeRenderCtx {
             font: ctx.font,
@@ -724,6 +754,7 @@ pub(super) fn history_divider(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::ChatNotice;
 
     #[test]
     fn moment_pulse_tints_then_returns_to_normal_in_250_ms() {
@@ -750,6 +781,89 @@ mod tests {
                 moment_pulse(Some(Duration::from_millis(n)), dur),
                 (0.0, false)
             );
+        }
+    }
+
+    /// Textos de la cabecera y la lista del chat de `canal` con la configuración de `app`.
+    fn chat_texts(app: &mut App) -> Vec<String> {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &app.cfg);
+        if !app.chats.contains_key("canal") {
+            app.chats
+                .insert("canal".into(), ChannelChat::new("canal", 1.0));
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_focused_chat(ui, "canal");
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_without_moments_has_collapse_button_and_twitch_title() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chats.insert("canal".into(), {
+            let mut chat = ChannelChat::new("canal", 1.0);
+            chat.tab = ChatTab::Moments;
+            chat
+        });
+        let texts = chat_texts(&mut app);
+        assert_eq!(texts.first().map(String::as_str), Some(COLLAPSE_ICON));
+        assert!(texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Momentos")), "{texts:?}");
+        assert_eq!(app.chats["canal"].tab, ChatTab::Chat, "vuelve al chat");
+
+        app.cfg.moments_tab = true;
+        let texts = chat_texts(&mut app);
+        assert_eq!(texts.first().map(String::as_str), Some(COLLAPSE_ICON));
+        assert!(texts.iter().any(|t| t == "Chat"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Momentos (0)"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+    }
+
+    #[test]
+    fn popped_chat_window_has_no_collapse_button() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chat_window = true;
+        let texts = chat_texts(&mut app);
+        assert!(!texts.iter().any(|t| t == COLLAPSE_ICON), "{texts:?}");
+        assert!(texts.iter().any(|t| t == CHAT_TITLE), "{texts:?}");
+    }
+
+    #[test]
+    fn mentions_strip_appears_only_with_only_mentions() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        let strip = "Mostrando solo tus menciones";
+        assert!(!chat_texts(&mut app).iter().any(|t| t == strip));
+        app.chats.get_mut("canal").expect("canal").only_mentions = true;
+        assert!(chat_texts(&mut app).iter().any(|t| t == strip));
+    }
+
+    #[test]
+    fn collapse_and_expand_icons_have_real_glyphs() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let icons = [COLLAPSE_ICON, super::super::modes::EXPAND_ICON];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for icon in icons {
+                ui.label(RichText::new(icon).size(15.0));
+            }
+        });
+        out.textures_delta.clear();
+        for icon in icons {
+            let glyph = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == icon => {
+                    t.galley.rows.first()?.glyphs.first().map(|g| g.chr)
+                }
+                _ => None,
+            });
+            assert_eq!(glyph, icon.chars().next(), "glifo de {icon}");
         }
     }
 
@@ -896,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn other_notice_renders_author_colon_text_without_notice_card() {
+    fn unknown_notice_renders_only_the_user_message_highlighted() {
         let ctx = egui::Context::default();
         let cfg = crate::config::Config::default();
         style::apply(&ctx, &cfg);
@@ -906,13 +1020,15 @@ mod tests {
             .unwrap();
         let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
         let empty_badges = BadgeMap::new();
-        let mut line =
-            super::super::chat_store::make_system_line("canal", "Alguien unlocked 1000 bits badge");
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.system_text = None;
         line.display = "Alguien".into();
         line.login = "alguien".into();
         line.text = "buen directo".into();
         line.tokens = vec![Token::Text("buen directo".into())];
-        line.notice = Some(ChatNotice::Other("Alguien unlocked 1000 bits badge".into()));
+        line.notice = Some(ChatNotice::Unknown {
+            msg_id: "inventado".into(),
+        });
         let lctx = LineRenderCtx {
             font: 14.0,
             is_mod: false,
@@ -938,19 +1054,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            texts
-                .iter()
-                .any(|t| t == "Alguien unlocked 1000 bits badge"),
-            "debe mostrar el system_text: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "Alguien:"),
-            "Other debe volver a mostrar 'nombre:': {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t == "buen directo"),
-            "Other debe mostrar el texto del usuario: {texts:?}"
+        assert_eq!(
+            texts,
+            vec!["Alguien:".to_string(), "buen directo".to_string()],
+            "sólo el nombre y el mensaje, sin texto de aviso"
         );
         let has_orig_bg = out.shapes.iter().any(|c| {
             matches!(
@@ -960,7 +1067,7 @@ mod tests {
         });
         assert!(
             has_orig_bg,
-            "Other sin tarjeta nueva debe usar el fondo original de sistema"
+            "el aviso desconocido debe ir resaltado con el fondo de sistema"
         );
     }
 }

@@ -305,6 +305,7 @@ impl App {
         let mut toggle_about = false;
         let mut go_category: Option<(String, String)> = None;
         let set = layout::InfoSet::for_width(ui.available_width());
+        let buttons_w = set.buttons_width() + self.show_chat_button_width();
         ui.horizontal(|ui| {
             let r = widgets::avatar(ui, &mut self.images, &avatar, &login, 46.0);
             if matches!(source, Some(Source::Live { .. })) && status == TileStatus::Playing {
@@ -318,8 +319,8 @@ impl App {
                 go_channel = true;
             }
             ui.add_space(4.0);
-            // Deja sitio a los botones de la derecha («Mosaico», «Abrir en Twitch»).
-            let text_w = (ui.available_width() - set.buttons_width()).max(120.0);
+            // Deja sitio a los botones de la derecha («Mosaico», «Abrir en Twitch», «⇤»).
+            let text_w = (ui.available_width() - buttons_w).max(120.0);
             let title = match &source {
                 Some(Source::Vod { title, .. }) | Some(Source::Clip { title, .. }) => title.clone(),
                 _ => info
@@ -407,6 +408,7 @@ impl App {
                     .on_hover_text(&title);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.show_chat_button(ui);
                 if !login.is_empty() {
                     let (twitch, mosaic) = if set.icon_buttons {
                         ("↗", "⊞")
@@ -428,24 +430,8 @@ impl App {
                     {
                         add_mosaic = true;
                     }
-                    let about = if set.icon_buttons {
-                        "ℹ"
-                    } else {
-                        "ℹ Acerca de"
-                    };
-                    let hint = if about_fits {
-                        "Acerca de: descripción, redes, horario y etiquetas (I)"
-                    } else {
-                        "Acerca de (la ventana es baja: se abre la página del canal)"
-                    };
                     let open = self.cfg.about_open && about_fits;
-                    if ui
-                        .add(egui::Button::new(about).selected(open))
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        toggle_about = true;
-                    }
+                    toggle_about = about_button(ui, set.icon_buttons, open, about_fits);
                 }
             });
         });
@@ -469,6 +455,20 @@ impl App {
             );
         }
     }
+}
+
+/// Botón «Acerca de» de la franja de información; `fits`: hay alto para desplegarlo bajo el
+/// vídeo (si no, lleva a la página del canal). Devuelve si se ha pulsado.
+fn about_button(ui: &mut egui::Ui, icon_only: bool, open: bool, fits: bool) -> bool {
+    let label = if icon_only { "ℹ" } else { "ℹ Acerca de" };
+    let hint = if fits {
+        "Acerca de: descripción, redes, horario y etiquetas (I)"
+    } else {
+        "Acerca de (la ventana es baja: se abre la página del canal)"
+    };
+    ui.add(egui::Button::new(label).selected(open))
+        .on_hover_text(hint)
+        .clicked()
 }
 
 fn status_text(t: &Tile) -> String {

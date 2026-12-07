@@ -101,6 +101,11 @@ pub struct Config {
     pub bot_names: Vec<String>,
     pub highlight_words: Vec<String>,
     pub hidden_words: Vec<String>,
+    /// Pestaña «Momentos» del chat. Apagada por defecto, también en configuraciones guardadas
+    /// antes de existir; apagada, el detector no hace nada.
+    #[serde(default)]
+    pub moments_tab: bool,
+    /// Con la pestaña encendida, detectar los picos de actividad.
     pub moments_enabled: bool,
     pub moments_sensitivity: f32,
 
@@ -195,6 +200,7 @@ impl Default for Config {
             bot_names: DEFAULT_BOTS.iter().map(|s| s.to_string()).collect(),
             highlight_words: Vec::new(),
             hidden_words: Vec::new(),
+            moments_tab: false,
             moments_enabled: true,
             moments_sensitivity: 1.0,
             notifications: true,
@@ -340,6 +346,11 @@ impl Config {
         self.recent_channels.insert(0, login);
         self.recent_channels.truncate(20);
     }
+
+    /// Se buscan momentos sólo con la pestaña «Momentos» y la detección encendidas.
+    pub fn moments_active(&self) -> bool {
+        self.moments_tab && self.moments_enabled
+    }
 }
 
 /// Decide si las herramientas de moderación están activas: respeta la preferencia explícita
@@ -459,6 +470,26 @@ mod tests {
         assert_eq!(cfg.client_id, "z");
         assert_eq!(cfg.preferred_quality, "best");
         assert!(!cfg.bot_names.is_empty());
+    }
+
+    #[test]
+    fn moments_tab_is_off_by_default_and_for_saved_configs() {
+        let fresh = Config::default();
+        assert!(!fresh.moments_tab && !fresh.moments_active());
+
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy","moments_enabled":true}"#)
+                .expect("json antiguo");
+        assert!(
+            !legacy.moments_tab && !legacy.moments_active(),
+            "una configuración guardada sin el campo debe cargar con la pestaña apagada"
+        );
+
+        let on: Config = serde_json::from_str(r#"{"moments_tab":true}"#).expect("json");
+        assert!(on.moments_tab && on.moments_active());
+        let no_detection: Config =
+            serde_json::from_str(r#"{"moments_tab":true,"moments_enabled":false}"#).expect("json");
+        assert!(!no_detection.moments_active());
     }
 
     #[test]
