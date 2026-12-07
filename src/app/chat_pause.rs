@@ -613,6 +613,7 @@ pub(super) mod test_support {
             chat_window: false,
             chat_window_framed: false,
             open_input: String::new(),
+            open_suggest: Default::default(),
             search_input: String::new(),
             notices: std::collections::VecDeque::new(),
             pending_channel: None,

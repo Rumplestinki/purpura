@@ -132,21 +132,22 @@ impl App {
                     .on_hover_text("Añadir al mosaico")
                     .clicked()
                 {
-                    actions.mosaic = Some(self.open_input.clone());
+                    actions.mosaic = Some(self.open_channel_target());
                 }
                 let play = ui
                     .add(widgets::ghost_button("▶", 13.0))
                     .on_hover_text("Ver")
                     .clicked();
                 let width = ui.available_width();
-                let edit =
-                    widgets::search_field(ui, &mut self.open_input, "#", "nombre o enlace", width);
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if play || enter {
-                    actions.open = Some(self.open_input.clone());
+                let field = self.open_channel_field(ui, width, row.x);
+                if play {
+                    actions.open = Some(self.open_channel_target());
+                } else if let Some(c) = field.chosen {
+                    actions.open = Some(c);
                 }
             },
         );
+        self.open_channel_hint(ui);
         ui.add_space(6.0);
     }
 
@@ -271,11 +272,11 @@ impl App {
 
     fn apply_side_list_actions(&mut self, actions: SideListActions) {
         if let Some(c) = actions.open {
-            self.open_input.clear();
+            self.clear_open_input();
             self.open_live(None, &c);
         }
         if let Some(c) = actions.mosaic {
-            self.open_input.clear();
+            self.clear_open_input();
             self.add_to_mosaic(&c);
         }
         if let Some(c) = actions.channel_page {
@@ -374,7 +375,7 @@ fn side_row(
 }
 
 /// Texto de una línea recortado con «…» al ancho dado.
-fn truncated(
+pub(super) fn truncated(
     painter: &egui::Painter,
     text: &str,
     font: egui::FontId,
