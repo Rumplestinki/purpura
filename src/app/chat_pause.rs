@@ -568,6 +568,7 @@ pub(super) mod test_support {
             followed_error: None,
             top_games: super::super::Loadable::Idle,
             home: Default::default(),
+            following_extra: Default::default(),
             streams: std::collections::HashMap::new(),
             streams_cache: Default::default(),
             search: (String::new(), super::super::Loadable::Idle),

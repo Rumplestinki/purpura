@@ -2,20 +2,23 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
 use super::widgets::{self, CardClick};
 use super::{App, Event, ExploreTab, Loadable, Page, browse, feeds, session, style};
 use crate::helix;
+use crate::images::ImageCache;
 
 /// Máximo de tarjetas por sección en Inicio (tanto en directos como en categorías).
-const MAX_SECTION_CARDS: usize = 16;
+pub(super) const MAX_SECTION_CARDS: usize = 16;
 /// Directos solicitados por cada categoría para construir las recomendaciones.
 const RECOMMENDED_PER_CATEGORY: usize = 20;
 /// Número máximo de categorías seguidas en directo que alimentan las recomendaciones.
 const TOP_CATEGORY_LIMIT: usize = 3;
+/// Espera mínima tras un fallo en recomendados antes de reintentarlo automáticamente.
+const RECOMMENDED_RETRY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 
 /// Clave de caché para recomendaciones, determinada por las categorías elegidas y el idioma.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +46,7 @@ pub(super) struct HomeState {
     pub recommended: Loadable<Vec<helix::Stream>>,
     pub recommended_key: Option<RecoKey>,
     pub recommended_at: Option<Instant>,
+    pub recommended_failed_at: Option<Instant>,
     pub recommended_inflight: Option<(u64, RecoKey)>,
     next_req_id: u64,
     pub featured_expanded: bool,
@@ -61,6 +65,18 @@ impl HomeState {
         match &self.recommended {
             Loadable::Ready(list) => Some(list.as_slice()),
             _ => None,
+        }
+    }
+
+    /// Elimina de los recomendados en caché cualquier canal que ya aparezca entre los seguidos.
+    pub fn purge_followed_recommendations(
+        &mut self,
+        followed: &[helix::FollowedChannel],
+        followed_live: &[helix::Stream],
+    ) {
+        if let Loadable::Ready(list) = &mut self.recommended {
+            let followed_ids = collect_followed_ids(followed, followed_live);
+            list.retain(|s| !followed_ids.contains(&s.user_id));
         }
     }
 
@@ -106,7 +122,7 @@ pub(super) fn top_followed_categories(followed_live: &[helix::Stream]) -> Vec<St
         .collect()
 }
 
-fn collect_followed_ids(
+pub(super) fn collect_followed_ids(
     followed: &[helix::FollowedChannel],
     followed_live: &[helix::Stream],
 ) -> HashSet<String> {
@@ -197,7 +213,7 @@ async fn fetch_category_streams(
     Ok(lists)
 }
 
-fn section_header(
+pub(super) fn section_header(
     ui: &mut egui::Ui,
     title: &str,
     refresh_tip: Option<&str>,
@@ -239,10 +255,17 @@ fn section_header(
     (refresh, explore)
 }
 
-fn retry_error(ui: &mut egui::Ui, message: &str) -> bool {
+pub(super) fn retry_error(ui: &mut egui::Ui, message: &str) -> bool {
     ui.label(RichText::new(message).color(style::WARN));
     ui.add_space(4.0);
     ui.button("Reintentar").clicked()
+}
+
+pub(super) enum StreamSectionAction {
+    None,
+    Retry,
+    Open(String),
+    Mosaic(String),
 }
 
 fn box_art_url(game: &helix::Game) -> String {
@@ -258,7 +281,7 @@ impl App {
         self.load_home_recommendations(now, false);
     }
 
-    fn reload_home_recommendations(&mut self) {
+    pub(super) fn reload_home_recommendations(&mut self) {
         self.load_home_recommendations(Instant::now(), true);
     }
 
@@ -281,6 +304,13 @@ impl App {
         }
         let same_key = self.home.recommended_key.as_ref() == Some(&key);
         if !force && same_key {
+            if self
+                .home
+                .recommended_failed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RECOMMENDED_RETRY_COOLDOWN)
+            {
+                return;
+            }
             match &self.home.recommended {
                 Loadable::Loading => return,
                 Loadable::Ready(_)
@@ -296,6 +326,7 @@ impl App {
         if !same_key || !matches!(self.home.recommended, Loadable::Ready(_)) {
             self.home.recommended = Loadable::Loading;
         }
+        self.home.recommended_failed_at = None;
         let req_id = self.home.next_request_id();
         self.home.recommended_inflight = Some((req_id, key.clone()));
         self.home.recommended_key = Some(key.clone());
@@ -359,8 +390,10 @@ impl App {
                         self.home.recommended = Loadable::Ready(list);
                         self.home.recommended_key = Some(key);
                         self.home.recommended_at = Some(Instant::now());
+                        self.home.recommended_failed_at = None;
                     }
                     Err(e) => {
+                        self.home.recommended_failed_at = Some(Instant::now());
                         if self.home.recommended_key.as_ref() == Some(&key)
                             && matches!(self.home.recommended, Loadable::Ready(_))
                         {
@@ -397,34 +430,33 @@ impl App {
 
     fn home_featured_section(&mut self, ui: &mut egui::Ui) {
         let (refresh, explore) = section_header(ui, "Destacados", Some("Actualizar"), true);
-        let lang = self.cfg.explore_language.clone();
-        let key = feeds::streams_cache_key(None, lang.as_deref());
+        let key = feeds::streams_cache_key(None, self.cfg.explore_language.as_deref());
         if refresh {
-            self.load_streams(key.clone(), None, lang.clone());
+            let lang = self.cfg.explore_language.clone();
+            self.load_streams(key.clone(), None, lang);
         }
         if explore {
             self.explore_tab = ExploreTab::Streams;
             self.navigate(Page::Explore);
             return;
         }
-        let state = match self.streams.get(&key) {
-            Some(Loadable::Ready(list)) => {
-                Loadable::Ready(list.iter().take(MAX_SECTION_CARDS).cloned().collect())
-            }
-            Some(Loadable::Failed(e)) => Loadable::Failed(e.clone()),
-            _ => Loadable::Loading,
-        };
-        let empty_msg = if lang.is_some() {
+        let empty_msg = if self.cfg.explore_language.is_some() {
             "No hay directos en este idioma ahora mismo."
         } else {
             "No hay directos disponibles ahora mismo."
         };
-        let mut expanded = self.home.featured_expanded;
-        let retry = self.draw_stream_section(ui, &state, &mut expanded, empty_msg);
-        self.home.featured_expanded = expanded;
-        if retry {
-            self.load_streams(key, None, lang);
-        }
+        let action = draw_stream_section(
+            ui,
+            &mut self.images,
+            &self.avatars,
+            self.streams.get(&key),
+            &mut self.home.featured_expanded,
+            empty_msg,
+        );
+        self.apply_stream_section_action(action, |app| {
+            let lang = app.cfg.explore_language.clone();
+            app.load_streams(key, None, lang);
+        });
         ui.add_space(18.0);
     }
 
@@ -449,68 +481,30 @@ impl App {
         if refresh {
             self.reload_home_recommendations();
         }
-        let state = match &self.home.recommended {
-            Loadable::Ready(list) => {
-                Loadable::Ready(list.iter().take(MAX_SECTION_CARDS).cloned().collect())
-            }
-            Loadable::Failed(e) => Loadable::Failed(e.clone()),
-            Loadable::Loading | Loadable::Idle => Loadable::Loading,
-        };
-        let mut expanded = self.home.recommended_expanded;
-        let retry = self.draw_stream_section(
+        let action = draw_stream_section(
             ui,
-            &state,
-            &mut expanded,
+            &mut self.images,
+            &self.avatars,
+            Some(&self.home.recommended),
+            &mut self.home.recommended_expanded,
             "No encontramos directos nuevos en tus categorías ahora mismo.",
         );
-        self.home.recommended_expanded = expanded;
-        if retry {
-            self.reload_home_recommendations();
-        }
+        self.apply_stream_section_action(action, |app| app.reload_home_recommendations());
         ui.add_space(18.0);
     }
 
-    fn draw_stream_section(
+    pub(super) fn apply_stream_section_action(
         &mut self,
-        ui: &mut egui::Ui,
-        state: &Loadable<Vec<helix::Stream>>,
-        expanded: &mut bool,
-        empty_msg: &str,
-    ) -> bool {
-        match state {
-            Loadable::Ready(list) if list.is_empty() => {
-                ui.label(widgets::dim(empty_msg));
-                false
-            }
-            Loadable::Ready(list) => {
-                let mut open = None;
-                let mut mosaic = None;
-                widgets::expandable_grid(
-                    ui,
-                    280.0,
-                    list.len(),
-                    MAX_SECTION_CARDS,
-                    expanded,
-                    |ui, i, w| match browse::stream_card_click(
-                        ui,
-                        &mut self.images,
-                        &self.avatars,
-                        &list[i],
-                        w,
-                        false,
-                    ) {
-                        CardClick::Open => open = Some(list[i].user_login.clone()),
-                        CardClick::Secondary => mosaic = Some(list[i].user_login.clone()),
-                        CardClick::None => {}
-                    },
-                );
-                self.handle_stream_card_actions(open, mosaic);
-                false
-            }
-            Loadable::Failed(e) => retry_error(ui, e),
-            Loadable::Loading | Loadable::Idle => {
-                widgets::loading(ui);
-                false
+        action: StreamSectionAction,
+        on_retry: impl FnOnce(&mut Self),
+    ) {
+        match action {
+            StreamSectionAction::None => {}
+            StreamSectionAction::Retry => on_retry(self),
+            StreamSectionAction::Open(login) => self.open_live(None, &login),
+            StreamSectionAction::Mosaic(login) => {
+                self.add_to_mosaic(&login);
+                self.notice(format!("{login} añadido al mosaico"));
             }
         }
     }
@@ -531,26 +525,19 @@ impl App {
             self.navigate(Page::Explore);
             return;
         }
-        let state: Loadable<Vec<helix::Game>> = match &self.top_games {
-            Loadable::Ready(list) => {
-                Loadable::Ready(list.iter().take(MAX_SECTION_CARDS).cloned().collect())
-            }
-            Loadable::Failed(e) => Loadable::Failed(e.clone()),
-            Loadable::Loading | Loadable::Idle => Loadable::Loading,
-        };
-        match state {
+        let mut go = None;
+        let mut reload = false;
+        match &self.top_games {
             Loadable::Ready(games) if games.is_empty() => {
                 ui.label(widgets::dim("No hay categorías disponibles ahora mismo."));
             }
             Loadable::Ready(games) => {
-                let mut go = None;
-                let mut expanded = self.home.categories_expanded;
                 widgets::expandable_grid(
                     ui,
                     150.0,
                     games.len(),
                     MAX_SECTION_CARDS,
-                    &mut expanded,
+                    &mut self.home.categories_expanded,
                     |ui, i, w| {
                         let g = &games[i];
                         let url = box_art_url(g);
@@ -562,17 +549,76 @@ impl App {
                         }
                     },
                 );
-                self.home.categories_expanded = expanded;
-                if let Some(p) = go {
-                    self.navigate(p);
-                }
             }
             Loadable::Failed(e) => {
-                if retry_error(ui, &e) {
-                    self.load_top_games();
-                }
+                reload = retry_error(ui, e);
             }
             Loadable::Loading | Loadable::Idle => widgets::loading(ui),
         }
+        if let Some(p) = go {
+            self.navigate(p);
+        } else if reload {
+            self.load_top_games();
+        }
+    }
+}
+
+pub(super) fn draw_stream_section(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    avatars: &HashMap<String, String>,
+    state: Option<&Loadable<Vec<helix::Stream>>>,
+    expanded: &mut bool,
+    empty_msg: &str,
+) -> StreamSectionAction {
+    match state {
+        Some(Loadable::Ready(list)) => {
+            draw_stream_by_index(ui, images, avatars, list.len(), expanded, empty_msg, |i| {
+                &list[i]
+            })
+        }
+        Some(Loadable::Failed(e)) => {
+            if retry_error(ui, e) {
+                StreamSectionAction::Retry
+            } else {
+                StreamSectionAction::None
+            }
+        }
+        Some(Loadable::Loading | Loadable::Idle) | None => {
+            widgets::loading(ui);
+            StreamSectionAction::None
+        }
+    }
+}
+
+pub(super) fn draw_stream_by_index<'a>(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    avatars: &HashMap<String, String>,
+    count: usize,
+    expanded: &mut bool,
+    empty_msg: &str,
+    get: impl Fn(usize) -> &'a helix::Stream,
+) -> StreamSectionAction {
+    if count == 0 {
+        ui.label(widgets::dim(empty_msg));
+        return StreamSectionAction::None;
+    }
+    let mut open = None;
+    let mut mosaic = None;
+    widgets::expandable_grid(ui, 280.0, count, MAX_SECTION_CARDS, expanded, |ui, i, w| {
+        let s = get(i);
+        match browse::stream_card_click(ui, images, avatars, s, w, false) {
+            CardClick::Open => open = Some(s.user_login.clone()),
+            CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+            CardClick::None => {}
+        }
+    });
+    if let Some(c) = open {
+        StreamSectionAction::Open(c)
+    } else if let Some(c) = mosaic {
+        StreamSectionAction::Mosaic(c)
+    } else {
+        StreamSectionAction::None
     }
 }

@@ -1,6 +1,7 @@
 //! Cliente de la API oficial Helix de Twitch (https://dev.twitch.tv/docs/api/).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
@@ -116,6 +117,12 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// Indica si el error corresponde a una respuesta HTTP `429 Too Many Requests` de Helix.
+pub fn is_rate_limited(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HttpError>()
+        .is_some_and(|e| e.status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+}
+
 fn is_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<HttpError>()
         .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND)
@@ -217,6 +224,8 @@ pub struct ChannelResult {
 pub struct Video {
     pub id: String,
     pub user_login: String,
+    #[serde(default)]
+    pub user_name: String,
     pub title: String,
     #[serde(default)]
     pub created_at: String,
@@ -291,6 +300,8 @@ pub struct Helix {
     http: reqwest::Client,
     store: SessionStore,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Último `Ratelimit-Remaining` recibido de Helix (`-1` si aún no se conoce).
+    rate_limit_remaining: Arc<AtomicI64>,
 }
 
 impl Helix {
@@ -299,6 +310,24 @@ impl Helix {
             http,
             store,
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            rate_limit_remaining: Arc::new(AtomicI64::new(-1)),
+        }
+    }
+
+    /// Último valor conocido de la cabecera `Ratelimit-Remaining` devuelto por Helix.
+    pub fn rate_limit_remaining(&self) -> Option<u32> {
+        let value = self.rate_limit_remaining.load(Ordering::Relaxed);
+        u32::try_from(value).ok()
+    }
+
+    fn record_rate_limit(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(val) = headers
+            .get("ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            self.rate_limit_remaining
+                .store(i64::from(val), Ordering::Relaxed);
         }
     }
 
@@ -336,6 +365,7 @@ impl Helix {
                 req = req.json(body);
             }
             let resp = req.send().await.with_context(|| format!("Helix {path}"))?;
+            self.record_rate_limit(resp.headers());
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
                 retried = true;
                 if self.refresh_session(&session, version).await? {
@@ -576,9 +606,19 @@ impl Helix {
 
     /// Horario publicado. Twitch responde 404 si el canal no tiene: se trata como vacío.
     pub async fn schedule(&self, broadcaster_id: &str) -> anyhow::Result<Schedule> {
+        self.schedule_with_limit(broadcaster_id, SCHEDULE_ITEMS)
+            .await
+    }
+
+    /// Horario publicado con límite `first` configurable (1..=25). Twitch responde 404 si no tiene.
+    pub async fn schedule_with_limit(
+        &self,
+        broadcaster_id: &str,
+        first: usize,
+    ) -> anyhow::Result<Schedule> {
         let query = [
             ("broadcaster_id", broadcaster_id.to_string()),
-            ("first", SCHEDULE_ITEMS.to_string()),
+            ("first", first.clamp(1, 25).to_string()),
         ];
         match self.get_data::<Schedule>("/schedule", &query).await {
             Ok(s) => Ok(s.unwrap_or_default()),
@@ -645,11 +685,20 @@ impl Helix {
     }
 
     pub async fn videos(&self, user_id: &str) -> anyhow::Result<Vec<Video>> {
+        self.videos_with_limit(user_id, 30).await
+    }
+
+    /// Vídeos archivados de un usuario con límite `first` configurable (1..=100).
+    pub async fn videos_with_limit(
+        &self,
+        user_id: &str,
+        first: usize,
+    ) -> anyhow::Result<Vec<Video>> {
         self.get_list(
             "/videos",
             &[
                 ("user_id", user_id.to_string()),
-                ("first", "30".into()),
+                ("first", first.clamp(1, 100).to_string()),
                 ("type", "archive".into()),
             ],
         )
