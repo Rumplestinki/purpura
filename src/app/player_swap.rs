@@ -728,13 +728,7 @@ impl App {
                     self.direct_cache.insert(key, probe, urls, Instant::now());
                 }
             }
-            Err(err) => {
-                let login = swap.req.source.login().to_string();
-                self.abort_swap(
-                    swap_id,
-                    Some(format!("No se pudo cambiar la calidad de {login}: {err}")),
-                );
-            }
+            Err(err) => self.fail_swap(swap_id, err),
         }
     }
 
@@ -742,47 +736,36 @@ impl App {
         let Some(swap) = self.swaps.active_by_id_mut(swap_id) else {
             return;
         };
-        match ev {
-            MpvEvent::Prop(name, v) if name == "video-params" => {
-                if swap.on_video_params_json(&v) {
-                    self.commit_swap(swap_id);
+        let ready = match ev {
+            MpvEvent::Prop(name, v) if name == "video-params" => swap.on_video_params_json(&v),
+            MpvEvent::Event(name, _) if name == "playback-restart" => swap.on_playback_restart(),
+            MpvEvent::Event(name, msg) if name == "end-file" => {
+                if swap.stage != SwapStage::Ready
+                    && let Some(detail) = end_file_error(&msg)
+                {
+                    self.fail_swap(swap_id, detail);
                 }
+                return;
             }
-            MpvEvent::Event(name, msg) => match name.as_str() {
-                "playback-restart" => {
-                    if swap.on_playback_restart() {
-                        self.commit_swap(swap_id);
-                    }
-                }
-                "end-file" => {
-                    let reason = msg.get("reason").and_then(Value::as_str).unwrap_or("");
-                    if matches!(reason, "error" | "eof") && swap.stage != SwapStage::Ready {
-                        let login = swap.req.source.login().to_string();
-                        let detail = msg
-                            .get("file_error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("el nuevo flujo se cerró");
-                        self.abort_swap(
-                            swap_id,
-                            Some(format!(
-                                "No se pudo cambiar la calidad de {login}: {detail}"
-                            )),
-                        );
-                    }
-                }
-                _ => {}
-            },
             MpvEvent::Closed | MpvEvent::StartupExited(_) => {
-                let login = swap.req.source.login().to_string();
-                self.abort_swap(
-                    swap_id,
-                    Some(format!(
-                        "No se pudo cambiar la calidad de {login}: el reproductor nuevo falló."
-                    )),
-                );
+                self.fail_swap(swap_id, "el reproductor nuevo falló.");
+                return;
             }
-            _ => {}
+            _ => false,
+        };
+        if ready {
+            self.commit_swap(swap_id);
         }
+    }
+
+    /// Aborta el cambio `swap_id` con el aviso «No se pudo cambiar la calidad de {login}: …».
+    fn fail_swap(&mut self, swap_id: u64, detail: impl std::fmt::Display) {
+        let Some(swap) = self.swaps.active_by_id_mut(swap_id) else {
+            return;
+        };
+        let login = swap.req.source.login().to_string();
+        let msg = format!("No se pudo cambiar la calidad de {login}: {detail}");
+        self.abort_swap(swap_id, Some(msg));
     }
 
     pub(super) fn handle_player_swap_timeout(&mut self, _tile_id: u64, swap_id: u64) {
@@ -934,6 +917,15 @@ impl App {
             win::destroy(old_host);
         }
     }
+}
+
+/// Detalle de un `end-file` del mpv nuevo que hace fallar el cambio (error o fin del flujo);
+/// `None` en los demás motivos (`stop`, `quit`, `redirect`…).
+fn end_file_error(msg: &Value) -> Option<String> {
+    let reason = msg.get("reason").and_then(Value::as_str)?;
+    let detail = msg.get("file_error").and_then(Value::as_str);
+    matches!(reason, "error" | "eof")
+        .then(|| detail.unwrap_or("el nuevo flujo se cerró").to_string())
 }
 
 #[cfg(test)]

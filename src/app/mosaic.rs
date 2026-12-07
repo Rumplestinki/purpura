@@ -465,33 +465,8 @@ impl App {
             .pending_swap_quality(t.id)
             .unwrap_or_else(|| t.quality.clone());
         let current = t.battery_prev.clone().unwrap_or_else(|| playing.clone());
-        let single_view = self.tiles.len() <= 1 || self.solo_idx() == Some(idx);
-        let (want, px_w) = if single_view {
-            if current == modes::AUDIO_ONLY || playing == modes::AUDIO_ONLY {
-                return false;
-            }
-            let target = t
-                .manual_quality
-                .as_deref()
-                .unwrap_or(&self.cfg.preferred_quality);
-            if current == target {
-                return false;
-            }
-            (target.to_string(), None)
-        } else {
-            let Some(px_w) = t.video_px_w else {
-                return false;
-            };
-            let Some(want) = size_quality(
-                &current,
-                px_w,
-                &self.cfg.preferred_quality,
-                &self.cfg.secondary_quality,
-                t.manual_quality.as_deref(),
-            ) else {
-                return false;
-            };
-            (want, Some(px_w))
+        let Some((want, px_w)) = self.size_target(idx, &current, &playing) else {
+            return false;
         };
         let effective = self.effective_quality_for_battery(&want);
         if effective == playing {
@@ -517,6 +492,36 @@ impl App {
             battery_prev_override: None,
         });
         true
+    }
+
+    /// Calidad que le toca al recuadro `idx` por tamaño (o, a pantalla única, la manual o la
+    /// preferida) y el ancho en píxeles que la decide; `None` si no hay que cambiar nada.
+    fn size_target(
+        &self,
+        idx: usize,
+        current: &str,
+        playing: &str,
+    ) -> Option<(String, Option<i32>)> {
+        let t = self.tiles.get(idx)?;
+        if self.tiles.len() <= 1 || self.solo_idx() == Some(idx) {
+            if current == modes::AUDIO_ONLY || playing == modes::AUDIO_ONLY {
+                return None;
+            }
+            let target = t
+                .manual_quality
+                .as_deref()
+                .unwrap_or(&self.cfg.preferred_quality);
+            return (current != target).then(|| (target.to_string(), None));
+        }
+        let px_w = t.video_px_w?;
+        let want = size_quality(
+            current,
+            px_w,
+            &self.cfg.preferred_quality,
+            &self.cfg.secondary_quality,
+            t.manual_quality.as_deref(),
+        )?;
+        Some((want, Some(px_w)))
     }
 
     /// Fija una calidad manual concreta en el recuadro `idx`. Si con batería ya suena el tope,
@@ -555,25 +560,8 @@ impl App {
         };
         let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = None;
-        let is_live = matches!(t.source, Some(Source::Live { .. }));
-        if !is_live {
-            let Some(source) = t.source.clone() else {
-                return;
-            };
-            let label = t.label();
-            let current_q = t.quality.clone();
-            let start = match &source {
-                Source::Vod { .. } => t.props().time_pos,
-                _ => None,
-            };
-            let target = self.cfg.preferred_quality.clone();
-            let effective = self.effective_quality_for_battery(&target);
-            log::info!("calidad automática restaurada para {label} -> {target}");
-            if effective == current_q {
-                self.tiles[idx].battery_prev = (effective != target).then_some(target);
-                return;
-            }
-            self.start_capped_inner(idx, source, target, start, false);
+        if !matches!(t.source, Some(Source::Live { .. })) {
+            self.restore_preferred_quality(idx);
             return;
         }
         let (tile_id, sounding) = (t.id, t.quality.clone());
@@ -600,6 +588,31 @@ impl App {
             return;
         }
         self.requality_for_size_with_snapshot(idx, snap);
+    }
+
+    /// «Automática» en una fuente no directa: vuelve a la calidad preferida respetando el tope
+    /// de batería (un VOD sigue desde donde iba).
+    fn restore_preferred_quality(&mut self, idx: usize) {
+        let Some(t) = self.tiles.get(idx) else {
+            return;
+        };
+        let Some(source) = t.source.clone() else {
+            return;
+        };
+        let label = t.label();
+        let current_q = t.quality.clone();
+        let start = match &source {
+            Source::Vod { .. } => t.props().time_pos,
+            _ => None,
+        };
+        let target = self.cfg.preferred_quality.clone();
+        let effective = self.effective_quality_for_battery(&target);
+        log::info!("calidad automática restaurada para {label} -> {target}");
+        if effective == current_q {
+            self.tiles[idx].battery_prev = (effective != target).then_some(target);
+            return;
+        }
+        self.start_capped_inner(idx, source, target, start, false);
     }
 
     /// Mosaico con el principal grande arriba (o todos del mismo tamaño); se recuerda.
@@ -717,9 +730,7 @@ impl App {
             let ctx = ui.ctx().clone();
             self.video_gesture(i, g, &ctx);
         }
-        if area.width() > 0.0 && area.height() > 0.0 {
-            self.flush_pending_starts();
-        }
+        self.flush_pending_starts(area);
         if evaluate_mosaic_size && !snapshot.is_empty() {
             match self.size_debounce.observe_and_poll(
                 snapshot,
