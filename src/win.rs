@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -374,7 +374,8 @@ pub fn kill_children_on_exit() {
                 return 0;
             };
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             let set = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -392,6 +393,43 @@ pub fn kill_children_on_exit() {
             raw.0 as isize
         }
     });
+}
+
+/// Espera hasta `timeout` a que el proceso `pid` termine (para relevo tras actualizar).
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: `OpenProcess(PROCESS_SYNCHRONIZE, ...)` abre un handle de sólo sincronización y se
+    // cierra siempre con `CloseHandle` antes de salir.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        let _ = WaitForSingleObject(handle, ms);
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Lanza el nuevo `Purpura.exe` fuera del Job Object actual (`CREATE_BREAKAWAY_FROM_JOB`) para
+/// que no muera al cerrarse la instancia antigua.
+pub fn spawn_relaunch_breakaway(exe: &std::path::Path, old_pid: u32) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+    std::process::Command::new(exe)
+        .arg("--tras-actualizar")
+        .arg(old_pid.to_string())
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB.0)
+        .spawn()
+        .with_context(|| format!("relanzar {}", exe.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -460,5 +498,19 @@ mod tests {
         assert_eq!(wheel_steps(80, 40), (1, 0));
         // Cambiar de sentido descuenta lo acumulado.
         assert_eq!(wheel_steps(80, -120), (0, -40));
+    }
+
+    #[test]
+    fn wait_for_process_exit_ignores_zero_self_and_waits_for_child() {
+        wait_for_process_exit(0, std::time::Duration::from_millis(50));
+        wait_for_process_exit(std::process::id(), std::time::Duration::from_millis(50));
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("lanzar cmd de prueba");
+        wait_for_process_exit(child.id(), std::time::Duration::from_secs(5));
+        let status = child.wait().expect("recoger hijo");
+        assert!(status.success());
     }
 }

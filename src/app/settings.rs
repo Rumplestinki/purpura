@@ -34,7 +34,7 @@ fn clipboard_text() -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(style::surface())
         .stroke(egui::Stroke::new(1.0, style::border()))
@@ -69,6 +69,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 widgets::section_title(ui, "Ajustes");
+                self.settings_about(ui);
                 self.settings_account(ui);
                 self.settings_playback(ui);
                 self.settings_chat(ui);
@@ -701,8 +702,7 @@ impl App {
             });
             ui.label(
                 widgets::dim(format!(
-                    "Purpura {} · cliente no oficial · imágenes en memoria: {}",
-                    env!("CARGO_PKG_VERSION"),
+                    "Imágenes en memoria: {}",
                     self.images.loaded_count()
                 ))
                 .size(11.0),

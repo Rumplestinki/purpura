@@ -88,8 +88,20 @@ impl App {
 
     /// Ajustes, cuenta y «volver al directo», de derecha a izquierda.
     fn top_bar_right(&mut self, ui: &mut egui::Ui) {
+        let has_update = self.has_update_indicator();
         let settings = widgets::ghost_button("⚙", 17.0).selected(self.page == Page::Settings);
-        if ui.add(settings).on_hover_text("Ajustes").clicked() {
+        let settings_resp = ui.add(settings);
+        if has_update {
+            let dot = settings_resp.rect.right_top() + egui::vec2(-5.0, 5.0);
+            ui.painter().circle_filled(dot, 4.5, style::bg());
+            ui.painter().circle_filled(dot, 3.2, style::accent());
+        }
+        let settings_tip = if has_update {
+            "Ajustes · actualización disponible"
+        } else {
+            "Ajustes"
+        };
+        if settings_resp.on_hover_text(settings_tip).clicked() {
             self.navigate(Page::Settings);
         }
         match self.session() {

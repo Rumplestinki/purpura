@@ -69,7 +69,7 @@ jobs:
       - name: Compilar binario de release
         run: cargo build --release
 
-      - name: Empaquetar Purpura-<versión>-windows-x64.zip
+      - name: Empaquetar artefactos y generar SHA256SUMS.txt
         id: empaquetar
         shell: pwsh
         env:
@@ -78,6 +78,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_VERSION
           $zipName = "Purpura-$version-windows-x64.zip"
+          $exeName = "Purpura-$version-windows-x64.exe"
+          $sumsName = 'SHA256SUMS.txt'
           $staging = Join-Path $env:RUNNER_TEMP "purpura-staging-$version"
 
           if (Test-Path $staging) {
@@ -86,6 +88,7 @@ jobs:
           New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
           Copy-Item -Path 'target\release\purpura.exe' -Destination (Join-Path $staging 'Purpura.exe') -Force
+          Copy-Item -Path 'target\release\purpura.exe' -Destination $exeName -Force
           Copy-Item -Path 'Instalar.cmd' -Destination (Join-Path $staging 'Instalar.cmd') -Force
           Copy-Item -Path 'instalar.ps1' -Destination (Join-Path $staging 'instalar.ps1') -Force
           Copy-Item -Path 'README.md' -Destination (Join-Path $staging 'README.md') -Force
@@ -109,18 +112,27 @@ jobs:
             exit 1
           }
 
-          Write-Host "Paquete generado y verificado: $zipName ($($entries -join ', '))"
-          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $zipHash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -Path $exeName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsContent = "$zipHash  $zipName`n$exeHash  $exeName`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $sumsName), $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
-      - name: Subir paquete a la release
+          Write-Host "Artefactos generados y verificados: $zipName, $exeName, $sumsName"
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sums_name=$sumsName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Subir artefactos a la release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.event.release.tag_name }}
           ZIP_FILE: ${{ steps.empaquetar.outputs.zip_name }}
+          EXE_FILE: ${{ steps.empaquetar.outputs.exe_name }}
+          SUMS_FILE: ${{ steps.empaquetar.outputs.sums_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release upload "$env:TAG_NAME" "$env:ZIP_FILE" --clobber
+          gh release upload "$env:TAG_NAME" "$env:ZIP_FILE" "$env:EXE_FILE" "$env:SUMS_FILE" --clobber
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }

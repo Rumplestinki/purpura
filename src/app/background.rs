@@ -21,6 +21,7 @@ impl App {
         let b = self.bridge.clone();
         notify::init(move |action| match action {
             Action::OpenLive(login) => b.send(Event::Desktop(DesktopCmd::OpenLive(login))),
+            Action::OpenSettings => b.send(Event::Desktop(DesktopCmd::OpenSettings)),
         });
         let b = self.bridge.clone();
         if let Err(e) =
@@ -74,6 +75,10 @@ impl App {
             DesktopCmd::OpenLive(login) => {
                 self.pending_show = true;
                 self.open_live(None, &login);
+            }
+            DesktopCmd::OpenSettings => {
+                self.pending_show = true;
+                self.navigate(super::Page::Settings);
             }
             DesktopCmd::Media(cmd) => self.pending_media.push(cmd),
         }
@@ -141,5 +146,22 @@ pub enum Cmd {
     Show,
     Quit,
     OpenLive(String),
+    OpenSettings,
     Media(MediaCmd),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Page;
+    use crate::app::chat_pause::test_support::test_app;
+
+    #[test]
+    fn open_settings_cmd_shows_window_and_navigates_to_settings() {
+        let mut app = test_app();
+        app.hidden = true;
+        app.handle_desktop(Cmd::OpenSettings);
+        assert!(app.pending_show);
+        assert_eq!(app.page, Page::Settings);
+    }
 }

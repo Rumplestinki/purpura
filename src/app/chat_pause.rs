@@ -623,6 +623,7 @@ pub(super) mod test_support {
             mini_rect: None,
             sidebar_gen: 0,
             sidebar_drag_from: None,
+            updates: Default::default(),
         }
     }
 }

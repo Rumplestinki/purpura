@@ -31,7 +31,24 @@ el «conjunto de trabajo» de la interfaz muestre ~50 MB más de páginas compar
    los accesos del menú Inicio y del escritorio y, si faltan mpv o Streamlink, ofrece
    instalarlos con winget. Al terminar abre Purpura. Si Windows avisa al abrirlo (el
    programa no está firmado), pulsa «Más información» → «Ejecutar de todas formas».
-3. Para actualizar, repite lo mismo con el zip nuevo (tus ajustes y tu sesión se conservan).
+3. Para actualizar, usa la tarjeta **Acerca de Purpura** en Ajustes o repite el paso anterior
+   con el zip nuevo (tus ajustes y tu sesión se conservan).
+
+## Actualizaciones
+
+Purpura comprueba en segundo plano una vez cada 24 horas (10 segundos después de arrancar) si
+hay una versión nueva publicada en GitHub Releases
+(`api.github.com/repos/Rumplestinki/purpura/releases/latest`).
+
+- **Qué se envía:** únicamente las cabeceras `User-Agent: Purpura/<versión>` y
+  `Accept: application/vnd.github+json`. No se envía ningún dato personal, configuración ni
+  token de tu sesión de Twitch.
+- **Cómo funciona:** si Purpura está instalada en `%LOCALAPPDATA%\Programs\Purpura`, puedes
+  descargar e instalar la actualización desde **Ajustes → Acerca de Purpura** (se verifican el
+  tamaño y el hash SHA-256 de `SHA256SUMS.txt` antes de sustituir `Purpura.exe`); en otro caso
+  se abre la página de la release en el navegador.
+- **Cómo desactivarlo:** desmarca **«Buscar actualizaciones al iniciar»** en
+  **Ajustes → Acerca de Purpura**.
 
 ## Requisitos
 
