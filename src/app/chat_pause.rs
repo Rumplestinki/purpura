@@ -610,6 +610,7 @@ pub(super) mod test_support {
             last_dblclick: None,
             last_click: None,
             size_debounce: Default::default(),
+            last_tiles_area: None,
             direct_cache: Default::default(),
             chat_window: false,
             chat_window_framed: false,

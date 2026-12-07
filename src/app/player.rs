@@ -193,7 +193,7 @@ impl App {
         }
     }
 
-    /// Abre un directo en un reproductor nuevo del mosaico (silenciado y en calidad secundaria).
+    /// Abre un directo en un reproductor nuevo del mosaico (silenciado y con la calidad que le corresponda).
     pub fn add_to_mosaic(&mut self, input: &str) {
         let Some(login) = parse_channel(input) else {
             return;
@@ -219,7 +219,7 @@ impl App {
                 self.ensure_chat(&login);
                 self.cfg.remember_channel(&login);
                 self.mark_dirty();
-                let q = self.cfg.secondary_quality.clone();
+                let q = self.role_quality_of(idx);
                 self.start_capped(idx, Source::Live { login }, q, None);
                 if self.page != Page::Watch {
                     self.navigate(Page::Watch);
@@ -599,6 +599,10 @@ impl App {
                 self.focused -= 1;
             }
             self.focus_tile(self.focused.min(self.tiles.len() - 1));
+            if self.tiles.len() == 1 {
+                self.size_debounce.clear();
+                self.requality_for_size(0);
+            }
         }
         self.prune_chats();
         self.sync_chat_pauses_after_tile_change();

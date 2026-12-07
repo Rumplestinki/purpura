@@ -201,6 +201,62 @@ pub(super) fn size_quality(
     (current != want).then(|| want.to_string())
 }
 
+/// Estima el ancho físico en píxeles del vídeo del recuadro `idx` en un mosaico de `n`
+/// directos usando el último área de `draw_tiles` y su `pixels_per_point`.
+pub(super) fn estimated_tile_video_px_w(
+    idx: usize,
+    n: usize,
+    featured: bool,
+    last_area: Option<(egui::Rect, f32)>,
+) -> Option<i32> {
+    if n < 2 || idx >= n {
+        return None;
+    }
+    let (area, ppp) = last_area?;
+    if !ppp.is_finite() || ppp <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return None;
+    }
+    let cells = if featured {
+        featured_cells(area, n)
+    } else {
+        tile_cells(area, n)
+    };
+    let cell = cells.get(idx).copied()?;
+    let (_, _, video) = tile_parts(cell);
+    Some(pixel_rect(video, ppp).w)
+}
+
+/// Calidad inicial para un recuadro que aún no tiene ancho medido (`video_px_w == None`).
+///
+/// Con un solo directo (`n <= 1`) devuelve `preferred`. En mosaico (`n >= 2`), si existe el
+/// último área de `draw_tiles` y su `ppp`, estima la celda correspondiente y aplica el umbral
+/// por tamaño sin histéresis (`>= 800` px físicos → `preferred`; `< 800` → `secondary`). Si
+/// todavía no hay área guardada, mantiene el respaldo clásico (`featured && idx == 0`).
+pub(super) fn initial_tile_quality(
+    idx: usize,
+    n: usize,
+    featured: bool,
+    last_area: Option<(egui::Rect, f32)>,
+    preferred: &str,
+    secondary: &str,
+) -> String {
+    if n <= 1 {
+        return preferred.to_string();
+    }
+    if let Some(px_w) = estimated_tile_video_px_w(idx, n, featured, last_area) {
+        return if px_w >= HIGH_QUALITY_MIN_PX {
+            preferred.to_string()
+        } else {
+            secondary.to_string()
+        };
+    }
+    if featured && idx == 0 {
+        preferred.to_string()
+    } else {
+        secondary.to_string()
+    }
+}
+
 /// Resultado de comprobar el temporizador de evaluación de calidad por tamaño.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SizeEvalTick {
@@ -301,6 +357,8 @@ impl App {
             self.make_main(idx);
         }
         self.solo = Some(self.tiles[0].id);
+        self.size_debounce.clear();
+        self.requality_for_size(0);
     }
 
     pub(super) fn back_to_mosaic(&mut self) {
@@ -333,6 +391,9 @@ impl App {
         if let Some(manual) = &t.manual_quality {
             return manual.clone();
         }
+        if self.tiles.len() <= 1 || self.solo_idx() == Some(idx) {
+            return self.cfg.preferred_quality.clone();
+        }
         if let Some(px_w) = t.video_px_w {
             if px_w >= HIGH_QUALITY_MIN_PX {
                 return self.cfg.preferred_quality.clone();
@@ -350,11 +411,14 @@ impl App {
                 return lp.clone();
             }
         }
-        if self.tiles.len() <= 1 || (self.cfg.mosaic_featured && idx == 0) {
-            self.cfg.preferred_quality.clone()
-        } else {
-            self.cfg.secondary_quality.clone()
-        }
+        initial_tile_quality(
+            idx,
+            self.tiles.len(),
+            self.cfg.mosaic_featured,
+            self.last_tiles_area,
+            &self.cfg.preferred_quality,
+            &self.cfg.secondary_quality,
+        )
     }
 
     /// Reevalúa la calidad de todos los recuadros visibles según su tamaño (alias de compatibilidad).
@@ -378,21 +442,37 @@ impl App {
         let Some(t) = self.tiles.get(idx) else {
             return false;
         };
-        let Some(px_w) = t.video_px_w else {
-            return false;
-        };
         let Some(source @ Source::Live { .. }) = t.source.clone() else {
             return false;
         };
         let current = t.battery_prev.clone().unwrap_or_else(|| t.quality.clone());
-        let Some(want) = size_quality(
-            &current,
-            px_w,
-            &self.cfg.preferred_quality,
-            &self.cfg.secondary_quality,
-            t.manual_quality.as_deref(),
-        ) else {
-            return false;
+        let single_view = self.tiles.len() <= 1 || self.solo_idx() == Some(idx);
+        let (want, px_w) = if single_view {
+            if current == modes::AUDIO_ONLY || t.quality == modes::AUDIO_ONLY {
+                return false;
+            }
+            let target = t
+                .manual_quality
+                .as_deref()
+                .unwrap_or(&self.cfg.preferred_quality);
+            if current == target {
+                return false;
+            }
+            (target.to_string(), None)
+        } else {
+            let Some(px_w) = t.video_px_w else {
+                return false;
+            };
+            let Some(want) = size_quality(
+                &current,
+                px_w,
+                &self.cfg.preferred_quality,
+                &self.cfg.secondary_quality,
+                t.manual_quality.as_deref(),
+            ) else {
+                return false;
+            };
+            (want, Some(px_w))
         };
         let effective = self.effective_quality_for_battery(&want);
         if effective == t.quality {
@@ -403,10 +483,17 @@ impl App {
         }
         let login = t.label();
         let keep_probe = !t.qualities.is_empty();
-        log::info!(
-            "calidad por tamaño para {login} ({px_w} px): {} -> {want}",
-            t.quality
-        );
+        if let Some(px_w) = px_w {
+            log::info!(
+                "calidad por tamaño para {login} ({px_w} px): {} -> {want}",
+                t.quality
+            );
+        } else {
+            log::info!(
+                "calidad para {login} (directo único): {} -> {want}",
+                t.quality
+            );
+        }
         self.start_capped_inner(idx, source, want, None, keep_probe);
         true
     }
@@ -508,10 +595,12 @@ impl App {
             None => tile_cells(area, n).into_iter().enumerate().collect(),
         };
         let ppp = ui.ctx().pixels_per_point();
+        self.last_tiles_area = Some((area, ppp));
+        let evaluate_mosaic_size = n >= 2 && solo.is_none();
         for t in &mut self.tiles {
             t.video_px_w = None;
         }
-        let mut snapshot = Vec::with_capacity(cells.len());
+        let mut snapshot = Vec::with_capacity(if evaluate_mosaic_size { cells.len() } else { 0 });
         let mut action: Option<(usize, TileAction)> = None;
         let mut gesture: Option<(usize, VideoMouse)> = None;
         for (i, cell) in cells {
@@ -533,7 +622,9 @@ impl App {
             };
             let px_w = pixel_rect(video, ppp).w;
             self.tiles[i].video_px_w = Some(px_w);
-            snapshot.push((self.tiles[i].id, px_w));
+            if evaluate_mosaic_size {
+                snapshot.push((self.tiles[i].id, px_w));
+            }
             if Self::shows_video(&self.tiles[i]) {
                 self.place(i, video, ppp);
             } else {
@@ -561,7 +652,7 @@ impl App {
             let ctx = ui.ctx().clone();
             self.video_gesture(i, g, &ctx);
         }
-        if !snapshot.is_empty() {
+        if evaluate_mosaic_size && !snapshot.is_empty() {
             match self.size_debounce.observe_and_poll(
                 snapshot,
                 self.cfg.mosaic_featured,
@@ -572,6 +663,8 @@ impl App {
                 SizeEvalTick::Wait(wait) => ui.ctx().request_repaint_after(wait),
                 SizeEvalTick::Evaluate => self.apply_size_qualities(),
             }
+        } else {
+            self.size_debounce.clear();
         }
     }
 
@@ -1228,6 +1321,197 @@ mod tests {
         app.tiles[1].manual_quality = Some("best".into());
         app.tiles[1].quality = "best".into();
         assert!(!app.requality_for_size(0));
+        assert!(!app.requality_for_size(1));
+    }
+
+    #[test]
+    fn single_tile_at_600px_never_downgrades_by_size() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_live_tile;
+
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        app.cfg.secondary_quality = "480p".into();
+
+        let mut tile = test_live_tile(1, "ibai");
+        tile.quality = "best".into();
+        tile.video_px_w = Some(600);
+        app.tiles.push(tile);
+
+        assert!(!app.requality_for_size(0));
+        app.apply_size_qualities();
+        assert_eq!(app.tiles[0].epoch, 1);
+        assert_eq!(app.tiles[0].quality, "best");
+        assert_eq!(app.role_quality_of(0), "best");
+    }
+
+    #[test]
+    fn closing_second_tile_or_entering_solo_restores_single_quality_without_size_downgrade() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_live_tile;
+
+        // Transición 2 -> 1 al cerrar el 2.º directo: intenta volver a preferida aunque mida 600 px.
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        app.cfg.secondary_quality = "480p".into();
+
+        let mut t0 = test_live_tile(1, "ibai");
+        t0.quality = "480p".into();
+        t0.video_px_w = Some(600);
+        let mut t1 = test_live_tile(2, "gaules");
+        t1.quality = "480p".into();
+        t1.video_px_w = Some(600);
+        app.tiles.push(t0);
+        app.tiles.push(t1);
+
+        app.close_tile(1);
+        assert_eq!(app.tiles.len(), 1);
+        assert_eq!(app.role_quality_of(0), "best");
+        // En `test_app()` no hay streamlink, por lo que iniciar recarga deja `TileStatus::Error`.
+        assert!(matches!(app.tiles[0].status, TileStatus::Error(_)));
+        // Con la calidad ya en preferida, no recarga aunque siga a 600 px.
+        app.tiles[0].quality = "best".into();
+        app.tiles[0].status = TileStatus::Playing;
+        assert!(!app.requality_for_size(0));
+        assert_eq!(app.tiles[0].status, TileStatus::Playing);
+
+        // Respeta calidad manual y modo sólo audio al pasar de 2 -> 1 (0 recargas).
+        let mut app_manual = test_app();
+        app_manual.cfg.preferred_quality = "best".into();
+        app_manual.cfg.secondary_quality = "480p".into();
+        let mut m0 = test_live_tile(1, "ibai");
+        m0.quality = "720p60".into();
+        m0.manual_quality = Some("720p60".into());
+        m0.video_px_w = Some(600);
+        app_manual.tiles.push(m0);
+        app_manual.tiles.push(test_live_tile(2, "gaules"));
+        app_manual.close_tile(1);
+        assert_eq!(app_manual.tiles[0].quality, "720p60");
+        assert_eq!(app_manual.tiles[0].status, TileStatus::Playing);
+
+        let mut app_audio = test_app();
+        let mut a0 = test_live_tile(1, "ibai");
+        a0.quality = modes::AUDIO_ONLY.into();
+        a0.video_px_w = Some(600);
+        app_audio.tiles.push(a0);
+        app_audio.tiles.push(test_live_tile(2, "gaules"));
+        app_audio.close_tile(1);
+        assert_eq!(app_audio.tiles[0].quality, modes::AUDIO_ONLY);
+        assert_eq!(app_audio.tiles[0].status, TileStatus::Playing);
+
+        // Entrar en modo solo con 2 directos a 600 px: el visible sube a preferida y no baja.
+        let mut app_solo = test_app();
+        app_solo.cfg.preferred_quality = "best".into();
+        app_solo.cfg.secondary_quality = "480p".into();
+        let mut s0 = test_live_tile(1, "ibai");
+        s0.quality = "480p".into();
+        s0.video_px_w = Some(600);
+        let mut s1 = test_live_tile(2, "gaules");
+        s1.quality = "480p".into();
+        s1.video_px_w = Some(600);
+        app_solo.tiles.push(s0);
+        app_solo.tiles.push(s1);
+
+        app_solo.show_only(1);
+        assert_eq!(app_solo.solo_idx(), Some(0));
+        assert_eq!(app_solo.role_quality_of(0), "best");
+        assert!(matches!(app_solo.tiles[0].status, TileStatus::Error(_)));
+        // Una reevaluación posterior tampoco lo baja aunque `video_px_w` siga en 600 px.
+        app_solo.tiles[0].quality = "best".into();
+        app_solo.tiles[0].status = TileStatus::Playing;
+        app_solo.tiles[0].video_px_w = Some(600);
+        assert!(!app_solo.requality_for_size(0));
+        assert_eq!(app_solo.tiles[0].quality, "best");
+        assert_eq!(app_solo.tiles[0].status, TileStatus::Playing);
+    }
+
+    #[test]
+    fn initial_tile_quality_estimates_cells_from_last_area_without_hysteresis() {
+        // Ventana ancha: en mosaico de 2 iguales cada celda supera 800 px físicos -> preferida.
+        let wide = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1900.0, 1000.0));
+        assert_eq!(
+            initial_tile_quality(0, 2, false, Some((wide, 1.0)), "best", "480p"),
+            "best"
+        );
+        assert_eq!(
+            initial_tile_quality(1, 2, false, Some((wide, 1.0)), "best", "480p"),
+            "best"
+        );
+
+        // Ventana estrecha (< 800 px por celda, incluyendo banda [720, 799] sin histéresis) -> secundaria.
+        let narrow = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 700.0));
+        assert_eq!(
+            initial_tile_quality(0, 2, false, Some((narrow, 1.0)), "best", "480p"),
+            "480p"
+        );
+        assert_eq!(
+            initial_tile_quality(1, 2, false, Some((narrow, 1.0)), "best", "480p"),
+            "480p"
+        );
+        // Banda de histéresis (~750 px por vídeo en 1520 px de ancho) sin histéresis -> secundaria.
+        let mid = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1520.0, 900.0));
+        assert_eq!(
+            initial_tile_quality(1, 2, false, Some((mid, 1.0)), "best", "480p"),
+            "480p"
+        );
+
+        // Con escala DPI (ppp = 1.5), 1200/2 * 1.5 -> ~885 px físicos >= 800 -> preferida.
+        assert_eq!(
+            initial_tile_quality(1, 2, false, Some((narrow, 1.5)), "best", "480p"),
+            "best"
+        );
+
+        // Modo destacado: el principal (0) grande arriba -> preferida; el pequeño (1) abajo -> secundaria.
+        assert_eq!(
+            initial_tile_quality(0, 2, true, Some((wide, 1.0)), "best", "480p"),
+            "best"
+        );
+        assert_eq!(
+            initial_tile_quality(1, 2, true, Some((wide, 1.0)), "best", "480p"),
+            "480p"
+        );
+
+        // Sin área previa -> respaldo clásico (`featured && idx == 0` preferida, resto secundaria).
+        assert_eq!(
+            initial_tile_quality(0, 2, false, None, "best", "480p"),
+            "480p"
+        );
+        assert_eq!(
+            initial_tile_quality(1, 2, false, None, "best", "480p"),
+            "480p"
+        );
+        assert_eq!(
+            initial_tile_quality(0, 2, true, None, "best", "480p"),
+            "best"
+        );
+        assert_eq!(
+            initial_tile_quality(1, 2, true, None, "best", "480p"),
+            "480p"
+        );
+    }
+
+    #[test]
+    fn role_quality_of_estimates_new_second_tile_from_last_tiles_area() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_live_tile;
+
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        app.cfg.secondary_quality = "480p".into();
+        app.last_tiles_area = Some((
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1900.0, 1000.0)),
+            1.0,
+        ));
+        app.tiles.push(test_live_tile(1, "ibai"));
+        app.tiles.push(test_live_tile(2, "gaules"));
+
+        // El 2.º recuadro aún no tiene `video_px_w`, pero ya arranca en `best` por estimación.
+        assert_eq!(app.tiles[1].video_px_w, None);
+        assert_eq!(app.role_quality_of(1), "best");
+
+        // Al medirse luego en `draw_tiles` (~940 px), `requality_for_size` hace 0 recargas.
+        app.tiles[1].quality = "best".into();
+        app.tiles[1].video_px_w = Some(940);
         assert!(!app.requality_for_size(1));
     }
 
