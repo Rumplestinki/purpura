@@ -152,9 +152,7 @@ impl App {
         let host = win::create_video_host(parent).map_err(|e| format!("{e:#}"))?;
         let id = self.next_tile_id;
         self.next_tile_id += 1;
-        let slot = (0..MAX_TILES)
-            .find(|s| !self.tiles.iter().any(|t| t.log_slot == *s))
-            .unwrap_or(0);
+        let slot = self.free_log_slot();
         let props = Arc::new(Mutex::new(Props {
             volume: self.cfg.volume,
             mute: muted,

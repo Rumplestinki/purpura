@@ -147,7 +147,7 @@ impl App {
     }
 
     pub(super) fn media_playback_allowed_for_tile(&self, tile_id: u64) -> bool {
-        !self.hidden || (!self.parked.is_stopped(tile_id) && !self.parked.is_paused(tile_id))
+        !self.hidden || !self.parked.is_stopped(tile_id)
     }
 
     pub(super) fn apply_media(&mut self, cmd: MediaCmd, ctx: &eframe::egui::Context) {

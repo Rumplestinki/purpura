@@ -103,6 +103,8 @@ impl App {
     /// Al ocultar la ventana: detiene los directos y pausa los vídeos, salvo el reproductor con
     /// el sonido si el usuario lo puso en sólo audio. Devuelve qué le pasó a ese reproductor.
     pub(super) fn park_players(&mut self) -> ParkOutcome {
+        // Los cambios de calidad en curso se descartan sin restaurar la elección de antes: el
+        // recuadro ya guarda la nueva y, al volver, `unpark_players` arranca con ella.
         self.swaps.clear_all();
         let mut parked = Parked::default();
         let mut outcome = ParkOutcome::Silent;
