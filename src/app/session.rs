@@ -148,30 +148,50 @@ fn apply_restored_outcome(
     }
 }
 
+/// Resuelve el Client ID de inicio de sesión. Si sale del campo, lo normaliza y lo guarda en la
+/// configuración con el modo propio activado, para que una versión posterior con Client ID
+/// incluido siga usándolo. Devuelve `(client_id, dirty)`.
+fn prepare_login_client_id(
+    active_client_id: Option<&str>,
+    bundled_client_id: Option<&str>,
+    cfg: &mut crate::config::Config,
+    client_id_input: &mut String,
+) -> Result<(String, bool), &'static str> {
+    let resolved = resolve_login_client_id(
+        active_client_id,
+        bundled_client_id,
+        cfg.use_custom_client_id,
+        client_id_input,
+    )?;
+    if resolved.source != LoginClientIdSource::CustomInput {
+        return Ok((resolved.client_id, false));
+    }
+    client_id_input.clone_from(&resolved.client_id);
+    let dirty = !cfg.use_custom_client_id || cfg.client_id != resolved.client_id;
+    cfg.client_id.clone_from(&resolved.client_id);
+    cfg.use_custom_client_id = true;
+    Ok((resolved.client_id, dirty))
+}
+
 impl App {
     pub fn start_login(&mut self) {
         let active_client_id = self.session().map(|s| s.client_id);
         let bundled = auth::bundled_client_id();
-        let resolved = match resolve_login_client_id(
+        let (client_id, dirty) = match prepare_login_client_id(
             active_client_id.as_deref(),
             bundled.as_deref(),
-            self.cfg.use_custom_client_id,
-            &self.client_id_input,
+            &mut self.cfg,
+            &mut self.client_id_input,
         ) {
-            Ok(r) => r,
+            Ok(res) => res,
             Err(msg) => {
                 self.login_state = LoginState::Failed(msg.into());
                 return;
             }
         };
-        if resolved.source == LoginClientIdSource::CustomInput {
-            self.client_id_input = resolved.client_id.clone();
-            if self.cfg.client_id != resolved.client_id {
-                self.cfg.client_id = resolved.client_id.clone();
-                self.mark_dirty();
-            }
+        if dirty {
+            self.mark_dirty();
         }
-        let client_id = resolved.client_id;
         self.login_attempt = self.login_attempt.wrapping_add(1);
         let attempt = self.login_attempt;
         let scopes = auth::scopes_for(self.moderation_enabled());
@@ -398,6 +418,75 @@ mod tests {
             })
         );
         assert!(super::resolve_login_client_id(None, None, false, "   ").is_err());
+    }
+
+    #[test]
+    fn custom_login_without_bundled_persists_flag_and_survives_bundled_upgrade() {
+        let custom = "customclientidtest0123456789ab";
+        let bundled = "bundledclientidtest01234567890";
+        let mut cfg = crate::config::Config::default();
+        let mut input = format!("  {custom}  ");
+
+        let (client_id, dirty) = super::prepare_login_client_id(None, None, &mut cfg, &mut input)
+            .expect("debe aceptar un Client ID válido pegado sin ID incluido");
+        assert_eq!(client_id, custom);
+        assert_eq!(input, custom);
+        assert!(dirty, "el primer guardado debe marcar la config como sucia");
+        assert_eq!(cfg.client_id, custom);
+        assert!(
+            cfg.use_custom_client_id,
+            "aceptar un Client ID pegado debe activar use_custom_client_id"
+        );
+
+        // Tras actualizar a una versión con Client ID incluido, debe seguir usando el propio.
+        assert_eq!(
+            super::resolve_login_client_id(
+                None,
+                Some(bundled),
+                cfg.use_custom_client_id,
+                &cfg.client_id,
+            ),
+            Ok(super::ResolvedLoginClientId {
+                client_id: custom.to_string(),
+                source: super::LoginClientIdSource::CustomInput,
+            }),
+            "con la configuración persistida y un ID incluido, debe resolver CustomInput"
+        );
+    }
+
+    #[test]
+    fn custom_login_marks_dirty_only_when_id_or_mode_changes() {
+        let custom = "customclientidtest0123456789ab";
+        let mut cfg = crate::config::Config {
+            client_id: custom.to_string(),
+            use_custom_client_id: true,
+            ..Default::default()
+        };
+        let mut input = custom.to_string();
+        let prepare = |cfg: &mut crate::config::Config, input: &mut String| {
+            super::prepare_login_client_id(None, None, cfg, input).expect("Client ID válido")
+        };
+
+        assert_eq!(prepare(&mut cfg, &mut input), (custom.to_string(), false));
+
+        cfg.use_custom_client_id = false;
+        assert_eq!(
+            prepare(&mut cfg, &mut input),
+            (custom.to_string(), true),
+            "activar el modo propio con el mismo ID debe guardar la configuración"
+        );
+        assert!(cfg.use_custom_client_id);
+
+        let bundled = "bundledclientidtest01234567890";
+        let mut bundled_cfg = crate::config::Config::default();
+        let mut empty = String::new();
+        assert_eq!(
+            super::prepare_login_client_id(None, Some(bundled), &mut bundled_cfg, &mut empty),
+            Ok((bundled.to_string(), false)),
+            "con el ID incluido no se toca la configuración"
+        );
+        assert!(!bundled_cfg.use_custom_client_id);
+        assert!(bundled_cfg.client_id.is_empty());
     }
 
     #[test]
