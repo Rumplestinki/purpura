@@ -16,6 +16,7 @@ mod history;
 mod icon;
 mod icon_art;
 mod images;
+mod install;
 mod logging;
 mod moments;
 mod mpv;
@@ -139,7 +140,13 @@ fn main() {
     let result = eframe::run_native(
         "Purpura",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, channel)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::App::new(
+                cc,
+                channel,
+                after_update_pid.is_some(),
+            )))
+        }),
     );
     if let Err(err) = result {
         log::error!("la interfaz terminó con error: {err}");

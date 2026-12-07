@@ -27,8 +27,8 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
 ];
 const USER_AGENT: &str = concat!("Purpura/", env!("CARGO_PKG_VERSION"));
-const EXE_FILENAME: &str = "Purpura.exe";
-const NEW_EXE_FILENAME: &str = "Purpura.exe.new";
+pub(crate) const EXE_FILENAME: &str = "Purpura.exe";
+pub(crate) const NEW_EXE_FILENAME: &str = "Purpura.exe.new";
 const OLD_EXE_FILENAME: &str = "Purpura.exe.old";
 const SUMS_FILENAME: &str = "SHA256SUMS.txt";
 
@@ -458,7 +458,9 @@ fn dirs_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub fn can_install_in_place_at(exe_path: &Path, expected_dir: &Path) -> bool {
+/// ¿Es `exe_path` el `Purpura.exe` de la carpeta de instalación `expected_dir`? Sólo mira el
+/// nombre y la carpeta (sin tocar el disco más allá de resolver las rutas).
+pub fn is_installed_copy(exe_path: &Path, expected_dir: &Path) -> bool {
     let Some(parent) = exe_path.parent() else {
         return false;
     };
@@ -466,9 +468,16 @@ pub fn can_install_in_place_at(exe_path: &Path, expected_dir: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(EXE_FILENAME));
-    if !is_purpura_exe || !dirs_match(parent, expected_dir) {
+    is_purpura_exe && dirs_match(parent, expected_dir)
+}
+
+pub fn can_install_in_place_at(exe_path: &Path, expected_dir: &Path) -> bool {
+    if !is_installed_copy(exe_path, expected_dir) {
         return false;
     }
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
     let probe = parent.join(format!(".purpura-permiso-{}.tmp", std::process::id()));
     let writable = OpenOptions::new()
         .write(true)

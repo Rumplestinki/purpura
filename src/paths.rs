@@ -15,19 +15,24 @@ pub fn data_dir() -> PathBuf {
     env_dir("APPDATA").join(APP_DIR)
 }
 
+/// `%LOCALAPPDATA%\Purpura`: cachés y registros (lo que se puede borrar sin perder nada).
+pub fn local_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join(APP_DIR)
+}
+
 /// `%LOCALAPPDATA%\Purpura\cache`: imágenes descargadas (emotes, avatares).
 pub fn cache_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join(APP_DIR).join("cache")
+    local_dir().join("cache")
 }
 
 /// `%LOCALAPPDATA%\Purpura\mpv-cache`: caché de vídeo en disco para retroceder el directo.
 pub fn video_cache_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join(APP_DIR).join("mpv-cache")
+    local_dir().join("mpv-cache")
 }
 
 /// `%LOCALAPPDATA%\Purpura\logs`.
 pub fn logs_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join(APP_DIR).join("logs")
+    local_dir().join("logs")
 }
 
 /// Carpeta por defecto para los clips locales: `%USERPROFILE%\Videos\Purpura`.

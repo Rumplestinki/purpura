@@ -9,10 +9,13 @@ mod chat_store;
 mod chat_view;
 mod controls;
 mod controls_overflow;
+mod deps_card;
 mod emote_picker;
 mod events;
 mod feeds;
+mod first_run;
 mod input_preview;
+mod install_ui;
 mod layout;
 mod media_keys;
 mod mini;
@@ -34,6 +37,7 @@ mod reply;
 mod session;
 mod settings;
 mod settings_about;
+mod settings_install;
 mod settings_lists;
 mod shell;
 mod sidebar;
@@ -345,12 +349,19 @@ pub struct App {
     /// Ancho de la barra lateral al empezar a arrastrar su borde.
     sidebar_drag_from: Option<f32>,
     pub(super) updates: updates::UpdateUi,
+    pub(super) install: install_ui::InstallUi,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, open_channel: Option<String>) -> Self {
+    /// `relaunched`: arranque con `--tras-actualizar` (nunca se ofrece instalar).
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open_channel: Option<String>,
+        relaunched: bool,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let cfg = Config::load();
+        let install = install_ui::InstallUi::at_startup(cfg.run_without_install, relaunched);
         let system_animations = crate::win::system_animations_enabled();
         style::apply(&ctx, &cfg);
         style::set_motion(
@@ -495,6 +506,7 @@ impl App {
             sidebar_gen: 0,
             sidebar_drag_from: None,
             updates: updates::UpdateUi::default(),
+            install,
         };
         app.startup_tasks();
         app
@@ -685,6 +697,9 @@ impl App {
     pub fn save_config(&mut self) {
         self.cfg_dirty = false;
         self.last_save = Instant::now();
+        if self.install.skip_saving {
+            return; // Desinstalando con los datos: no se vuelve a escribir la configuración.
+        }
         if let Err(e) = self.cfg.save() {
             log::warn!("no se pudo guardar la configuración: {e:#}");
         }
@@ -704,7 +719,10 @@ impl App {
 
     /// Abre `pending_channel` cuando `--media-controls` ya se detectó, expiró el tope o falta mpv.
     fn maybe_open_pending_channels(&mut self, ctx: &egui::Context) {
-        if self.main_hwnd.is_none() || self.pending_channel.is_none() {
+        if self.main_hwnd.is_none()
+            || self.pending_channel.is_none()
+            || self.install.first_run.is_some()
+        {
             return;
         }
         let waited = self
@@ -778,6 +796,7 @@ impl eframe::App for App {
             // tareas async pendientes.
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
+        self.run_uninstall_cleanup();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

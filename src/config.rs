@@ -175,6 +175,10 @@ pub struct Config {
     /// Preferencias y estado persistido de las actualizaciones automáticas.
     #[serde(default)]
     pub updates: UpdatesConfig,
+    /// Se eligió «Usar sin instalar» al abrir el exe fuera de la carpeta de instalación: no se
+    /// vuelve a ofrecer instalar al arrancar (sigue en Ajustes).
+    #[serde(default)]
+    pub run_without_install: bool,
 }
 
 /// Preferencias y seguimiento de actualizaciones automáticas.
@@ -265,6 +269,7 @@ impl Default for Config {
             explore_language: None,
             ui_scale: 1.0,
             updates: UpdatesConfig::default(),
+            run_without_install: false,
         }
     }
 }
