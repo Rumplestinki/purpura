@@ -93,6 +93,8 @@ pub enum Event {
         channels: Option<Vec<helix::FollowedChannel>>,
     },
     Users(Vec<helix::User>),
+    /// Falló el lote de usuarios que pidió la franja de información para estos logins.
+    ChannelUsersFailed(Vec<String>),
     /// Mensajes recientes de un chat recién abierto.
     ChatHistory(String, Vec<chat::ChatLine>),
     /// Emotes de Twitch que la cuenta puede usar en un canal.
@@ -262,6 +264,7 @@ impl App {
                 }
             }
             Event::Users(users) => self.handle_users_loaded(users),
+            Event::ChannelUsersFailed(logins) => self.handle_channel_users_failed(logins),
             Event::TopGames(r) => {
                 self.top_games = match r {
                     Ok(g) => Loadable::Ready(g),

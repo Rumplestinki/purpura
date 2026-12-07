@@ -5,7 +5,7 @@
 //! duración en lugar de espectadores. Sin peticiones nuevas por fotograma: todo sale de lo
 //! que ya está cargado (directos, usuarios por lotes, canales seguidos, página del canal).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
@@ -26,6 +26,8 @@ const PILL_PAD_X: f32 = 8.0;
 const PILL_GAP: f32 = 6.0;
 /// Cada cuánto cambia el tiempo en directo (como mucho un repintado por segundo).
 const CLOCK_TICK: Duration = Duration::from_secs(1);
+/// Espera antes de volver a pedir los usuarios de un lote que falló.
+const CHANNEL_USERS_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Qué se está viendo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -267,8 +269,15 @@ impl App {
 
     /// Pide por lotes los usuarios de los canales abiertos de los que aún no se sabe el tipo
     /// (insignia de verificado; de paso llega el avatar). Un marcador vacío evita repetir la
-    /// petición mientras llega la respuesta.
+    /// petición mientras llega la respuesta. Tras un lote fallido espera
+    /// [`CHANNEL_USERS_RETRY`] antes de volver a pedir.
     pub(super) fn request_channel_users(&mut self) {
+        if self
+            .channel_users_retry_at
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
         let mut logins: Vec<String> = self
             .tiles
             .iter()
@@ -287,9 +296,25 @@ impl App {
         self.bridge.spawn(async move {
             match h.users_by_login(&logins).await {
                 Ok(users) => b.send(super::Event::Users(users)),
-                Err(e) => log::warn!("tipo de canal: {e:#}"),
+                Err(e) => {
+                    log::warn!("tipo de canal: {e:#}");
+                    b.send(super::Event::ChannelUsersFailed(logins));
+                }
             }
         });
+    }
+
+    /// El lote de `logins` falló: quita sus marcadores (solo los que siguen vacíos; si el tipo
+    /// llegó por otra vía se respeta) para volver a pedirlos pasada la espera.
+    pub(super) fn handle_channel_users_failed(&mut self, logins: Vec<String>) {
+        for l in &logins {
+            if self.broadcaster_types.get(l).is_some_and(String::is_empty) {
+                self.broadcaster_types.remove(l);
+            }
+        }
+        self.channel_users_retry_at = Some(Instant::now() + CHANNEL_USERS_RETRY);
+        // Un solo repintado diferido para que el reintento llegue aunque la ventana esté quieta.
+        self.bridge.ctx.request_repaint_after(CHANNEL_USERS_RETRY);
     }
 
     /// Columna derecha, de derecha a izquierda. Devuelve dónde empieza (su borde izquierdo).

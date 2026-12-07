@@ -577,6 +577,7 @@ pub(super) mod test_support {
             stream_info: std::collections::HashMap::new(),
             stream_info_polled: None,
             broadcaster_types: std::collections::HashMap::new(),
+            channel_users_retry_at: None,
             login_state: super::super::LoginState::Idle,
             login_attempt: 0,
             client_id_input: String::new(),

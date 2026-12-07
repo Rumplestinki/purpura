@@ -26,7 +26,7 @@ impl App {
                 ));
                 None
             } else if self.install.installed_copy {
-                uninstall_section(ui, &mut self.install.uninstall)
+                uninstall_section(ui, &mut self.install.uninstall, self.session_checked)
             } else {
                 install_section(ui, &mut self.install.desktop_shortcut, &self.install.copy)
             };
@@ -71,7 +71,11 @@ fn install_section(
         .then_some(InstallAction::Install)
 }
 
-fn uninstall_section(ui: &mut egui::Ui, state: &mut UninstallState) -> Option<InstallAction> {
+fn uninstall_section(
+    ui: &mut egui::Ui,
+    state: &mut UninstallState,
+    session_checked: bool,
+) -> Option<InstallAction> {
     ui.label(widgets::dim("Purpura está instalada en este equipo."));
     ui.add_space(6.0);
     match state {
@@ -79,7 +83,9 @@ fn uninstall_section(ui: &mut egui::Ui, state: &mut UninstallState) -> Option<In
             .button("Desinstalar Purpura…")
             .clicked()
             .then_some(InstallAction::AskUninstall),
-        UninstallState::Confirm { delete_data } => confirm_uninstall(ui, delete_data),
+        UninstallState::Confirm { delete_data } => {
+            confirm_uninstall(ui, delete_data, session_checked)
+        }
         UninstallState::Leaving => {
             ui.horizontal(|ui| {
                 widgets::loading(ui);
@@ -96,7 +102,11 @@ fn uninstall_section(ui: &mut egui::Ui, state: &mut UninstallState) -> Option<In
     }
 }
 
-fn confirm_uninstall(ui: &mut egui::Ui, delete_data: &mut bool) -> Option<InstallAction> {
+fn confirm_uninstall(
+    ui: &mut egui::Ui,
+    delete_data: &mut bool,
+    session_checked: bool,
+) -> Option<InstallAction> {
     ui.label(widgets::heading("¿Desinstalar Purpura?", 15.0));
     ui.label("Se quitan el programa, sus accesos directos y sus cachés, y Purpura se cierra.");
     ui.checkbox(
@@ -107,20 +117,30 @@ fn confirm_uninstall(ui: &mut egui::Ui, delete_data: &mut bool) -> Option<Instal
         "Los clips guardados en Vídeos\\Purpura no se tocan.",
     ));
     ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        let uninstall = ui
-            .button(RichText::new("Desinstalar y cerrar").color(style::WARN))
-            .clicked()
-            .then_some(InstallAction::Uninstall {
-                delete_data: *delete_data,
-            });
-        let cancel = ui
-            .button("Cancelar")
-            .clicked()
-            .then_some(InstallAction::CancelUninstall);
-        uninstall.or(cancel)
-    })
-    .inner
+    // Para borrar la sesión hay que revocar su token, y aún no se sabe si hay sesión.
+    let waiting_session = *delete_data && !session_checked;
+    let action = ui
+        .horizontal_wrapped(|ui| {
+            let uninstall = ui
+                .add_enabled(
+                    !waiting_session,
+                    egui::Button::new(RichText::new("Desinstalar y cerrar").color(style::WARN)),
+                )
+                .clicked()
+                .then_some(InstallAction::Uninstall {
+                    delete_data: *delete_data,
+                });
+            let cancel = ui
+                .button("Cancelar")
+                .clicked()
+                .then_some(InstallAction::CancelUninstall);
+            uninstall.or(cancel)
+        })
+        .inner;
+    if waiting_session {
+        ui.label(widgets::dim("Comprobando la sesión de Twitch…"));
+    }
+    action
 }
 
 #[cfg(test)]
