@@ -354,8 +354,11 @@ impl App {
 
     fn handle_users_loaded(&mut self, users: Vec<helix::User>) {
         for u in users {
+            let login = u.login.to_lowercase();
+            self.broadcaster_types
+                .insert(login.clone(), u.broadcaster_type);
             self.insert_avatar(u.id, u.profile_image_url.clone());
-            self.insert_avatar(u.login.to_lowercase(), u.profile_image_url);
+            self.insert_avatar(login, u.profile_image_url);
         }
         self.prune_avatars();
     }
@@ -391,6 +394,8 @@ impl App {
     ) {
         match result {
             Ok(data) => {
+                self.broadcaster_types
+                    .insert(login.clone(), data.user.broadcaster_type.clone());
                 self.insert_avatar(login.clone(), data.user.profile_image_url.clone());
                 self.prune_avatars();
                 self.channel_pages
@@ -505,6 +510,7 @@ mod tests {
             viewer_count: viewers,
             started_at: String::new(),
             thumbnail_url: String::new(),
+            tags: Vec::new(),
         }
     }
 

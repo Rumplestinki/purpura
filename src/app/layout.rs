@@ -135,38 +135,139 @@ fn place_chat(area_w: f32, room_h: f32, chat_width: f32) -> ChatPlace {
     }
 }
 
-/// Qué controles del reproductor caben en la barra (ancho de la barra en puntos).
+/// Controles de la barra que, si no caben, pasan al menú «⋯». Van en el orden en que se
+/// quedan en la barra: los primeros son los últimos en salir (±10 s también van con las
+/// flechas y son lo primero que sobra). ▶/⏸, silencio, estado, ⚙ y pantalla completa no
+/// están aquí: no salen nunca de la barra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Theater,
+    Chat,
+    Listen,
+    Speed,
+    Pip,
+    Clip,
+    Volume,
+    Skip,
+}
+
+impl Control {
+    /// Todos, por prioridad.
+    pub const ALL: [Control; 8] = [
+        Control::Theater,
+        Control::Chat,
+        Control::Listen,
+        Control::Speed,
+        Control::Pip,
+        Control::Clip,
+        Control::Volume,
+        Control::Skip,
+    ];
+
+    /// Sitio aproximado que ocupa en la barra, con su separación.
+    fn width(self) -> f32 {
+        match self {
+            Control::Volume => VOLUME_W + 10.0,
+            Control::Skip => 2.0 * BUTTON_W,
+            Control::Speed => SPEED_W,
+            _ => BUTTON_W,
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// Conjunto de controles (sin reservar memoria: se calcula en cada fotograma).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Controls(u16);
+
+impl Controls {
+    pub fn with(self, c: Control, on: bool) -> Self {
+        if on { Self(self.0 | c.bit()) } else { self }
+    }
+
+    pub fn has(self, c: Control) -> bool {
+        self.0 & c.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Los controles del conjunto, por prioridad.
+    pub fn iter(self) -> impl Iterator<Item = Control> {
+        Control::ALL.into_iter().filter(move |c| self.has(*c))
+    }
+}
+
+/// Reparto de los controles entre la barra y el menú «⋯» para un ancho de barra.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ControlSet {
-    pub skip: bool,
-    pub volume_slider: bool,
+    pub bar: Controls,
+    pub overflow: Controls,
+    /// Hay sitio para el nombre de la calidad junto a ⚙.
     pub quality_label: bool,
-    pub pip: bool,
-    pub clip: bool,
 }
 
 /// Ancho de la barra de volumen.
 pub const VOLUME_W: f32 = 80.0;
+/// Botón de icono de la barra con su separación.
+const BUTTON_W: f32 = 42.0;
+/// Botón de velocidad («1,25×»).
+const SPEED_W: f32 = 60.0;
+/// Lo que nunca sale de la barra con algo en marcha: ▶/⏸, silencio, estado o tiempo
+/// («● EN DIRECTO», «01:02:03 / 02:00:00»), el indicador de carga, el separador, ⚙ y
+/// pantalla completa.
+const ACTIVE_FIXED_W: f32 = 2.0 * BUTTON_W + 124.0 + 24.0 + 13.0 + 2.0 * BUTTON_W;
+/// Lo que añade el nombre de la calidad («⚙ 1080p60» frente a «⚙»).
+const QUALITY_LABEL_W: f32 = 60.0;
 
 impl ControlSet {
-    pub fn for_width(width: f32) -> Self {
-        Self {
-            // ±10 s también van con las flechas: son lo primero que sobra.
-            skip: width >= 760.0,
-            volume_slider: width >= 540.0,
-            quality_label: width >= 600.0,
-            pip: width >= 420.0,
-            clip: width >= 470.0,
+    /// Reparte `present` para una barra de `width` puntos: por prioridad, mientras quepan;
+    /// en cuanto uno no cabe, ese y los siguientes van a «⋯» (que sólo aparece entonces).
+    /// `active`: hay algo en marcha (si no, en la barra sólo está pantalla completa).
+    pub fn for_width(width: f32, present: Controls, active: bool) -> Self {
+        let fixed = if active { ACTIVE_FIXED_W } else { BUTTON_W };
+        let room = width - fixed;
+        let wanted: f32 = present.iter().map(Control::width).sum();
+        if wanted <= room {
+            return Self {
+                bar: present,
+                overflow: Controls::default(),
+                quality_label: active && room - wanted >= QUALITY_LABEL_W,
+            };
         }
+        let mut left = room - BUTTON_W;
+        let (mut bar, mut overflow) = (Controls::default(), Controls::default());
+        for c in present.iter() {
+            if overflow.is_empty() && c.width() <= left {
+                left -= c.width();
+                bar = bar.with(c, true);
+            } else {
+                overflow = overflow.with(c, true);
+            }
+        }
+        Self {
+            bar,
+            overflow,
+            quality_label: false,
+        }
+    }
+
+    /// Hay que mostrar «⋯»: algún control no cabe.
+    pub fn more(&self) -> bool {
+        !self.overflow.is_empty()
     }
 }
 
-/// Alto de la franja de información bajo el vídeo y de la barra de controles.
-pub const INFO_H: f32 = 66.0;
+/// Alto de la franja de información bajo el vídeo: nombre, título y categoría con etiquetas.
+pub const INFO_H: f32 = 80.0;
 /// Barra de controles: línea de tiempo (arriba) y fila de botones.
 pub const CONTROLS_H: f32 = 50.0;
-/// Hueco mínimo bajo el vídeo que merece la pena recolocar (por debajo, se deja como franja).
-const MIN_SPARE_H: f32 = 24.0;
+/// Hueco bajo el vídeo por debajo del cual no se recoloca nada (redondeos de la proporción).
+const MIN_SPARE_H: f32 = 2.0;
 
 /// Alto que sobra bajo un vídeo de proporción `aspect` (ancho/alto) en una zona de
 /// `width`×`room`: en vez de franjas negras, la información se pone justo debajo del vídeo
@@ -189,32 +290,6 @@ pub fn about_height(watch_h: f32) -> Option<f32> {
     let room = watch_h - INFO_H - CONTROLS_H - MIN_VIDEO_H_WITH_ABOUT;
     let h = (watch_h * 0.36).clamp(ABOUT_MIN_H, ABOUT_MAX_H).min(room);
     (h >= ABOUT_MIN_H).then_some(h.round())
-}
-
-/// Qué datos y botones caben en la franja de información bajo el vídeo.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InfoSet {
-    /// Botones «Acerca de», «Mosaico» y «Abrir en Twitch» sólo con icono.
-    pub icon_buttons: bool,
-    pub resolution: bool,
-    pub uptime: bool,
-    pub game: bool,
-}
-
-impl InfoSet {
-    pub fn for_width(width: f32) -> Self {
-        Self {
-            icon_buttons: width < 560.0,
-            resolution: width >= 820.0,
-            uptime: width >= 600.0,
-            game: width >= 480.0,
-        }
-    }
-
-    /// Ancho reservado a la derecha para los botones.
-    pub fn buttons_width(&self) -> f32 {
-        if self.icon_buttons { 124.0 } else { 300.0 }
-    }
 }
 
 #[cfg(test)]
@@ -284,8 +359,9 @@ mod tests {
         let ChatPlace::Bottom { height } = l.chat else {
             panic!("{:?}", l.chat)
         };
+        let chrome = TOP_BAR_H + CONTROLS_H + INFO_H;
         assert!(
-            (height - (900.0 - 166.0 - 636.0 * 9.0 / 16.0)).abs() < 0.5,
+            (height - (900.0 - chrome - 636.0 * 9.0 / 16.0)).abs() < 0.5,
             "{height}"
         );
         assert!(!l.wordmark && !l.username);
@@ -334,12 +410,57 @@ mod tests {
         );
     }
 
+    fn every_control() -> Controls {
+        Control::ALL
+            .into_iter()
+            .fold(Controls::default(), |set, c| set.with(c, true))
+    }
+
     #[test]
-    fn controls_drop_secondary_buttons_when_narrow() {
-        let wide = ControlSet::for_width(900.0);
-        assert!(wide.skip && wide.volume_slider && wide.quality_label && wide.pip && wide.clip);
-        let narrow = ControlSet::for_width(400.0);
-        assert!(!narrow.skip && !narrow.volume_slider && !narrow.pip && !narrow.clip);
+    fn every_control_is_in_the_bar_or_in_more_exactly_once() {
+        let speed_less = every_control().with(Control::Speed, false);
+        let presents = [
+            every_control(),
+            speed_less,
+            Controls::default().with(Control::Theater, true),
+        ];
+        for present in presents {
+            for active in [true, false] {
+                for w in (280..=1800).step_by(20) {
+                    let set = ControlSet::for_width(w as f32, present, active);
+                    for c in Control::ALL {
+                        let places = [set.bar.has(c), set.overflow.has(c)];
+                        let count = places.iter().filter(|p| **p).count();
+                        let expected = usize::from(present.has(c));
+                        assert_eq!(count, expected, "{c:?} a {w} (activo {active})");
+                    }
+                    assert_eq!(set.more(), !set.overflow.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controls_leave_the_bar_in_priority_order_and_more_shows_only_when_needed() {
+        let wide = ControlSet::for_width(1600.0, every_control(), true);
+        assert_eq!(wide.bar, every_control());
+        assert!(!wide.more() && wide.quality_label);
+        let narrow = ControlSet::for_width(420.0, every_control(), true);
+        assert!(narrow.more() && !narrow.quality_label);
+        // ±10 s es lo primero que sale y el modo cine lo último.
+        assert!(narrow.overflow.has(Control::Skip));
+        let mid = ControlSet::for_width(700.0, every_control(), true);
+        assert!(mid.bar.has(Control::Theater) && mid.overflow.has(Control::Skip));
+        // Al estrechar, la barra sólo pierde controles (nunca recupera uno que ya salió).
+        let mut prev = wide.bar;
+        for w in (280..=1600).rev().step_by(10) {
+            let bar = ControlSet::for_width(w as f32, every_control(), true).bar;
+            assert!(
+                Control::ALL.iter().all(|c| !bar.has(*c) || prev.has(*c)),
+                "{w}"
+            );
+            prev = bar;
+        }
     }
 
     #[test]
@@ -347,20 +468,14 @@ mod tests {
         // 900 px de ancho a 16:9 son 506 px de vídeo: sobran 194 de los 700.
         let spare = spare_below_video(900.0, 700.0, 16.0 / 9.0);
         assert!((spare - 193.75).abs() < 0.01, "{spare}");
-        // Vídeo limitado por el alto (franjas a los lados) o hueco pequeño: nada que mover.
+        // Sin franja negra entre el vídeo y la barra aunque el hueco sea pequeño.
+        let small = spare_below_video(900.0, 520.0, 16.0 / 9.0);
+        assert!((small - 13.75).abs() < 0.01, "{small}");
+        // Vídeo limitado por el alto (franjas a los lados) o redondeo: nada que mover.
         assert_eq!(spare_below_video(1600.0, 700.0, 16.0 / 9.0), 0.0);
-        assert_eq!(spare_below_video(900.0, 520.0, 16.0 / 9.0), 0.0);
+        assert_eq!(spare_below_video(900.0, 507.0, 16.0 / 9.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, 0.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, f32::NAN), 0.0);
-    }
-
-    #[test]
-    fn info_strip_hides_details_before_title() {
-        let narrow = InfoSet::for_width(420.0);
-        assert!(narrow.icon_buttons && !narrow.resolution && !narrow.uptime && !narrow.game);
-        let wide = InfoSet::for_width(1000.0);
-        assert!(!wide.icon_buttons && wide.resolution && wide.uptime && wide.game);
-        assert!(narrow.buttons_width() < wide.buttons_width());
     }
 
     #[test]

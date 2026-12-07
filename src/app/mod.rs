@@ -8,6 +8,7 @@ mod chat_pause;
 mod chat_store;
 mod chat_view;
 mod controls;
+mod controls_overflow;
 mod emote_picker;
 mod events;
 mod feeds;
@@ -36,6 +37,7 @@ mod settings_about;
 mod settings_lists;
 mod shell;
 mod sidebar;
+mod stream_info_bar;
 mod style;
 mod swap_queue;
 mod tile;
@@ -266,6 +268,9 @@ pub struct App {
     about_cache: feeds::CacheTracker,
     pub stream_info: HashMap<String, helix::Stream>,
     stream_info_polled: Option<Instant>,
+    /// Tipo de cada canal por login («partner», «affiliate» o vacío; vacío también mientras
+    /// se pide), para la insignia de verificado.
+    broadcaster_types: HashMap<String, String>,
 
     pub login_state: LoginState,
     /// Identificador del intento de inicio de sesión actual para descartar flujos cancelados o sustituidos.
@@ -440,6 +445,7 @@ impl App {
             about_cache: feeds::CacheTracker::default(),
             stream_info: HashMap::new(),
             stream_info_polled: None,
+            broadcaster_types: HashMap::new(),
             login_state: LoginState::Idle,
             login_attempt: 0,
             chats: HashMap::new(),
@@ -658,6 +664,7 @@ impl App {
             {
                 self.poll_stream_info();
             }
+            self.request_channel_users();
         }
         // Momentos: avanza el reloj aunque el chat esté en silencio (nada si están apagados).
         if !self.cfg.moments_active() {

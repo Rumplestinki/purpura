@@ -230,7 +230,7 @@ fn draw_secondary_section(
     last
 }
 
-fn menu_popup_frame(ctx: &egui::Context) -> egui::Frame {
+pub(super) fn menu_popup_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::new()
         .fill(style::surface())
         .stroke(egui::Stroke::new(1.0, style::border_hi()))

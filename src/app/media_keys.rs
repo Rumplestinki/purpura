@@ -207,6 +207,7 @@ mod tests {
                 viewer_count: 100,
                 started_at: String::new(),
                 thumbnail_url: String::new(),
+                tags: Vec::new(),
             },
         );
         let mut avatars = std::collections::HashMap::new();

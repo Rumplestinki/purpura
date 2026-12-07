@@ -369,6 +369,10 @@ impl App {
         let protected = self.protected_avatars();
         self.avatars_cache
             .evict_excess(&mut self.avatars, MAX_AVATAR_CACHE_ENTRIES, &protected);
+        // El tipo de canal vive lo mismo que su avatar: así la caché no crece sin tope.
+        let avatars = &self.avatars;
+        self.broadcaster_types
+            .retain(|login, _| avatars.contains_key(login));
     }
 
     // ------------------------------------------------------------ cargas en segundo plano
@@ -701,6 +705,7 @@ mod tests {
                     viewer_count: 0,
                     started_at: String::new(),
                     thumbnail_url: String::new(),
+                    tags: Vec::new(),
                 }
             })
             .collect();
