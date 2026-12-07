@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::updates::UpdateEvent;
 use super::{
     App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, PlayerEv, feeds, session, user_card,
 };
@@ -141,6 +142,8 @@ pub enum Event {
         exe: PathBuf,
         supported: bool,
     },
+    /// Estado y progreso de la comprobación o descarga de actualizaciones.
+    Update(UpdateEvent),
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -266,22 +269,27 @@ impl App {
                 }
             },
             Event::Badges { channel, map } => self.handle_badges_loaded(channel, map),
-            Event::Emotes { channel, map } => match channel {
-                Some(c) => {
-                    if let Some(chat) = self.chats.get_mut(&c) {
-                        chat.emotes = map;
-                        chat.emotes_ver = chat.emotes_ver.wrapping_add(1);
-                    }
-                    self.retokenize(Some(&c));
-                }
-                None => {
-                    self.global_emotes = map;
-                    self.global_emotes_ver = self.global_emotes_ver.wrapping_add(1);
-                    self.retokenize(None);
-                }
-            },
+            Event::Emotes { channel, map } => self.handle_emotes_loaded(channel, map),
             Event::Chat(ev) => self.handle_chat(ev),
             Event::Player { tile, ev } => self.handle_player(tile, ev),
+            Event::Update(ev) => self.handle_update_event(ev),
+        }
+    }
+
+    fn handle_emotes_loaded(&mut self, channel: Option<String>, map: EmoteMap) {
+        match channel {
+            Some(c) => {
+                if let Some(chat) = self.chats.get_mut(&c) {
+                    chat.emotes = map;
+                    chat.emotes_ver = chat.emotes_ver.wrapping_add(1);
+                }
+                self.retokenize(Some(&c));
+            }
+            None => {
+                self.global_emotes = map;
+                self.global_emotes_ver = self.global_emotes_ver.wrapping_add(1);
+                self.retokenize(None);
+            }
         }
     }
 

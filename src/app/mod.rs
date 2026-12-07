@@ -37,6 +37,7 @@ mod sidebar;
 mod style;
 mod tile;
 mod tray;
+mod updates;
 mod user_card;
 mod widgets;
 
@@ -327,6 +328,7 @@ pub struct App {
     sidebar_gen: u32,
     /// Ancho de la barra lateral al empezar a arrastrar su borde.
     sidebar_drag_from: Option<f32>,
+    pub(super) updates: updates::UpdateUi,
 }
 
 impl App {
@@ -470,6 +472,7 @@ impl App {
             mini_rect: None,
             sidebar_gen: 0,
             sidebar_drag_from: None,
+            updates: updates::UpdateUi::default(),
         };
         app.startup_tasks();
         app
@@ -502,6 +505,7 @@ impl App {
             crate::images::prune_disk_cache();
         });
         self.probe_mpv_media_controls();
+        self.schedule_auto_update_check();
     }
 
     /// Comprueba en segundo plano si `mpv` admite `--media-controls`, sin bloquear la interfaz.
@@ -522,6 +526,7 @@ impl App {
         self.tools
             .update_mpv_path(crate::streamlink::find_mpv(&self.cfg.mpv_path));
         self.probe_mpv_media_controls();
+        self.schedule_auto_update_check();
     }
 
     pub fn session(&self) -> Option<Session> {

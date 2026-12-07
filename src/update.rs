@@ -828,10 +828,16 @@ async fn download_and_install_in_dir_with_limit(
     );
 
     let actual_hash = hasher.finish()?;
-    anyhow::ensure!(
-        actual_hash == expected_hash,
-        "la verificación SHA-256 falló: el archivo descargado está corrupto o alterado"
-    );
+    if actual_hash != expected_hash {
+        log::warn!(
+            "SHA-256 no coincide: esperado {}, obtenido {}",
+            hex_digest(&expected_hash),
+            hex_digest(&actual_hash)
+        );
+        anyhow::bail!(
+            "la verificación SHA-256 falló: el archivo descargado está corrupto o alterado"
+        );
+    }
 
     replace_executable_in_dir(dir, &new_path)?;
     guard.disarm();
@@ -1156,9 +1162,9 @@ mod tests {
         assert!(!tmp.path().join("Purpura.exe.old").exists());
     }
 
-    async fn spawn_mock_server(
-        routes: HashMap<String, (u16, Vec<(String, String)>, Vec<u8>)>,
-    ) -> String {
+    type MockRoutes = HashMap<String, (u16, Vec<(String, String)>, Vec<u8>)>;
+
+    async fn spawn_mock_server(routes: MockRoutes) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
