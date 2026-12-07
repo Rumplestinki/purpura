@@ -14,15 +14,45 @@ pub(super) fn followed_matches_session(
     ev_epoch == current_epoch && current_user_id == Some(ev_user_id)
 }
 
-/// Elige el Client ID para iniciar o renovar permisos: reutiliza el de la sesión activa si existe.
+#[derive(Debug, PartialEq, Eq)]
+enum LoginClientIdSource {
+    ActiveSession,
+    Bundled,
+    CustomInput,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedLoginClientId {
+    client_id: String,
+    source: LoginClientIdSource,
+}
+
+/// Elige el Client ID para iniciar o renovar permisos: reutiliza el de la sesión activa si existe,
+/// luego el incluido (salvo en modo propio) y, en su defecto, el introducido por el usuario.
 fn resolve_login_client_id(
     active_client_id: Option<&str>,
+    bundled_client_id: Option<&str>,
+    use_custom_client_id: bool,
     input: &str,
-) -> Result<String, &'static str> {
+) -> Result<ResolvedLoginClientId, &'static str> {
     if let Some(id) = active_client_id.map(str::trim).filter(|id| !id.is_empty()) {
-        return Ok(id.to_string());
+        return Ok(ResolvedLoginClientId {
+            client_id: id.to_string(),
+            source: LoginClientIdSource::ActiveSession,
+        });
     }
-    auth::clean_client_id(input)
+    if !use_custom_client_id
+        && let Some(id) = bundled_client_id.map(str::trim).filter(|id| !id.is_empty())
+    {
+        return Ok(ResolvedLoginClientId {
+            client_id: id.to_string(),
+            source: LoginClientIdSource::Bundled,
+        });
+    }
+    auth::clean_client_id(input).map(|client_id| ResolvedLoginClientId {
+        client_id,
+        source: LoginClientIdSource::CustomInput,
+    })
 }
 
 /// Revocar el token anterior solo si había sesión previa con un token distinto.
@@ -121,21 +151,27 @@ fn apply_restored_outcome(
 impl App {
     pub fn start_login(&mut self) {
         let active_client_id = self.session().map(|s| s.client_id);
-        let client_id =
-            match resolve_login_client_id(active_client_id.as_deref(), &self.client_id_input) {
-                Ok(id) => id,
-                Err(msg) => {
-                    self.login_state = LoginState::Failed(msg.into());
-                    return;
-                }
-            };
-        if active_client_id.is_none() {
-            self.client_id_input = client_id.clone();
-            if self.cfg.client_id != client_id {
-                self.cfg.client_id = client_id.clone();
+        let bundled = auth::bundled_client_id();
+        let resolved = match resolve_login_client_id(
+            active_client_id.as_deref(),
+            bundled.as_deref(),
+            self.cfg.use_custom_client_id,
+            &self.client_id_input,
+        ) {
+            Ok(r) => r,
+            Err(msg) => {
+                self.login_state = LoginState::Failed(msg.into());
+                return;
+            }
+        };
+        if resolved.source == LoginClientIdSource::CustomInput {
+            self.client_id_input = resolved.client_id.clone();
+            if self.cfg.client_id != resolved.client_id {
+                self.cfg.client_id = resolved.client_id.clone();
                 self.mark_dirty();
             }
         }
+        let client_id = resolved.client_id;
         self.login_attempt = self.login_attempt.wrapping_add(1);
         let attempt = self.login_attempt;
         let scopes = auth::scopes_for(self.moderation_enabled());
@@ -321,24 +357,53 @@ mod tests {
     }
 
     #[test]
-    fn login_client_id_prefers_active_session_over_input() {
-        let active = "gp762nuuoqcoxypju8c569th9wz7q5";
+    fn login_client_id_prefers_active_session_then_bundled_or_custom() {
+        let active = "abcdefghijklmnopqrstuvwxyz0123";
+        let bundled = "bundledclientidtest01234567890";
+        let custom = "customclientidtest0123456789ab";
+
         assert_eq!(
-            super::resolve_login_client_id(Some(active), ""),
-            Ok(active.to_string()),
-            "con sesión activa debe reusar su Client ID aunque la entrada esté vacía"
+            super::resolve_login_client_id(Some(active), Some(bundled), false, ""),
+            Ok(super::ResolvedLoginClientId {
+                client_id: active.to_string(),
+                source: super::LoginClientIdSource::ActiveSession,
+            }),
+            "con sesión activa debe reusar su Client ID aunque haya incluido y entrada vacía"
         );
         assert_eq!(
-            super::resolve_login_client_id(None, &format!("  {active}  ")),
-            Ok(active.to_string())
+            super::resolve_login_client_id(None, Some(bundled), false, custom),
+            Ok(super::ResolvedLoginClientId {
+                client_id: bundled.to_string(),
+                source: super::LoginClientIdSource::Bundled,
+            }),
+            "con modo propio apagado debe usar el Client ID incluido sin leer la entrada"
         );
-        assert!(super::resolve_login_client_id(None, "   ").is_err());
+        assert_eq!(
+            super::resolve_login_client_id(None, Some(bundled), true, &format!("  {custom}  ")),
+            Ok(super::ResolvedLoginClientId {
+                client_id: custom.to_string(),
+                source: super::LoginClientIdSource::CustomInput,
+            }),
+            "con modo propio encendido debe validar la entrada propia"
+        );
+        assert!(
+            super::resolve_login_client_id(None, Some(bundled), true, "   ").is_err(),
+            "con modo propio encendido y entrada vacía no debe usar el incluido"
+        );
+        assert_eq!(
+            super::resolve_login_client_id(None, None, false, &format!("  {active}  ")),
+            Ok(super::ResolvedLoginClientId {
+                client_id: active.to_string(),
+                source: super::LoginClientIdSource::CustomInput,
+            })
+        );
+        assert!(super::resolve_login_client_id(None, None, false, "   ").is_err());
     }
 
     #[test]
     fn previous_token_is_revoked_only_when_replaced_by_different_token() {
         let make = |tok: &str| crate::auth::Session {
-            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            client_id: "abcdefghijklmnopqrstuvwxyz0123".into(),
             access_token: tok.into(),
             refresh_token: None,
             login: "tester".into(),
@@ -421,7 +486,7 @@ mod tests {
 
     fn make_session(user_id: &str, login: &str, access: &str) -> crate::auth::Session {
         crate::auth::Session {
-            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            client_id: "abcdefghijklmnopqrstuvwxyz0123".into(),
             access_token: access.into(),
             refresh_token: Some("ref-tok".into()),
             login: login.into(),

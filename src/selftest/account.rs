@@ -411,7 +411,7 @@ mod tests {
 
     fn session_with(scopes: &[&str]) -> Session {
         Session {
-            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            client_id: "abcdefghijklmnopqrstuvwxyz0123".into(),
             access_token: "tok".into(),
             refresh_token: None,
             login: "tester".into(),

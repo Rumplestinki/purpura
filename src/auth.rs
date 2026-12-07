@@ -65,7 +65,7 @@ pub struct Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("client_id", &self.client_id)
+            .field("client_id", &"<redacted>")
             .field("access_token", &"<redacted>")
             .field(
                 "refresh_token",
@@ -376,6 +376,16 @@ async fn error_message(resp: reqwest::Response) -> String {
     format!("HTTP {status}: {msg}")
 }
 
+/// Limpia un Client ID incluido en tiempo de compilación y comprueba su formato.
+pub fn resolve_bundled_client_id(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|id| clean_client_id(id).ok())
+}
+
+/// Client ID incluido en la compilación (`PURPURA_CLIENT_ID`), si existe y es válido.
+pub fn bundled_client_id() -> Option<String> {
+    resolve_bundled_client_id(option_env!("PURPURA_CLIENT_ID"))
+}
+
 /// Limpia un Client ID pegado (espacios, comillas, saltos de línea alrededor) y comprueba
 /// su forma: los de Twitch son unas 30 letras y números.
 pub fn clean_client_id(raw: &str) -> Result<String, &'static str> {
@@ -654,7 +664,7 @@ mod tests {
 
     fn sample_session(access: &str, refresh: Option<&str>) -> Session {
         Session {
-            client_id: "gp762nuuoqcoxypju8c569th9wz7q5".into(),
+            client_id: "abcdefghijklmnopqrstuvwxyz0123".into(),
             access_token: access.into(),
             refresh_token: refresh.map(str::to_string),
             login: "tester".into(),
@@ -675,7 +685,7 @@ mod tests {
 
     #[test]
     fn accepts_pasted_client_id_with_noise() {
-        let id = "gp762nuuoqcoxypju8c569th9wz7q5";
+        let id = "abcdefghijklmnopqrstuvwxyz0123";
         assert_eq!(clean_client_id(id), Ok(id.to_string()));
         assert_eq!(clean_client_id(&format!("  {id}\r\n")), Ok(id.to_string()));
         assert_eq!(clean_client_id(&format!("\"{id}\"")), Ok(id.to_string()));
@@ -684,9 +694,27 @@ mod tests {
     #[test]
     fn rejects_empty_and_malformed_client_ids() {
         assert_eq!(clean_client_id("   "), Err("Pega primero tu Client ID."));
-        assert!(clean_client_id("Client ID: gp762nuuoqcoxypju8c569th9wz7q5").is_err());
+        assert!(clean_client_id("Client ID: abcdefghijklmnopqrstuvwxyz0123").is_err());
         assert!(clean_client_id("abc").is_err());
         assert!(clean_client_id("https://dev.twitch.tv/console/apps").is_err());
+    }
+
+    #[test]
+    fn resolve_bundled_client_id_validates_and_cleans() {
+        let id = "abcdefghijklmnopqrstuvwxyz0123";
+        assert_eq!(resolve_bundled_client_id(None), None);
+        assert_eq!(resolve_bundled_client_id(Some("")), None);
+        assert_eq!(resolve_bundled_client_id(Some("   ")), None);
+        assert_eq!(resolve_bundled_client_id(Some("abc")), None);
+        assert_eq!(
+            resolve_bundled_client_id(Some("invalid!client_id_1234567890")),
+            None
+        );
+        assert_eq!(resolve_bundled_client_id(Some(id)), Some(id.to_string()));
+        assert_eq!(
+            resolve_bundled_client_id(Some(&format!("  \"{id}\"\r\n "))),
+            Some(id.to_string())
+        );
     }
 
     #[test]
@@ -724,6 +752,7 @@ mod tests {
     fn debug_redacts_tokens() {
         let session = sample_session("secret-access-token-123", Some("secret-refresh-token-456"));
         let session_dbg = format!("{session:?}");
+        assert!(!session_dbg.contains(&session.client_id));
         assert!(!session_dbg.contains("secret-access-token-123"));
         assert!(!session_dbg.contains("secret-refresh-token-456"));
         assert!(session_dbg.contains("<redacted>"));
