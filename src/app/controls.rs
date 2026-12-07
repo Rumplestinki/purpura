@@ -261,6 +261,7 @@ impl App {
                     qualities: &qualities,
                     current: &bar.quality,
                     manual: bar.manual,
+                    is_live: bar.live,
                     others: others.as_deref(),
                 };
                 right_group(ui, &bar, menu, &mut act);

@@ -518,12 +518,34 @@ impl App {
         self.set_quality(idx, quality);
     }
 
-    /// Limpia la calidad manual del recuadro `idx` («Automática») y aplica la regla por tamaño.
+    /// Limpia la calidad manual del recuadro `idx` («Automática») y aplica la regla por tamaño
+    /// (en fuentes no directas vuelve a la calidad preferida respetando el tope de batería).
     pub(super) fn set_auto_quality(&mut self, idx: usize) {
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
         t.manual_quality = None;
+        let is_live = matches!(t.source, Some(Source::Live { .. }));
+        if !is_live {
+            let Some(source) = t.source.clone() else {
+                return;
+            };
+            let label = t.label();
+            let current_q = t.quality.clone();
+            let start = match &source {
+                Source::Vod { .. } => t.props().time_pos,
+                _ => None,
+            };
+            let target = self.cfg.preferred_quality.clone();
+            let effective = self.effective_quality_for_battery(&target);
+            log::info!("calidad automática restaurada para {label} -> {target}");
+            if effective == current_q {
+                self.tiles[idx].battery_prev = (effective != target).then_some(target);
+                return;
+            }
+            self.start_capped_inner(idx, source, target, start, false);
+            return;
+        }
         let was_audio_only = t.quality == modes::AUDIO_ONLY;
         let login = t.label();
         log::info!("calidad automática restaurada para {login}");
@@ -869,7 +891,8 @@ impl App {
             return;
         }
         ui.add_space(4.0);
-        let manual = self.tiles[i].manual_quality.is_some();
+        let is_live = matches!(self.tiles[i].source, Some(Source::Live { .. }));
+        let manual = is_live && self.tiles[i].manual_quality.is_some();
         let button = egui::Button::new(
             RichText::new(format!("{} ▾", info.quality))
                 .size(11.0)
@@ -886,7 +909,9 @@ impl App {
         .min_size(egui::vec2(0.0, 20.0));
         let (r, _) = egui::containers::menu::MenuButton::from_button(button)
             .ui(ui, |ui| self.quality_menu(ui, i, action));
-        let tip = if manual {
+        let tip = if !is_live {
+            "Calidad del vídeo: pulsa para cambiar"
+        } else if manual {
             "Calidad fijada manualmente para este directo: pulsa para cambiar o volver a Automática"
         } else {
             "Calidad automática según el tamaño del recuadro: pulsa para fijar otra"
@@ -894,25 +919,28 @@ impl App {
         r.on_hover_text(tip);
     }
 
-    /// Menú de calidad de un recuadro del mosaico: «Automática», calidad manual o secundaria.
+    /// Menú de calidad de un recuadro del mosaico: «Automática» (sólo directos), calidad manual o secundaria.
     fn quality_menu(&self, ui: &mut egui::Ui, i: usize, action: &mut Option<(usize, TileAction)>) {
         ui.set_width(240.0);
         let t = &self.tiles[i];
-        let is_auto = t.manual_quality.is_none();
-        if ui.selectable_label(is_auto, "Automática").clicked() {
-            *action = Some((i, TileAction::AutoQuality));
-            ui.close();
-        }
-        ui.add(
-            egui::Label::new(
-                widgets::dim(
-                    "Según el ancho del recuadro (≥ 800 px preferida, < 720 px secundaria).",
+        let is_live = matches!(t.source, Some(Source::Live { .. }));
+        if is_live {
+            let is_auto = t.manual_quality.is_none();
+            if ui.selectable_label(is_auto, "Automática").clicked() {
+                *action = Some((i, TileAction::AutoQuality));
+                ui.close();
+            }
+            ui.add(
+                egui::Label::new(
+                    widgets::dim(
+                        "Según el ancho del recuadro (≥ 800 px preferida, < 720 px secundaria).",
+                    )
+                    .size(11.0),
                 )
-                .size(11.0),
-            )
-            .wrap(),
-        );
-        ui.separator();
+                .wrap(),
+            );
+            ui.separator();
+        }
         ui.label(widgets::overline("CALIDAD DE ESTE RECUADRO"));
         ui.horizontal_wrapped(|ui| {
             let mut choices: Vec<&str> = vec![super::quality_menu::BEST_QUALITY];
@@ -925,7 +953,11 @@ impl App {
                 choices.extend(SECONDARY_CHOICES);
             }
             for q in choices {
-                let selected = t.manual_quality.as_deref() == Some(q);
+                let selected = if is_live {
+                    t.manual_quality.as_deref() == Some(q)
+                } else {
+                    t.manual_quality.as_deref().unwrap_or(&t.quality) == q
+                };
                 let label = if q == super::quality_menu::BEST_QUALITY {
                     "Mejor"
                 } else {
@@ -1526,6 +1558,152 @@ mod tests {
                 w: 150,
                 h: 75
             }
+        );
+    }
+
+    #[test]
+    fn set_auto_quality_on_non_live_restores_preferred_quality_respecting_battery_cap() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_tile;
+
+        // 1. Con red eléctrica: un VOD fijado en manual («480p») vuelve a `preferred_quality`.
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        let mut vod = test_tile(1, "ibai");
+        vod.source = Some(Source::Vod {
+            id: "v1".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        });
+        vod.quality = "480p".into();
+        vod.manual_quality = Some("480p".into());
+        app.tiles.push(vod);
+
+        app.set_auto_quality(0);
+        assert_eq!(app.tiles[0].manual_quality, None);
+        assert_eq!(app.tiles[0].battery_prev, None);
+        // En `test_app()` no hay streamlink, por lo que intentar recargar deja `Error`.
+        assert!(matches!(app.tiles[0].status, TileStatus::Error(_)));
+
+        // 2. Con batería activa: `preferred_quality = "best"` se limita a `720p60` y guarda `battery_prev`.
+        let mut bat_app = test_app();
+        bat_app.cfg.preferred_quality = "best".into();
+        bat_app.power.on_battery = true;
+        let mut bat_vod = test_tile(2, "ibai");
+        bat_vod.source = Some(Source::Vod {
+            id: "v2".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        });
+        bat_vod.quality = "480p".into();
+        bat_vod.manual_quality = Some("480p".into());
+        bat_app.tiles.push(bat_vod);
+
+        bat_app.set_auto_quality(0);
+        assert_eq!(bat_app.tiles[0].manual_quality, None);
+        assert_eq!(bat_app.tiles[0].battery_prev.as_deref(), Some("best"));
+        assert!(matches!(bat_app.tiles[0].status, TileStatus::Error(_)));
+
+        // 3. Si el VOD ya estaba en el tope efectivo de batería (`720p60`), no recarga y conserva estado.
+        let mut same_app = test_app();
+        same_app.cfg.preferred_quality = "best".into();
+        same_app.power.on_battery = true;
+        let mut same_vod = test_tile(3, "ibai");
+        same_vod.source = Some(Source::Vod {
+            id: "v3".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        });
+        same_vod.quality = "720p60".into();
+        same_vod.manual_quality = Some("720p60".into());
+        same_app.tiles.push(same_vod);
+
+        same_app.set_auto_quality(0);
+        assert_eq!(same_app.tiles[0].manual_quality, None);
+        assert_eq!(same_app.tiles[0].quality, "720p60");
+        assert_eq!(same_app.tiles[0].battery_prev.as_deref(), Some("best"));
+        assert_eq!(same_app.tiles[0].status, TileStatus::Playing);
+        assert_eq!(same_app.tiles[0].epoch, 1);
+    }
+
+    #[test]
+    fn mosaic_quality_menu_hides_automatic_for_non_live_sources() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_tile;
+
+        let click_at = |is_live: bool, y_offset: f32| -> Option<TileAction> {
+            let mut app = test_app();
+            let mut tile = test_tile(1, "ibai");
+            if !is_live {
+                tile.source = Some(Source::Vod {
+                    id: "v1".into(),
+                    login: "ibai".into(),
+                    title: "VOD".into(),
+                });
+            }
+            tile.manual_quality = Some("480p".into());
+            app.tiles.push(tile);
+
+            let ctx = egui::Context::default();
+            let size = egui::vec2(400.0, 400.0);
+            let mut origin = egui::Pos2::ZERO;
+            let mut action = None;
+            let measure = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(measure, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    origin = ui.cursor().min;
+                    app.quality_menu(ui, 0, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+            let pos = egui::pos2(origin.x + 24.0, origin.y + y_offset);
+            let click = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(0.1),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(click, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.quality_menu(ui, 0, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+            action.map(|(_, a)| a)
+        };
+
+        // En directos, la primera fila («Automática») emite `TileAction::AutoQuality`.
+        assert_eq!(click_at(true, 8.0), Some(TileAction::AutoQuality));
+
+        // En VOD, ninguna posición vertical ofrece «Automática» y sí permite elegir «Mejor».
+        let vod_actions: Vec<TileAction> = (0..25)
+            .filter_map(|step| click_at(false, 4.0 + step as f32 * 6.0))
+            .collect();
+        assert!(
+            !vod_actions.contains(&TileAction::AutoQuality),
+            "un VOD no debe ofrecer Automática en el menú del mosaico: {vod_actions:?}"
+        );
+        assert!(
+            vod_actions.contains(&TileAction::ManualQuality("best".into())),
+            "un VOD debe seguir permitiendo elegir Mejor: {vod_actions:?}"
         );
     }
 }

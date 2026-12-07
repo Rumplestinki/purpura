@@ -370,7 +370,7 @@ impl App {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
-        tile.disk_cache_pending_epoch = None;
+        tile.disk_cache_pending = None;
         if let Some(mut s) = tile.server.take()
             && let Err(e) = s.start_kill()
         {
@@ -627,34 +627,46 @@ impl App {
             let login = self.tiles[idx].label();
             log::info!("foco cambiado a recuadro {idx} ({login}): sin recarga");
         }
-        self.activate_disk_cache_if_needed(idx);
+        self.sync_disk_caches();
     }
 
-    /// Activa `cache-on-disk` en caliente por IPC si el recuadro enfocado la necesita y aún no
-    /// está confirmada, sin recargar nunca el directo.
-    pub(super) fn activate_disk_cache_if_needed(&mut self, idx: usize) {
+    /// Sincroniza `cache-on-disk` en caliente por IPC en todos los recuadros según el foco actual,
+    /// activándola en el enfocado y desactivándola en cualquier secundario que la tuviera activa.
+    pub(super) fn sync_disk_caches(&mut self) {
+        for i in 0..self.tiles.len() {
+            self.sync_tile_disk_cache(i);
+        }
+    }
+
+    /// Ajusta `cache-on-disk` en caliente por IPC para el recuadro `idx` si su estado actual
+    /// difiere del de su papel (`tile_wants_disk_cache`), sin recargar nunca el directo.
+    pub(super) fn sync_tile_disk_cache(&mut self, idx: usize) {
         let want = self.tile_wants_disk_cache(idx);
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
-        if !want || t.disk_cache || t.disk_cache_pending_epoch == Some(t.epoch) {
+        if t.disk_cache == want || t.disk_cache_pending.is_some_and(|(e, _)| e == t.epoch) {
             return;
         }
         let Some(handle) = t.mpv().map(|m| m.handle()) else {
             return;
         };
         let (tile_id, epoch) = (t.id, t.epoch);
-        t.disk_cache_pending_epoch = Some(epoch);
-        let cache = crate::mpv::cache_config_for_role(true, self.cfg.rewind_minutes);
+        t.disk_cache_pending = Some((epoch, want));
+        let cache = crate::mpv::cache_config_for_role(want, self.cfg.rewind_minutes);
         let b = self.bridge.clone();
         self.bridge.spawn(async move {
             let result = handle
-                .enable_disk_cache(cache.max_back_mib)
+                .set_disk_cache(cache)
                 .await
                 .map_err(|e| format!("{e:#}"));
             b.send(Event::Player {
                 tile: tile_id,
-                ev: PlayerEv::DiskCacheEnabled { epoch, result },
+                ev: PlayerEv::DiskCacheUpdated {
+                    epoch,
+                    disk_cache: want,
+                    result,
+                },
             });
         });
     }
@@ -794,40 +806,76 @@ mod tests {
             assert_eq!(app.tiles[1].quality, "480p");
         }
         assert!(
+            app.tiles[0].disk_cache,
+            "tile 0 no debe marcar disk_cache = false antes de confirmación IPC"
+        );
+        assert!(
             !app.tiles[1].disk_cache,
-            "disk_cache no debe marcarse true antes de confirmación IPC"
+            "tile 1 no debe marcar disk_cache = true antes de confirmación IPC"
         );
 
-        // Si el IPC falla o expira, no recarga el directo y mantiene disk_cache = false.
+        // Si el IPC falla o expira al activar o desactivar, no recarga y conserva el estado previo.
         app.handle_player(
-            2,
-            PlayerEv::DiskCacheEnabled {
+            1,
+            PlayerEv::DiskCacheUpdated {
                 epoch: 1,
+                disk_cache: false,
                 result: Err("mpv no respondió".into()),
             },
         );
-        assert_eq!(app.tiles[1].epoch, 1);
-        assert!(!app.tiles[1].disk_cache);
-
-        // Una confirmación de época obsoleta se ignora.
         app.handle_player(
             2,
-            PlayerEv::DiskCacheEnabled {
-                epoch: 0,
-                result: Ok(()),
-            },
-        );
-        assert!(!app.tiles[1].disk_cache);
-
-        // Al confirmarse con la época vigente, marca disk_cache = true sin recargar.
-        app.handle_player(
-            2,
-            PlayerEv::DiskCacheEnabled {
+            PlayerEv::DiskCacheUpdated {
                 epoch: 1,
+                disk_cache: true,
+                result: Err("mpv no respondió".into()),
+            },
+        );
+        assert_eq!(app.tiles[0].epoch, 1);
+        assert_eq!(app.tiles[1].epoch, 1);
+        assert!(app.tiles[0].disk_cache);
+        assert!(!app.tiles[1].disk_cache);
+
+        // Una confirmación de época obsoleta se ignora en ambos sentidos.
+        app.handle_player(
+            1,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 0,
+                disk_cache: false,
                 result: Ok(()),
             },
         );
+        app.handle_player(
+            2,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 0,
+                disk_cache: true,
+                result: Ok(()),
+            },
+        );
+        assert!(app.tiles[0].disk_cache);
+        assert!(!app.tiles[1].disk_cache);
+
+        // Al confirmarse con la época vigente, desactiva tile 0 y activa tile 1 sin recargar.
+        app.handle_player(
+            1,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: false,
+                result: Ok(()),
+            },
+        );
+        app.handle_player(
+            2,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: true,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(app.tiles[0].epoch, 1);
         assert_eq!(app.tiles[1].epoch, 1);
+        assert!(!app.tiles[0].disk_cache);
         assert!(app.tiles[1].disk_cache);
     }
 

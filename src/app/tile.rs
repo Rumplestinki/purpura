@@ -138,8 +138,9 @@ pub enum PlayerEv {
         result: Result<streamlink::DirectProbe, ProbeError>,
         start: Option<f64>,
     },
-    DiskCacheEnabled {
+    DiskCacheUpdated {
         epoch: u64,
+        disk_cache: bool,
         result: Result<(), String>,
     },
     ClipSaved(Result<PathBuf, String>),
@@ -178,8 +179,8 @@ pub struct Tile {
     pub manual_quality: Option<String>,
     /// Último ancho físico real del vídeo calculado para este recuadro (px).
     pub video_px_w: Option<i32>,
-    /// Época de reproducción con activación IPC de caché en disco en curso.
-    pub(super) disk_cache_pending_epoch: Option<u64>,
+    /// Época y estado objetivo (`true` activar, `false` desactivar) de la caché en disco en curso.
+    pub(super) disk_cache_pending: Option<(u64, bool)>,
 }
 
 impl Tile {
@@ -216,7 +217,7 @@ impl Tile {
             disk_cache,
             manual_quality: None,
             video_px_w: None,
-            disk_cache_pending_epoch: None,
+            disk_cache_pending: None,
         }
     }
 
@@ -267,7 +268,7 @@ impl Tile {
     /// descarga nada mientras tanto y se descarta lo que estuviera arrancando.
     pub(super) fn stop_playback(&mut self) {
         self.epoch += 1;
-        self.disk_cache_pending_epoch = None;
+        self.disk_cache_pending = None;
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
@@ -373,7 +374,7 @@ pub(super) mod tests {
             disk_cache: true,
             manual_quality: None,
             video_px_w: None,
-            disk_cache_pending_epoch: None,
+            disk_cache_pending: None,
         }
     }
 

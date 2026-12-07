@@ -31,8 +31,12 @@ impl App {
                 result,
                 start,
             } => self.handle_direct(idx, epoch, result, start, true),
-            PlayerEv::DiskCacheEnabled { epoch, result } => {
-                self.handle_disk_cache_enabled(idx, epoch, result);
+            PlayerEv::DiskCacheUpdated {
+                epoch,
+                disk_cache,
+                result,
+            } => {
+                self.handle_disk_cache_updated(idx, epoch, disk_cache, result);
             }
             PlayerEv::ClipSaved(result) => match result {
                 Ok(path) => {
@@ -95,26 +99,44 @@ impl App {
         }
     }
 
-    fn handle_disk_cache_enabled(&mut self, idx: usize, epoch: u64, result: Result<(), String>) {
+    fn handle_disk_cache_updated(
+        &mut self,
+        idx: usize,
+        epoch: u64,
+        disk_cache: bool,
+        result: Result<(), String>,
+    ) {
         let tile = &mut self.tiles[idx];
         if tile.epoch != epoch {
             return;
         }
-        if tile.disk_cache_pending_epoch == Some(epoch) {
-            tile.disk_cache_pending_epoch = None;
+        if tile
+            .disk_cache_pending
+            .is_some_and(|(e, target)| e == epoch && target == disk_cache)
+        {
+            tile.disk_cache_pending = None;
         }
         match result {
             Ok(()) => {
-                tile.disk_cache = true;
+                tile.disk_cache = disk_cache;
+                let action = if disk_cache {
+                    "activada"
+                } else {
+                    "desactivada"
+                };
                 log::info!(
-                    "cache-on-disk activada en caliente por IPC para {}",
+                    "cache-on-disk {action} en caliente por IPC para {}",
                     tile.label()
                 );
+                if self.tile_wants_disk_cache(idx) != disk_cache {
+                    self.sync_tile_disk_cache(idx);
+                }
             }
             Err(e) => {
                 // No recargar si falla o expira el IPC: seguir reproduciendo sin interrupción.
+                let verb = if disk_cache { "activar" } else { "desactivar" };
                 log::warn!(
-                    "no se pudo confirmar cache-on-disk en caliente para {} (sin recarga): {e}",
+                    "no se pudo {verb} cache-on-disk en caliente para {} (sin recarga): {e}",
                     tile.label()
                 );
             }

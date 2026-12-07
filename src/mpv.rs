@@ -134,7 +134,7 @@ pub enum MpvEvent {
 
 /// Espera máxima de una petición IPC (10 s): da margen a `dump-cache` en disco sin colgarse.
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Espera máxima al activar `cache-on-disk` en caliente por IPC al cambiar el foco (2 s).
+/// Espera máxima al activar o desactivar `cache-on-disk` en caliente por IPC al cambiar el foco (2 s).
 const HOT_DISK_CACHE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Intentos de conexión IPC (100 × 100 ms = 10 s): cubre arranques lentos de mpv en frío.
 const IPC_CONNECT_ATTEMPTS: usize = 100;
@@ -318,30 +318,42 @@ impl MpvHandle {
         }
     }
 
-    /// Activa en caliente la caché en disco (`cache-on-disk=yes`) con confirmación IPC real.
-    pub async fn enable_disk_cache(&self, max_back_mib: u32) -> anyhow::Result<()> {
-        self.enable_disk_cache_with_timeout(max_back_mib, HOT_DISK_CACHE_TIMEOUT)
+    /// Activa o desactiva en caliente la caché en disco con confirmación IPC real.
+    pub async fn set_disk_cache(&self, config: CacheConfig) -> anyhow::Result<()> {
+        self.set_disk_cache_with_timeout(config, HOT_DISK_CACHE_TIMEOUT)
             .await
     }
 
-    async fn enable_disk_cache_with_timeout(
+    async fn set_disk_cache_with_timeout(
         &self,
-        max_back_mib: u32,
+        config: CacheConfig,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        self.request_with_timeout(
-            json!([
-                "set_property",
-                "demuxer-max-back-bytes",
-                format!("{max_back_mib}MiB")
-            ]),
-            timeout,
-        )
-        .await
-        .context("ajustar demuxer-max-back-bytes")?;
-        self.request_with_timeout(json!(["set_property", "cache-on-disk", "yes"]), timeout)
-            .await
-            .context("activar cache-on-disk")?;
+        let max_back = json!([
+            "set_property",
+            "demuxer-max-back-bytes",
+            format!("{}MiB", config.max_back_mib)
+        ]);
+        let disk_flag = json!([
+            "set_property",
+            "cache-on-disk",
+            if config.disk_cache { "yes" } else { "no" }
+        ]);
+        if config.disk_cache {
+            self.request_with_timeout(max_back, timeout)
+                .await
+                .context("ajustar demuxer-max-back-bytes")?;
+            self.request_with_timeout(disk_flag, timeout)
+                .await
+                .context("activar cache-on-disk")?;
+        } else {
+            self.request_with_timeout(disk_flag, timeout)
+                .await
+                .context("desactivar cache-on-disk")?;
+            self.request_with_timeout(max_back, timeout)
+                .await
+                .context("ajustar demuxer-max-back-bytes")?;
+        }
         Ok(())
     }
 
@@ -1118,10 +1130,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_disk_cache_confirms_both_properties_via_ipc() {
+    async fn set_disk_cache_confirms_enable_and_disable_properties_via_ipc() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let (client, server) = tokio::io::duplex(1024);
+        let (client, server) = tokio::io::duplex(2048);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::unbounded_channel();
         let pending: Pending = Arc::default();
@@ -1151,7 +1163,7 @@ mod tests {
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .expect("escribir respuesta");
-                if commands.len() == 2 {
+                if commands.len() == 4 {
                     break;
                 }
             }
@@ -1159,9 +1171,13 @@ mod tests {
         });
 
         handle
-            .enable_disk_cache_with_timeout(320, Duration::from_secs(1))
+            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_secs(1))
             .await
-            .expect("debe confirmar ambos set_property");
+            .expect("debe confirmar ambos set_property al activar");
+        handle
+            .set_disk_cache_with_timeout(cache_config_for_role(false, 5), Duration::from_secs(1))
+            .await
+            .expect("debe confirmar ambos set_property al desactivar");
 
         let commands = server_task.await.expect("tarea servidor");
         assert_eq!(
@@ -1169,6 +1185,8 @@ mod tests {
             vec![
                 json!(["set_property", "demuxer-max-back-bytes", "320MiB"]),
                 json!(["set_property", "cache-on-disk", "yes"]),
+                json!(["set_property", "cache-on-disk", "no"]),
+                json!(["set_property", "demuxer-max-back-bytes", "16MiB"]),
             ]
         );
         drop(handle);
@@ -1176,7 +1194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_disk_cache_returns_error_on_mpv_rejection_or_timeout() {
+    async fn set_disk_cache_returns_error_on_mpv_rejection_or_timeout() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         // 1. Timeout si mpv no responde.
@@ -1188,14 +1206,14 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
         };
         let err = timeout_handle
-            .enable_disk_cache_with_timeout(320, Duration::from_millis(20))
+            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_millis(20))
             .await
             .expect_err("sin respuesta debe agotar espera");
         assert!(format!("{err:#}").contains("no respondió"), "{err:#}");
         assert!(pending.lock().expect("lock").is_empty());
 
-        // 2. Error devuelto por mpv en `cache-on-disk`.
-        let (client, server) = tokio::io::duplex(1024);
+        // 2. Error devuelto por mpv en `cache-on-disk` al activar y en `demuxer-max-back-bytes` al desactivar.
+        let (client, server) = tokio::io::duplex(2048);
         let (reader, writer) = tokio::io::split(client);
         let (tx, rx) = mpsc::unbounded_channel();
         let pending2: Pending = Arc::default();
@@ -1214,11 +1232,11 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (s_read, mut s_write) = tokio::io::split(server);
             let mut lines = BufReader::new(s_read).lines();
-            for step in 0..2 {
+            for step in 0..4 {
                 let line = lines.next_line().await.expect("leer").expect("línea");
                 let msg: Value = serde_json::from_str(&line).expect("json");
                 let id = msg["request_id"].as_u64().expect("request_id");
-                let error = if step == 0 {
+                let error = if step == 0 || step == 2 {
                     "success"
                 } else {
                     "property unavailable"
@@ -1231,13 +1249,23 @@ mod tests {
             }
         });
         let err = err_handle
-            .enable_disk_cache_with_timeout(320, Duration::from_secs(1))
+            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_secs(1))
             .await
-            .expect_err("debe propagar el rechazo de mpv");
+            .expect_err("debe propagar el rechazo de mpv al activar");
         let full = format!("{err:#}");
         assert!(
             full.contains("cache-on-disk") && full.contains("property unavailable"),
             "{full}"
+        );
+        let err_off = err_handle
+            .set_disk_cache_with_timeout(cache_config_for_role(false, 5), Duration::from_secs(1))
+            .await
+            .expect_err("debe propagar el rechazo de mpv al desactivar");
+        let full_off = format!("{err_off:#}");
+        assert!(
+            full_off.contains("demuxer-max-back-bytes")
+                && full_off.contains("property unavailable"),
+            "{full_off}"
         );
         let _ = server_task.await;
         drop(err_handle);
