@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::App;
 use super::tile::{Meta, PlayerEv, Source, Tile, TileStatus};
 use crate::mpv::MpvEvent;
-use crate::streamlink::{self, ProbeError};
+use crate::streamlink::{self, DirectCacheKey, ProbeError};
 use crate::win;
 
 /// Tope de posiciones guardadas de vídeos (VOD) en `config.json`.
@@ -30,7 +30,14 @@ impl App {
                 epoch,
                 result,
                 start,
-            } => self.handle_direct(idx, epoch, result, start),
+            } => self.handle_direct(idx, epoch, result, start, true),
+            PlayerEv::DiskCacheUpdated {
+                epoch,
+                disk_cache,
+                result,
+            } => {
+                self.handle_disk_cache_updated(idx, epoch, disk_cache, result);
+            }
             PlayerEv::ClipSaved(result) => match result {
                 Ok(path) => {
                     if let Some(m) = self.tiles[idx].mpv() {
@@ -92,23 +99,85 @@ impl App {
         }
     }
 
-    fn handle_direct(
+    fn handle_disk_cache_updated(
+        &mut self,
+        idx: usize,
+        epoch: u64,
+        disk_cache: bool,
+        result: Result<(), String>,
+    ) {
+        let tile = &mut self.tiles[idx];
+        if tile.epoch != epoch {
+            return;
+        }
+        if tile
+            .disk_cache_pending
+            .is_some_and(|(e, target)| e == epoch && target == disk_cache)
+        {
+            tile.disk_cache_pending = None;
+        }
+        match result {
+            Ok(()) => {
+                tile.disk_cache = disk_cache;
+                let action = if disk_cache {
+                    "activada"
+                } else {
+                    "desactivada"
+                };
+                log::info!(
+                    "cache-on-disk {action} en caliente por IPC para {}",
+                    tile.label()
+                );
+                if self.tile_wants_disk_cache(idx) != disk_cache {
+                    self.sync_tile_disk_cache(idx);
+                }
+            }
+            Err(e) => {
+                // No recargar si falla o expira el IPC: seguir reproduciendo sin interrupción.
+                let verb = if disk_cache { "activar" } else { "desactivar" };
+                log::warn!(
+                    "no se pudo {verb} cache-on-disk en caliente para {} (sin recarga): {e}",
+                    tile.label()
+                );
+            }
+        }
+    }
+
+    pub(super) fn handle_direct(
         &mut self,
         idx: usize,
         epoch: u64,
         result: Result<streamlink::DirectProbe, ProbeError>,
         start: Option<f64>,
+        store_in_cache: bool,
     ) {
         /// Umbral mínimo en segundos para reanudar un vídeo desde la posición guardada.
         const MIN_RESUME_SECS: f64 = 5.0;
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let rewind_minutes = self.cfg.rewind_minutes;
+        let stream_opts = self.stream_opts();
         let tile = &mut self.tiles[idx];
         if should_ignore_direct_result(tile.epoch, epoch, tile.source.as_ref(), &tile.status) {
             return;
         }
         match result {
             Ok(direct) => {
+                let cache_entry = if store_in_cache
+                    && !direct.urls.is_empty()
+                    && let Some(Source::Live { login }) = &tile.source
+                {
+                    Some((
+                        DirectCacheKey {
+                            url: streamlink::channel_url(login),
+                            codecs: stream_opts.codecs,
+                            low_latency: stream_opts.low_latency,
+                        },
+                        direct.probe.clone(),
+                        direct.urls,
+                    ))
+                } else {
+                    None
+                };
                 if should_store_direct_meta(tile.source.as_ref()) {
                     apply_probe_meta(tile, direct.probe);
                 }
@@ -119,6 +188,9 @@ impl App {
                 apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
                 if let Some(m) = tile.mpv() {
                     m.load(&direct.url, &opts);
+                }
+                if let Some((key, probe, urls)) = cache_entry {
+                    self.direct_cache.insert(key, probe, urls, Instant::now());
                 }
             }
             Err(err) => {

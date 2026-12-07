@@ -138,6 +138,11 @@ pub enum PlayerEv {
         result: Result<streamlink::DirectProbe, ProbeError>,
         start: Option<f64>,
     },
+    DiskCacheUpdated {
+        epoch: u64,
+        disk_cache: bool,
+        result: Result<(), String>,
+    },
     ClipSaved(Result<PathBuf, String>),
 }
 
@@ -168,9 +173,14 @@ pub struct Tile {
     /// Recorte aplicado a la ventana del vídeo: (ancho, alto, agujeros); vacío = sin recorte.
     cut: (i32, i32, Vec<PixelRect>),
     pub(super) log_slot: usize,
-    /// Caché en disco pedida para este tile (se actualiza al lanzar/recargar porque `set_property`
-    /// no espera confirmación de mpv).
+    /// Caché en disco confirmada para este tile (al arrancar o tras confirmación IPC en caliente).
     pub(super) disk_cache: bool,
+    /// Calidad fijada manualmente para este recuadro (`None` = automática por tamaño).
+    pub manual_quality: Option<String>,
+    /// Último ancho físico real del vídeo calculado para este recuadro (px).
+    pub video_px_w: Option<i32>,
+    /// Época y estado objetivo (`true` activar, `false` desactivar) de la caché en disco en curso.
+    pub(super) disk_cache_pending: Option<(u64, bool)>,
 }
 
 impl Tile {
@@ -205,6 +215,9 @@ impl Tile {
             cut: (0, 0, Vec::new()),
             log_slot,
             disk_cache,
+            manual_quality: None,
+            video_px_w: None,
+            disk_cache_pending: None,
         }
     }
 
@@ -255,6 +268,7 @@ impl Tile {
     /// descarga nada mientras tanto y se descarta lo que estuviera arrancando.
     pub(super) fn stop_playback(&mut self) {
         self.epoch += 1;
+        self.disk_cache_pending = None;
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
@@ -358,6 +372,9 @@ pub(super) mod tests {
             cut: (0, 0, Vec::new()),
             log_slot: 0,
             disk_cache: true,
+            manual_quality: None,
+            video_px_w: None,
+            disk_cache_pending: None,
         }
     }
 

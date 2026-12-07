@@ -309,8 +309,12 @@ pub struct App {
     /// Último clic en un vídeo (directo y momento), para reconocer el doble clic aunque
     /// Windows no lo dé como tal.
     last_click: Option<(u64, Instant)>,
-    /// Directo con el foco la última vez que se repartió la calidad.
-    role_focus: Option<u64>,
+    /// Debounce de 1 s al cambiar distribución o tamaño de los recuadros antes de reevaluar calidad.
+    size_debounce: mosaic::SizeEvalDebounce,
+    /// Última área de vídeo dibujada por `draw_tiles` y su factor de escala (`pixels_per_point`).
+    last_tiles_area: Option<(egui::Rect, f32)>,
+    /// Caché en memoria (TTL 2 min) de URLs directas en mosaico ligero.
+    direct_cache: crate::streamlink::DirectUrlCache,
     /// Chat en una ventana aparte.
     chat_window: bool,
     chat_window_framed: bool,
@@ -461,7 +465,9 @@ impl App {
             parked: park::Parked::default(),
             last_dblclick: None,
             last_click: None,
-            role_focus: None,
+            size_debounce: mosaic::SizeEvalDebounce::default(),
+            last_tiles_area: None,
+            direct_cache: crate::streamlink::DirectUrlCache::new(),
             chat_window: false,
             chat_window_framed: false,
             open_input: String::new(),

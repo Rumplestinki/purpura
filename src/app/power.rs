@@ -139,6 +139,15 @@ impl App {
         true
     }
 
+    /// Calidad efectiva teniendo en cuenta si el equipo funciona con batería.
+    pub(super) fn effective_quality_for_battery(&self, quality: &str) -> String {
+        self.power
+            .on_battery
+            .then(|| battery_cap(quality))
+            .flatten()
+            .unwrap_or_else(|| quality.to_string())
+    }
+
     /// Arranca una fuente con la calidad preferida, limitada si se va con batería.
     pub(super) fn start_capped(
         &mut self,
@@ -147,6 +156,18 @@ impl App {
         quality: String,
         start: Option<f64>,
     ) {
+        self.start_capped_inner(idx, source, quality, start, false);
+    }
+
+    /// Como `start_capped`, permitiendo omitir `probe --json` al cambiar de calidad del mismo canal.
+    pub(super) fn start_capped_inner(
+        &mut self,
+        idx: usize,
+        source: Source,
+        quality: String,
+        start: Option<f64>,
+        keep_probe: bool,
+    ) {
         let lower = self
             .power
             .on_battery
@@ -154,11 +175,11 @@ impl App {
             .flatten();
         match lower {
             Some(q) => {
-                self.start_source(idx, source, q, start);
+                self.start_source_inner(idx, source, q, start, keep_probe);
                 self.tiles[idx].battery_prev = Some(quality);
             }
             None => {
-                self.start_source(idx, source, quality, start);
+                self.start_source_inner(idx, source, quality, start, keep_probe);
                 self.tiles[idx].battery_prev = None;
             }
         }

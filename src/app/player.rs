@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::tile::{
     MAX_TILES, Meta, PlayerEv, Props, Source, Tile, TileStatus, apply_prop, parse_channel,
@@ -10,7 +11,7 @@ use super::tile::{
 use super::{App, Event, Page};
 use crate::helix;
 use crate::mpv::{Mpv, MpvEvent, MpvOptions};
-use crate::streamlink::{self, StreamOpts};
+use crate::streamlink::{self, DirectCacheKey, StreamOpts};
 use crate::win::{self, RawHwnd};
 
 /// Índice del reproductor principal al abrir el primer vídeo o directo.
@@ -23,7 +24,7 @@ impl App {
         tile_uses_disk_cache(idx, self.focused, self.tiles.len())
     }
 
-    fn stream_opts(&self) -> StreamOpts {
+    pub(super) fn stream_opts(&self) -> StreamOpts {
         StreamOpts {
             low_latency: self.cfg.low_latency,
             codecs: self.cfg.codecs.clone(),
@@ -163,14 +164,20 @@ impl App {
         let Some(idx) = self.target_tile(tile) else {
             return;
         };
+        let same_channel = self.tiles[idx].live_login() == Some(login.as_str());
+        if !same_channel {
+            if let Some(old_login) = self.tiles[idx].live_login().map(str::to_string) {
+                self.invalidate_direct_cache_if_unused(&old_login, Some(idx));
+            }
+            let t = &mut self.tiles[idx];
+            t.qualities.clear();
+            t.manual_quality = None;
+            t.meta = Meta::default();
+        }
         self.cfg.remember_channel(&login);
         self.mark_dirty();
         self.ensure_chat(&login);
-        let quality = if idx == self.focused {
-            self.cfg.preferred_quality.clone()
-        } else {
-            self.cfg.secondary_quality.clone()
-        };
+        let quality = self.role_quality_of(idx);
         if let Some(v) = self.cfg.channel_volumes.get(&login).copied()
             && let Some(m) = self.tiles[idx].mpv()
         {
@@ -186,7 +193,7 @@ impl App {
         }
     }
 
-    /// Abre un directo en un reproductor nuevo del mosaico (silenciado y en calidad secundaria).
+    /// Abre un directo en un reproductor nuevo del mosaico (silenciado y con la calidad que le corresponda).
     pub fn add_to_mosaic(&mut self, input: &str) {
         let Some(login) = parse_channel(input) else {
             return;
@@ -212,7 +219,7 @@ impl App {
                 self.ensure_chat(&login);
                 self.cfg.remember_channel(&login);
                 self.mark_dirty();
-                let q = self.cfg.secondary_quality.clone();
+                let q = self.role_quality_of(idx);
                 self.start_capped(idx, Source::Live { login }, q, None);
                 if self.page != Page::Watch {
                     self.navigate(Page::Watch);
@@ -285,6 +292,17 @@ impl App {
         quality: String,
         start: Option<f64>,
     ) {
+        self.start_source_inner(idx, source, quality, start, false);
+    }
+
+    pub(super) fn start_source_inner(
+        &mut self,
+        idx: usize,
+        source: Source,
+        quality: String,
+        start: Option<f64>,
+        keep_probe: bool,
+    ) {
         let Some(sl) = self.tools.streamlink.clone() else {
             if let Some(t) = self.tiles.get_mut(idx) {
                 t.status = TileStatus::Error(
@@ -296,17 +314,23 @@ impl App {
         if !self.ensure_tile_mpv(idx) {
             return;
         }
-        let (tile_id, epoch) = self.reset_tile_for_source(idx, source.clone(), quality.clone());
+        let (tile_id, epoch) =
+            self.reset_tile_for_source(idx, source.clone(), quality.clone(), keep_probe);
         let light = self.cfg.light_mosaic && idx != self.focused && self.tiles.len() > 1;
-        self.spawn_source_tasks(SourceLaunch {
-            sl,
-            tile_id,
-            epoch,
-            source,
-            quality,
-            start,
-            light,
-        });
+        let run_probe = !keep_probe;
+        self.spawn_source_tasks(
+            idx,
+            SourceLaunch {
+                sl,
+                tile_id,
+                epoch,
+                source,
+                quality,
+                start,
+                light,
+                run_probe,
+            },
+        );
     }
 
     fn ensure_tile_mpv(&mut self, idx: usize) -> bool {
@@ -336,10 +360,17 @@ impl App {
         }
     }
 
-    fn reset_tile_for_source(&mut self, idx: usize, source: Source, quality: String) -> (u64, u64) {
+    fn reset_tile_for_source(
+        &mut self,
+        idx: usize,
+        source: Source,
+        quality: String,
+        keep_probe: bool,
+    ) -> (u64, u64) {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
+        tile.disk_cache_pending = None;
         if let Some(mut s) = tile.server.take()
             && let Err(e) = s.start_kill()
         {
@@ -368,13 +399,15 @@ impl App {
             quality,
             want_disk_cache,
         );
-        tile.meta = Meta::default();
+        if !keep_probe {
+            tile.meta = Meta::default();
+        }
         let res = (tile.id, tile.epoch);
         super::quality_menu::close(&self.bridge.ctx, idx);
         res
     }
 
-    fn spawn_source_tasks(&self, launch: SourceLaunch) {
+    fn spawn_source_tasks(&mut self, idx: usize, launch: SourceLaunch) {
         let SourceLaunch {
             sl,
             tile_id,
@@ -383,16 +416,32 @@ impl App {
             quality,
             start,
             light,
+            run_probe,
         } = launch;
         match source {
             Source::Live { login } if !light => {
+                log::info!("cargando {login} en calidad {quality} (probe={run_probe})");
                 let url = streamlink::channel_url(&login);
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.spawn_live_server_tasks(sl, tile_id, epoch, url, fallbacks);
+                self.spawn_live_server_tasks(sl, tile_id, epoch, url, fallbacks, run_probe);
             }
             Source::Live { login } => {
                 let url = streamlink::channel_url(&login);
                 let fallbacks = streamlink::quality_fallbacks(&quality);
+                let opts = self.stream_opts();
+                let key = DirectCacheKey {
+                    url: url.clone(),
+                    codecs: opts.codecs,
+                    low_latency: opts.low_latency,
+                };
+                if let Some(cached) = self.direct_cache.get(&key, &fallbacks, Instant::now()) {
+                    log::info!(
+                        "mosaico ligero: reutilizando URL en caché para {login} ({quality}) sin lanzar streamlink"
+                    );
+                    self.handle_direct(idx, epoch, Ok(cached), None, false);
+                    return;
+                }
+                log::info!("cargando {login} en calidad {quality} (modo=ligero)");
                 self.spawn_direct_task(sl, tile_id, epoch, url, fallbacks, None);
             }
             Source::Vod { id, .. } => {
@@ -413,16 +462,20 @@ impl App {
         epoch: u64,
         url: String,
         fallbacks: String,
+        run_probe: bool,
     ) {
         let opts = self.stream_opts();
-        let (b1, sl2, opts2, url2) = (self.bridge.clone(), sl.clone(), opts.clone(), url.clone());
-        self.bridge.spawn(async move {
-            let result = streamlink::probe(&sl2, &url2, &opts2).await;
-            b1.send(Event::Player {
-                tile: tile_id,
-                ev: PlayerEv::Probed { epoch, result },
+        if run_probe {
+            let (b1, sl2, opts2, url2) =
+                (self.bridge.clone(), sl.clone(), opts.clone(), url.clone());
+            self.bridge.spawn(async move {
+                let result = streamlink::probe(&sl2, &url2, &opts2).await;
+                b1.send(Event::Player {
+                    tile: tile_id,
+                    ev: PlayerEv::Probed { epoch, result },
+                });
             });
-        });
+        }
         let b2 = self.bridge.clone();
         self.bridge.spawn(async move {
             let result = streamlink::start_live_server(&sl, &url, &fallbacks, &opts)
@@ -476,15 +529,32 @@ impl App {
             Source::Vod { .. } => t.props().time_pos,
             _ => None,
         };
-        self.start_source(idx, source, quality.to_string(), start);
+        let keep_probe = should_skip_probe(&source, &t.qualities);
+        self.start_source_inner(idx, source, quality.to_string(), start, keep_probe);
     }
 
     pub fn retry(&mut self, idx: usize) {
         if let Some(t) = self.tiles.get(idx)
             && let Some(source) = t.source.clone()
         {
+            if let Source::Live { login } = &source {
+                self.direct_cache
+                    .invalidate_url(&streamlink::channel_url(login));
+            }
             let q = t.quality.clone();
             self.start_source(idx, source, q, None);
+        }
+    }
+
+    fn invalidate_direct_cache_if_unused(&mut self, login: &str, exclude_idx: Option<usize>) {
+        let still_open = self.tiles.iter().enumerate().any(|(i, t)| {
+            Some(i) != exclude_idx
+                && t.live_login()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(login))
+        });
+        if !still_open {
+            self.direct_cache
+                .invalidate_url(&streamlink::channel_url(login));
         }
     }
 
@@ -496,8 +566,12 @@ impl App {
         if self.solo == Some(self.tiles[idx].id) {
             self.solo = None;
         }
+        let closed_login = self.tiles[idx].live_login().map(str::to_string);
         let had_sound = self.tiles.get(self.focused).map(|t| t.id);
         self.tiles.remove(idx);
+        if let Some(login) = closed_login {
+            self.invalidate_direct_cache_if_unused(&login, None);
+        }
         // Si sólo queda uno que estaba silenciado por ser secundario, vuelve a sonar (si era
         // el principal, se respeta su silencio).
         if let [last] = self.tiles.as_slice()
@@ -508,6 +582,8 @@ impl App {
         }
         if self.tiles.is_empty() {
             self.focused = 0;
+            self.size_debounce.clear();
+            self.direct_cache.clear();
             let ctx = self.bridge.ctx.clone();
             if self.fullscreen {
                 self.toggle_fullscreen(&ctx);
@@ -523,19 +599,22 @@ impl App {
                 self.focused -= 1;
             }
             self.focus_tile(self.focused.min(self.tiles.len() - 1));
-            // Puede cambiar el del primer puesto (o quedar uno solo).
-            self.apply_roles();
+            if self.tiles.len() == 1 {
+                self.size_debounce.clear();
+                self.requality_for_size(0);
+            }
         }
         self.prune_chats();
         self.sync_chat_pauses_after_tile_change();
     }
 
-    /// Da el foco (audio y chat) a un reproductor del mosaico.
+    /// Da el foco (audio y chat) a un reproductor del mosaico sin recargar la reproducción.
     pub fn focus_tile(&mut self, idx: usize) {
         if idx >= self.tiles.len() {
             return;
         }
-        if self.focused != idx {
+        let changed = self.focused != idx;
+        if changed {
             self.clear_all_chat_pauses();
         }
         self.focused = idx;
@@ -544,13 +623,52 @@ impl App {
                 t.set_muted(i != idx && !t.extra_audio);
             }
         }
-        // La calidad preferida va con el foco (sonido y chat); los demás, a la de los demás.
-        // Sólo cuando cambia el foco, y sólo se recargan los que cambian de calidad.
-        let id = self.tiles[idx].id;
-        if self.role_focus != Some(id) {
-            self.role_focus = Some(id);
-            self.apply_roles();
+        if changed {
+            let login = self.tiles[idx].label();
+            log::info!("foco cambiado a recuadro {idx} ({login}): sin recarga");
         }
+        self.sync_disk_caches();
+    }
+
+    /// Sincroniza `cache-on-disk` en caliente por IPC en todos los recuadros según el foco actual,
+    /// activándola en el enfocado y desactivándola en cualquier secundario que la tuviera activa.
+    pub(super) fn sync_disk_caches(&mut self) {
+        for i in 0..self.tiles.len() {
+            self.sync_tile_disk_cache(i);
+        }
+    }
+
+    /// Ajusta `cache-on-disk` en caliente por IPC para el recuadro `idx` si su estado actual
+    /// difiere del de su papel (`tile_wants_disk_cache`), sin recargar nunca el directo.
+    pub(super) fn sync_tile_disk_cache(&mut self, idx: usize) {
+        let want = self.tile_wants_disk_cache(idx);
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
+        if t.disk_cache == want || t.disk_cache_pending.is_some_and(|(e, _)| e == t.epoch) {
+            return;
+        }
+        let Some(handle) = t.mpv().map(|m| m.handle()) else {
+            return;
+        };
+        let (tile_id, epoch) = (t.id, t.epoch);
+        t.disk_cache_pending = Some((epoch, want));
+        let cache = crate::mpv::cache_config_for_role(want, self.cfg.rewind_minutes);
+        let b = self.bridge.clone();
+        self.bridge.spawn(async move {
+            let result = handle
+                .set_disk_cache(cache)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            b.send(Event::Player {
+                tile: tile_id,
+                ev: PlayerEv::DiskCacheUpdated {
+                    epoch,
+                    disk_cache: want,
+                    result,
+                },
+            });
+        });
     }
 
     /// Pasa `idx` al primer puesto (el grande con «poner en principal») y le da el foco.
@@ -565,8 +683,6 @@ impl App {
             }
         }
         self.focus_tile(0);
-        // Con el principal grande, el que deja el primer puesto también cambia de papel.
-        self.apply_roles();
     }
 }
 
@@ -578,6 +694,12 @@ struct SourceLaunch {
     quality: String,
     start: Option<f64>,
     light: bool,
+    run_probe: bool,
+}
+
+/// Omite el `probe --json` redundante al cambiar de calidad sobre un mismo directo ya sondeado.
+pub(super) fn should_skip_probe(source: &Source, qualities: &[String]) -> bool {
+    matches!(source, Source::Live { .. }) && !qualities.is_empty()
 }
 
 /// Actualiza de inmediato la calidad y caché en disco pedidas al iniciar una carga,
@@ -624,14 +746,13 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_role_passes_after_promotion_trigger_only_one_reload() {
-        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_roles`.
+    fn consecutive_size_passes_after_resize_trigger_only_one_reload() {
+        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_size_qualities`.
         const EXPECTED_RELOADS: usize = 1;
 
-        for (initial_quality, preferred, secondary, expected_quality) in [
-            ("best", "best", "best", "best"),
-            ("audio_only", "best", "480p", "audio_only"),
-            ("480p", "best", "480p", "best"),
+        for (initial_quality, px_w, preferred, secondary, expected_quality) in [
+            ("480p", 900, "best", "480p", "best"),
+            ("best", 500, "best", "480p", "480p"),
         ] {
             let mut quality = initial_quality.to_string();
             let mut disk_cache = false;
@@ -639,14 +760,9 @@ mod tests {
             let mut reloads = 0usize;
 
             for _ in 0..2 {
-                if let Some(next_q) = super::super::mosaic::role_reload_quality(
-                    &quality,
-                    true,
-                    preferred,
-                    secondary,
-                    disk_cache,
-                    want_disk_cache,
-                ) {
+                if let Some(next_q) =
+                    super::super::mosaic::size_quality(&quality, px_w, preferred, secondary, None)
+                {
                     apply_source_role_state(&mut quality, &mut disk_cache, next_q, want_disk_cache);
                     reloads += 1;
                 }
@@ -654,7 +770,7 @@ mod tests {
 
             assert_eq!(
                 reloads, EXPECTED_RELOADS,
-                "dos pasadas seguidas tras promocionar ({initial_quality}) deben lanzar un solo Streamlink"
+                "dos pasadas seguidas tras cambiar de umbral ({initial_quality} -> {px_w} px) deben lanzar un solo Streamlink"
             );
             assert_eq!(quality, expected_quality);
             assert!(
@@ -662,5 +778,119 @@ mod tests {
                 "la caché pedida debe quedar fijada al iniciar la recarga"
             );
         }
+    }
+
+    #[test]
+    fn focus_tile_never_reloads_and_hot_disk_cache_updates_only_on_confirmation() {
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::app::tile::tests::new_for_test as test_live_tile;
+
+        let mut app = test_app();
+        let mut t0 = test_live_tile(1, "ibai");
+        t0.quality = "best".into();
+        t0.disk_cache = true;
+        let mut t1 = test_live_tile(2, "gaules");
+        t1.quality = "480p".into();
+        t1.disk_cache = false;
+        app.tiles.push(t0);
+        app.tiles.push(t1);
+        app.focused = 0;
+
+        // Cambiar el foco repetidamente no incrementa la época (0 recargas) ni cambia calidades.
+        for target in [1, 0, 1, 0, 1] {
+            app.focus_tile(target);
+            assert_eq!(app.focused, target);
+            assert_eq!(app.tiles[0].epoch, 1);
+            assert_eq!(app.tiles[1].epoch, 1);
+            assert_eq!(app.tiles[0].quality, "best");
+            assert_eq!(app.tiles[1].quality, "480p");
+        }
+        assert!(
+            app.tiles[0].disk_cache,
+            "tile 0 no debe marcar disk_cache = false antes de confirmación IPC"
+        );
+        assert!(
+            !app.tiles[1].disk_cache,
+            "tile 1 no debe marcar disk_cache = true antes de confirmación IPC"
+        );
+
+        // Si el IPC falla o expira al activar o desactivar, no recarga y conserva el estado previo.
+        app.handle_player(
+            1,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: false,
+                result: Err("mpv no respondió".into()),
+            },
+        );
+        app.handle_player(
+            2,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: true,
+                result: Err("mpv no respondió".into()),
+            },
+        );
+        assert_eq!(app.tiles[0].epoch, 1);
+        assert_eq!(app.tiles[1].epoch, 1);
+        assert!(app.tiles[0].disk_cache);
+        assert!(!app.tiles[1].disk_cache);
+
+        // Una confirmación de época obsoleta se ignora en ambos sentidos.
+        app.handle_player(
+            1,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 0,
+                disk_cache: false,
+                result: Ok(()),
+            },
+        );
+        app.handle_player(
+            2,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 0,
+                disk_cache: true,
+                result: Ok(()),
+            },
+        );
+        assert!(app.tiles[0].disk_cache);
+        assert!(!app.tiles[1].disk_cache);
+
+        // Al confirmarse con la época vigente, desactiva tile 0 y activa tile 1 sin recargar.
+        app.handle_player(
+            1,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: false,
+                result: Ok(()),
+            },
+        );
+        app.handle_player(
+            2,
+            PlayerEv::DiskCacheUpdated {
+                epoch: 1,
+                disk_cache: true,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(app.tiles[0].epoch, 1);
+        assert_eq!(app.tiles[1].epoch, 1);
+        assert!(!app.tiles[0].disk_cache);
+        assert!(app.tiles[1].disk_cache);
+    }
+
+    #[test]
+    fn should_skip_probe_only_when_live_already_has_qualities() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        };
+        assert!(!should_skip_probe(&live, &[]));
+        assert!(should_skip_probe(&live, &["1080p60".into()]));
+        assert!(!should_skip_probe(&vod, &["1080p60".into()]));
     }
 }
