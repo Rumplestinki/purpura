@@ -29,6 +29,18 @@ pub struct Stream {
     pub started_at: String,
     #[serde(default)]
     pub thumbnail_url: String,
+    /// Etiquetas del directo («Español», «Speedrun»…); Twitch puede mandarlas a `null`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tags: Vec<String>,
+}
+
+/// Lee `null` como el valor por defecto (Twitch manda `null` en algunas listas vacías).
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 impl Stream {
@@ -236,6 +248,9 @@ pub struct Clip {
     pub thumbnail_url: String,
     #[serde(default)]
     pub duration: f32,
+    /// Fecha del clip (RFC 3339).
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -934,8 +949,35 @@ mod tests {
             viewer_count: 0,
             started_at: String::new(),
             thumbnail_url: "https://x/live_user_a-{width}x{height}.jpg".into(),
+            tags: Vec::new(),
         };
         assert_eq!(s.thumbnail(320, 180), "https://x/live_user_a-320x180.jpg");
+    }
+
+    #[test]
+    fn stream_reads_tags_and_tolerates_null_or_missing() {
+        let base = r#""user_id":"1","user_login":"a","user_name":"A""#;
+        let with: Stream =
+            serde_json::from_str(&format!(r#"{{{base},"tags":["Español","Speedrun"]}}"#))
+                .expect("json con etiquetas");
+        assert_eq!(with.tags, ["Español", "Speedrun"]);
+        let null: Stream =
+            serde_json::from_str(&format!(r#"{{{base},"tags":null}}"#)).expect("json con null");
+        assert!(null.tags.is_empty());
+        let missing: Stream = serde_json::from_str(&format!("{{{base}}}")).expect("json sin tags");
+        assert!(missing.tags.is_empty());
+    }
+
+    #[test]
+    fn user_reads_broadcaster_type() {
+        let partner: User = serde_json::from_str(
+            r#"{"id":"1","login":"a","display_name":"A","broadcaster_type":"partner"}"#,
+        )
+        .expect("json de socio");
+        assert_eq!(partner.broadcaster_type, "partner");
+        let plain: User =
+            serde_json::from_str(r#"{"id":"2","login":"b","display_name":"B"}"#).expect("json");
+        assert_eq!(plain.broadcaster_type, "");
     }
 
     fn result(login: &str, live: bool) -> ChannelResult {

@@ -262,12 +262,12 @@ impl ControlSet {
     }
 }
 
-/// Alto de la franja de información bajo el vídeo y de la barra de controles.
-pub const INFO_H: f32 = 66.0;
+/// Alto de la franja de información bajo el vídeo: nombre, título y categoría con etiquetas.
+pub const INFO_H: f32 = 80.0;
 /// Barra de controles: línea de tiempo (arriba) y fila de botones.
 pub const CONTROLS_H: f32 = 50.0;
-/// Hueco mínimo bajo el vídeo que merece la pena recolocar (por debajo, se deja como franja).
-const MIN_SPARE_H: f32 = 24.0;
+/// Hueco bajo el vídeo por debajo del cual no se recoloca nada (redondeos de la proporción).
+const MIN_SPARE_H: f32 = 2.0;
 
 /// Alto que sobra bajo un vídeo de proporción `aspect` (ancho/alto) en una zona de
 /// `width`×`room`: en vez de franjas negras, la información se pone justo debajo del vídeo
@@ -290,32 +290,6 @@ pub fn about_height(watch_h: f32) -> Option<f32> {
     let room = watch_h - INFO_H - CONTROLS_H - MIN_VIDEO_H_WITH_ABOUT;
     let h = (watch_h * 0.36).clamp(ABOUT_MIN_H, ABOUT_MAX_H).min(room);
     (h >= ABOUT_MIN_H).then_some(h.round())
-}
-
-/// Qué datos y botones caben en la franja de información bajo el vídeo.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InfoSet {
-    /// Botones «Acerca de», «Mosaico» y «Abrir en Twitch» sólo con icono.
-    pub icon_buttons: bool,
-    pub resolution: bool,
-    pub uptime: bool,
-    pub game: bool,
-}
-
-impl InfoSet {
-    pub fn for_width(width: f32) -> Self {
-        Self {
-            icon_buttons: width < 560.0,
-            resolution: width >= 820.0,
-            uptime: width >= 600.0,
-            game: width >= 480.0,
-        }
-    }
-
-    /// Ancho reservado a la derecha para los botones.
-    pub fn buttons_width(&self) -> f32 {
-        if self.icon_buttons { 124.0 } else { 300.0 }
-    }
 }
 
 #[cfg(test)]
@@ -385,8 +359,9 @@ mod tests {
         let ChatPlace::Bottom { height } = l.chat else {
             panic!("{:?}", l.chat)
         };
+        let chrome = TOP_BAR_H + CONTROLS_H + INFO_H;
         assert!(
-            (height - (900.0 - 166.0 - 636.0 * 9.0 / 16.0)).abs() < 0.5,
+            (height - (900.0 - chrome - 636.0 * 9.0 / 16.0)).abs() < 0.5,
             "{height}"
         );
         assert!(!l.wordmark && !l.username);
@@ -493,20 +468,14 @@ mod tests {
         // 900 px de ancho a 16:9 son 506 px de vídeo: sobran 194 de los 700.
         let spare = spare_below_video(900.0, 700.0, 16.0 / 9.0);
         assert!((spare - 193.75).abs() < 0.01, "{spare}");
-        // Vídeo limitado por el alto (franjas a los lados) o hueco pequeño: nada que mover.
+        // Sin franja negra entre el vídeo y la barra aunque el hueco sea pequeño.
+        let small = spare_below_video(900.0, 520.0, 16.0 / 9.0);
+        assert!((small - 13.75).abs() < 0.01, "{small}");
+        // Vídeo limitado por el alto (franjas a los lados) o redondeo: nada que mover.
         assert_eq!(spare_below_video(1600.0, 700.0, 16.0 / 9.0), 0.0);
-        assert_eq!(spare_below_video(900.0, 520.0, 16.0 / 9.0), 0.0);
+        assert_eq!(spare_below_video(900.0, 507.0, 16.0 / 9.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, 0.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, f32::NAN), 0.0);
-    }
-
-    #[test]
-    fn info_strip_hides_details_before_title() {
-        let narrow = InfoSet::for_width(420.0);
-        assert!(narrow.icon_buttons && !narrow.resolution && !narrow.uptime && !narrow.game);
-        let wide = InfoSet::for_width(1000.0);
-        assert!(!wide.icon_buttons && wide.resolution && wide.uptime && wide.game);
-        assert!(narrow.buttons_width() < wide.buttons_width());
     }
 
     #[test]

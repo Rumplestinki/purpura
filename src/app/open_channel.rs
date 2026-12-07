@@ -592,6 +592,7 @@ mod tests {
             viewer_count: viewers,
             started_at: String::new(),
             thumbnail_url: String::new(),
+            tags: Vec::new(),
         }
     }
 
