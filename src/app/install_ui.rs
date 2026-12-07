@@ -123,7 +123,7 @@ impl InstallUi {
 impl App {
     pub(super) fn handle_install_event(&mut self, ev: InstallEvent) {
         match ev {
-            InstallEvent::Copied(Ok(exe)) => self.open_installed_copy(exe),
+            InstallEvent::Copied(Ok(exe)) => self.finish_install(exe),
             InstallEvent::Copied(Err(err)) => {
                 log::warn!("no se pudo instalar: {err}");
                 self.install.copy = CopyState::Failed(format!("No se pudo instalar: {err}"));
@@ -156,6 +156,17 @@ impl App {
             let result = install::install_here(desktop).map_err(|e| format!("{e:#}"));
             b.send(Event::Install(InstallEvent::Copied(result)));
         });
+    }
+
+    /// Instalada con éxito: olvida «Usar sin instalar» para volver a ofrecer instalar si luego
+    /// se desinstala sin borrar los datos, lo guarda ya (antes de cerrar) y abre la copia
+    /// instalada.
+    fn finish_install(&mut self, exe: PathBuf) {
+        if self.cfg.run_without_install {
+            self.cfg.run_without_install = false;
+            self.save_config();
+        }
+        self.open_installed_copy(exe);
     }
 
     /// Abre la copia instalada que ya había (igual o más nueva) y cierra ésta.
