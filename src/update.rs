@@ -615,9 +615,9 @@ fn parse_debug_origin(debug_base: Option<&str>) -> anyhow::Result<Option<reqwest
     match debug_base {
         Some(base) => {
             let url = reqwest::Url::parse(base)
-                .with_context(|| format!("PURPURA_URL_ACTUALIZACIONES inválida: {base}"))?;
+                .with_context(|| format!("URL base local inválida: {base}"))?;
             if !matches!(url.scheme(), "http" | "https") {
-                anyhow::bail!("esquema no permitido en PURPURA_URL_ACTUALIZACIONES");
+                anyhow::bail!("esquema no permitido en URL base local");
             }
             Ok(Some(url))
         }
