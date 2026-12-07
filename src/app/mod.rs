@@ -275,6 +275,8 @@ pub struct App {
     /// Tipo de cada canal por login («partner», «affiliate» o vacío; vacío también mientras
     /// se pide), para la insignia de verificado.
     broadcaster_types: HashMap<String, String>,
+    /// Tras un lote de usuarios fallido, antes de este instante no se vuelven a pedir.
+    channel_users_retry_at: Option<Instant>,
 
     pub login_state: LoginState,
     /// Identificador del intento de inicio de sesión actual para descartar flujos cancelados o sustituidos.
@@ -457,6 +459,7 @@ impl App {
             stream_info: HashMap::new(),
             stream_info_polled: None,
             broadcaster_types: HashMap::new(),
+            channel_users_retry_at: None,
             login_state: LoginState::Idle,
             login_attempt: 0,
             chats: HashMap::new(),
