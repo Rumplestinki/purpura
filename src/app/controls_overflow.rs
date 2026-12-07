@@ -109,6 +109,25 @@ fn paint_row_texts(
     );
 }
 
+fn show_overflow_popup<R>(
+    popup: egui::Popup<'_>,
+    ctx: &egui::Context,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    popup
+        .align(egui::RectAlign::TOP_END)
+        .align_alternatives(&[egui::RectAlign::BOTTOM_END])
+        .gap(MENU_GAP)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(quality_menu::menu_popup_frame(ctx))
+        .show(|ui| {
+            ui.set_width(MENU_W);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            body(ui)
+        })
+        .map(|r| r.inner)
+}
+
 /// Abre o cierra el menú `id` con los clics de `anchor` y lo dibuja encima, alineado a su
 /// derecha (o debajo si arriba no cabe). Devuelve lo que devuelva `body`.
 pub(super) fn popup<R>(
@@ -120,24 +139,34 @@ pub(super) fn popup<R>(
     let open_cmd = anchor
         .clicked()
         .then_some(egui::SetOpenCommand::Bool(!was_open));
-    egui::Popup::from_response(anchor)
+    let p = egui::Popup::from_response(anchor)
         .id(id)
-        .open_memory(open_cmd)
-        .align(egui::RectAlign::TOP_END)
-        .align_alternatives(&[egui::RectAlign::BOTTOM_END])
-        .gap(MENU_GAP)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(quality_menu::menu_popup_frame(&anchor.ctx))
-        .show(|ui| {
-            ui.set_width(MENU_W);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            body(ui)
-        })
-        .map(|r| r.inner)
+        .open_memory(open_cmd);
+    show_overflow_popup(p, &anchor.ctx, body)
 }
 
-fn popup_id(tile_idx: usize) -> egui::Id {
+pub(super) fn popup_id(tile_idx: usize) -> egui::Id {
     egui::Id::unique(("menu_mas_controles", tile_idx))
+}
+
+pub(super) fn is_open(ctx: &egui::Context, tile_idx: usize) -> bool {
+    egui::Popup::is_id_open(ctx, popup_id(tile_idx))
+}
+
+fn draw_overflow_body(
+    ui: &mut egui::Ui,
+    controls: Controls,
+    state: &OverflowState,
+) -> Option<OverflowPick> {
+    ui.label(widgets::heading("Más controles", 13.5));
+    ui.add_space(2.0);
+    let mut pick = None;
+    for c in controls.iter() {
+        if let Some(p) = control_rows(ui, c, state) {
+            pick = Some(p);
+        }
+    }
+    pick
 }
 
 /// Botón «⋯» y su menú con `controls`. Sólo se llama si algún control no cabe.
@@ -152,18 +181,20 @@ pub(super) fn draw(
     let anchor = ui
         .add(widgets::ghost_button("⋯", 16.0).selected(open))
         .on_hover_text("Más controles");
-    popup(&anchor, id, |ui| {
-        ui.label(widgets::heading("Más controles", 13.5));
-        ui.add_space(2.0);
-        let mut pick = None;
-        for c in controls.iter() {
-            if let Some(p) = control_rows(ui, c, state) {
-                pick = Some(p);
-            }
-        }
-        pick
-    })
-    .flatten()
+    popup(&anchor, id, |ui| draw_overflow_body(ui, controls, state)).flatten()
+}
+
+/// Menú «⋯» anclado a un rectángulo concreto (botón en la capa sobre el vídeo).
+pub(super) fn draw_at_rect(
+    ctx: &egui::Context,
+    anchor_rect: egui::Rect,
+    tile_idx: usize,
+    controls: Controls,
+    state: &OverflowState,
+) -> Option<OverflowPick> {
+    let id = popup_id(tile_idx);
+    let p = egui::Popup::new(id, ctx.clone(), anchor_rect, egui::LayerId::background());
+    show_overflow_popup(p, ctx, |ui| draw_overflow_body(ui, controls, state)).flatten()
 }
 
 /// Filas de un control. Los que cambian un valor (volumen, velocidad) dejan el menú abierto;

@@ -49,6 +49,7 @@ mod tile;
 mod tray;
 mod updates;
 mod user_card;
+mod video_overlay;
 mod widgets;
 
 pub use background::Cmd as DesktopCmd;
@@ -773,6 +774,9 @@ impl eframe::App for App {
         self.window_tick(ctx);
         self.sync_motion(ctx);
         self.media_tick();
+        if self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            self.suspend_video_overlay();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -780,6 +784,7 @@ impl eframe::App for App {
         if self.main_hwnd.is_some() {
             self.setup_desktop();
         }
+        self.begin_video_overlay_frame();
         self.images.poll();
         self.maybe_open_pending_channels(ui.ctx());
         self.handle_shortcuts(ui.ctx());
@@ -796,6 +801,7 @@ impl eframe::App for App {
         self.flush_settings_list_drafts(&ctx);
         self.save_positions_on_exit();
         self.save_config();
+        self.destroy_video_overlay();
         self.swaps.clear_all();
         self.tiles.clear();
         if let Some(rt) = self.runtime.take() {

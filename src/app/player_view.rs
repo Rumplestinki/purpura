@@ -41,8 +41,10 @@ impl App {
         ui.allocate_rect(full, Sense::hover());
         // En modo cine no hay franja de información: todo el sitio es para el vídeo.
         let theater = self.theater_active();
+        let overlay = self.overlay_controls_active(focused);
+        let controls_h = if overlay { 0.0 } else { layout::CONTROLS_H };
         let info_h = if theater { 0.0 } else { layout::INFO_H };
-        let about_fits = layout::about_height(full.height());
+        let about_fits = layout::about_height_for(full.height(), !overlay);
         let about_h = about_fits.filter(|_| self.cfg.about_open && !theater);
         let login = self
             .tiles
@@ -50,7 +52,7 @@ impl App {
             .and_then(|t| t.source.as_ref())
             .map(|s| s.login().to_string())
             .unwrap_or_default();
-        let video_room = full.height() - info_h - layout::CONTROLS_H - about_h.unwrap_or(0.0);
+        let video_room = full.height() - info_h - controls_h - about_h.unwrap_or(0.0);
         // Un solo vídeo más estrecho que la zona: la información va justo debajo, sin franjas.
         let spare = match (theater, self.tiles.as_slice()) {
             (false, [t]) => {
@@ -67,8 +69,20 @@ impl App {
             egui::Rect::from_min_size(egui::pos2(full.left(), top), egui::vec2(full.width(), h))
         };
         let area = row(full.top(), video_room - spare);
-        let controls_rect = row(area.bottom(), layout::CONTROLS_H);
-        let info_rect = row(controls_rect.bottom(), info_h);
+        let info_top = if overlay {
+            area.bottom()
+        } else {
+            let controls_rect = row(area.bottom(), layout::CONTROLS_H);
+            self.strip(
+                ui,
+                controls_rect,
+                style::panel(),
+                egui::vec2(8.0, 4.0),
+                |a, ui| a.draw_controls(ui, focused),
+            );
+            controls_rect.bottom()
+        };
+        let info_rect = row(info_top, info_h);
         // «Acerca de» aprovecha también el hueco que sobra bajo el vídeo.
         let about_rect = egui::Rect::from_min_max(
             egui::pos2(full.left(), info_rect.bottom()),
@@ -97,16 +111,15 @@ impl App {
                 egui::Stroke::new(1.0, style::border()),
             );
         }
-        self.strip(
-            ui,
-            controls_rect,
-            style::panel(),
-            egui::vec2(8.0, 4.0),
-            |a, ui| a.draw_controls(ui, focused),
-        );
         ui.painter().rect_filled(area, 0, Color32::BLACK);
         self.draw_tiles(ui, area);
         self.end_placement();
+        if overlay {
+            let ctx = ui.ctx().clone();
+            self.sync_video_overlay(&ctx, focused);
+        } else {
+            self.suspend_video_overlay();
+        }
     }
 
     pub(super) fn draw_fullscreen(&mut self, ui: &mut egui::Ui) {
@@ -114,20 +127,34 @@ impl App {
         let focused = self.focused.min(self.tiles.len().saturating_sub(1));
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let (area, controls_rect) = full.split_top_bottom_at_y(full.bottom() - layout::CONTROLS_H);
-        self.strip(
-            ui,
-            controls_rect,
-            Color32::from_rgb(8, 8, 10),
-            egui::vec2(8.0, 4.0),
-            |a, ui| a.draw_controls(ui, focused),
-        );
+        let overlay = self.overlay_controls_active(focused);
+        let area = if overlay {
+            full
+        } else {
+            let (area, controls_rect) =
+                full.split_top_bottom_at_y(full.bottom() - layout::CONTROLS_H);
+            self.strip(
+                ui,
+                controls_rect,
+                Color32::from_rgb(8, 8, 10),
+                egui::vec2(8.0, 4.0),
+                |a, ui| a.draw_controls(ui, focused),
+            );
+            area
+        };
         ui.painter().rect_filled(area, 0, Color32::BLACK);
         self.draw_tiles(ui, area);
         self.end_placement();
+        if overlay {
+            let ctx = ui.ctx().clone();
+            self.sync_video_overlay(&ctx, focused);
+        } else {
+            self.suspend_video_overlay();
+        }
     }
 
     pub(super) fn draw_pip(&mut self, ui: &mut egui::Ui) {
+        self.suspend_video_overlay();
         self.begin_placement();
         let ctx = ui.ctx().clone();
         let focused = self.focused.min(self.tiles.len().saturating_sub(1));

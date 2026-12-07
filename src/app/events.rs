@@ -135,6 +135,8 @@ pub enum Event {
     Chat(ChatEvent),
     /// Ratón sobre la ventana de un vídeo.
     VideoMouse(crate::win::RawHwnd, crate::win::VideoMouse),
+    /// Acciones concretas de la capa de controles superpuesta sobre el vídeo.
+    Overlay(crate::overlay_win::OverlayAction),
     /// Datos de la tarjeta de usuario abierta en un chat.
     UserCard {
         channel: String,
@@ -248,6 +250,7 @@ impl App {
                     self.video_gesture(idx, gesture, &ctx);
                 }
             }
+            Event::Overlay(action) => self.handle_overlay_action(action),
             Event::UserCard {
                 channel,
                 login,
