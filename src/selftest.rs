@@ -252,16 +252,26 @@ async fn run_async(rt: tokio::runtime::Handle, channel: Option<String>) -> usize
     }
 
     // 14. API oficial
-    if cfg.client_id.is_empty() {
+    let bundled = auth::bundled_client_id();
+    let has_saved_session = auth::load_session().is_some();
+    let plan = plan_api_checks(&cfg, bundled.as_deref(), has_saved_session);
+    if let Some(client_id) = &plan.device_flow_client_id {
+        let res = auth::start_device_flow(&http, client_id, &auth::scopes_for(false)).await;
+        r.check("Client ID de Twitch", res, |d| {
+            format!("válido (código de prueba {} no usado)", d.user_code)
+        });
+    } else if !plan.run_account_checks {
         r.skip(
             "API de Twitch (Helix)",
             "sin Client ID configurado; modo invitado",
         );
     } else {
-        let res = auth::start_device_flow(&http, &cfg.client_id, &auth::scopes_for(false)).await;
-        r.check("Client ID de Twitch", res, |d| {
-            format!("válido (código de prueba {} no usado)", d.user_code)
-        });
+        r.skip(
+            "Client ID de Twitch",
+            "sin Client ID configurado; se comprueba la sesión guardada",
+        );
+    }
+    if plan.run_account_checks {
         account::run(
             &mut r,
             &rt,
@@ -283,6 +293,21 @@ async fn run_async(rt: tokio::runtime::Handle, channel: Option<String>) -> usize
     }
     say(format!("(guardado en {})", path.display()));
     r.failed
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApiCheckPlan {
+    device_flow_client_id: Option<String>,
+    run_account_checks: bool,
+}
+
+fn plan_api_checks(cfg: &Config, bundled: Option<&str>, has_saved_session: bool) -> ApiCheckPlan {
+    let device_flow_client_id = cfg.effective_client_id(bundled);
+    let run_account_checks = device_flow_client_id.is_some() || has_saved_session;
+    ApiCheckPlan {
+        device_flow_client_id,
+        run_account_checks,
+    }
 }
 
 /// MPEG-TS (0x47), TS con metadatos ID3 delante, o fragmentos fMP4/CMAF.
@@ -576,4 +601,71 @@ async fn chat_check(rt: &tokio::runtime::Handle, login: &str) -> anyhow::Result<
             sample
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_check_plan_uses_bundled_client_id_when_custom_mode_off() {
+        let bundled = Some("abcdefghijklmnopqrstuvwxyz0123");
+        let cfg = Config::default();
+        assert_eq!(
+            plan_api_checks(&cfg, bundled, false),
+            ApiCheckPlan {
+                device_flow_client_id: Some("abcdefghijklmnopqrstuvwxyz0123".into()),
+                run_account_checks: true,
+            }
+        );
+    }
+
+    #[test]
+    fn api_check_plan_runs_account_checks_when_session_exists_and_client_id_empty() {
+        let cfg = Config::default();
+        assert_eq!(
+            plan_api_checks(&cfg, None, true),
+            ApiCheckPlan {
+                device_flow_client_id: None,
+                run_account_checks: true,
+            }
+        );
+        assert_eq!(
+            plan_api_checks(&cfg, None, false),
+            ApiCheckPlan {
+                device_flow_client_id: None,
+                run_account_checks: false,
+            }
+        );
+    }
+
+    #[test]
+    fn api_check_plan_uses_custom_client_id_when_enabled() {
+        let bundled = Some("abcdefghijklmnopqrstuvwxyz0123");
+        let cfg = Config {
+            client_id: "customclientidtest0123456789ab".into(),
+            use_custom_client_id: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            plan_api_checks(&cfg, bundled, false),
+            ApiCheckPlan {
+                device_flow_client_id: Some("customclientidtest0123456789ab".into()),
+                run_account_checks: true,
+            }
+        );
+
+        let empty_custom = Config {
+            client_id: String::new(),
+            use_custom_client_id: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            plan_api_checks(&empty_custom, bundled, true),
+            ApiCheckPlan {
+                device_flow_client_id: None,
+                run_account_checks: true,
+            }
+        );
+    }
 }

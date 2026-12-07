@@ -67,7 +67,23 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Compilar binario de release
-        run: cargo build --release
+        shell: pwsh
+        env:
+          PURPURA_CLIENT_ID: ${{ secrets.PURPURA_CLIENT_ID }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clientId = $env:PURPURA_CLIENT_ID
+          if ([string]::IsNullOrEmpty($clientId)) {
+            Write-Host "::warning::PURPURA_CLIENT_ID no está definido; la release se compilará sin Client ID incluido."
+            Remove-Item Env:PURPURA_CLIENT_ID -ErrorAction SilentlyContinue
+          } elseif ($clientId -cnotmatch '\A[A-Za-z0-9]{20,40}\z') {
+            Write-Host "::error::PURPURA_CLIENT_ID tiene un formato inválido (debe cumplir ^[A-Za-z0-9]{20,40}$)."
+            exit 1
+          }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Empaquetar artefactos y generar SHA256SUMS.txt
         id: empaquetar

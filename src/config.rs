@@ -63,6 +63,9 @@ pub fn explore_language_label(code: Option<&str>) -> &'static str {
 pub struct Config {
     /// Client ID de una aplicación registrada por el usuario en dev.twitch.tv (tipo público).
     pub client_id: String,
+    /// Usar un Client ID propio en lugar del incluido en la compilación.
+    #[serde(default)]
+    pub use_custom_client_id: bool,
     /// Activar herramientas y permisos de moderación (`None` = sin decidir aún, hereda de la sesión).
     #[serde(default)]
     pub moderation_tools: Option<bool>,
@@ -201,6 +204,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             client_id: String::new(),
+            use_custom_client_id: false,
             moderation_tools: None,
             streamlink_path: String::new(),
             mpv_path: String::new(),
@@ -272,8 +276,11 @@ impl Config {
 
     /// Carga la configuración; si no existe o está dañada devuelve los valores por defecto.
     pub fn load() -> Self {
-        let path = Self::path();
-        let Ok(bytes) = std::fs::read(&path) else {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
         let parsed = decode_text(&bytes)
@@ -283,7 +290,7 @@ impl Config {
             Ok(cfg) => cfg.sanitized(),
             Err(err) => {
                 log::warn!("config.json inválido ({err}); se usan valores por defecto");
-                let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+                let _ = std::fs::rename(path, path.with_extension("json.bad"));
                 Self::default()
             }
         }
@@ -291,11 +298,14 @@ impl Config {
 
     /// Escritura atómica: primero a un temporal y luego se renombra.
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).context("serializar configuración")?;
         std::fs::write(&tmp, text).with_context(|| format!("escribir {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("reemplazar {}", path.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("reemplazar {}", path.display()))?;
         Ok(())
     }
 
@@ -384,6 +394,18 @@ impl Config {
     pub fn moments_active(&self) -> bool {
         self.moments_tab && self.moments_enabled
     }
+
+    /// Client ID efectivo para iniciar sesión o validar la API: el propio si está activo o no hay
+    /// ninguno incluido; si no, el incluido en la compilación.
+    pub fn effective_client_id(&self, bundled: Option<&str>) -> Option<String> {
+        if !self.use_custom_client_id
+            && let Some(id) = bundled.map(str::trim).filter(|id| !id.is_empty())
+        {
+            return Some(id.to_string());
+        }
+        let custom = self.client_id.trim();
+        (!custom.is_empty()).then(|| custom.to_string())
+    }
 }
 
 /// Decide si las herramientas de moderación están activas: respeta la preferencia explícita
@@ -455,8 +477,20 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[derive(Deserialize)]
+struct RawClientIdMode {
+    #[serde(default)]
+    use_custom_client_id: Option<bool>,
+}
+
 fn parse(text: &str) -> serde_json::Result<Config> {
-    serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}'))
+    let clean = text.trim_start_matches('\u{feff}');
+    let mut cfg: Config = serde_json::from_str(clean)?;
+    let raw: RawClientIdMode = serde_json::from_str(clean)?;
+    if raw.use_custom_client_id.is_none() && !cfg.client_id.trim().is_empty() {
+        cfg.use_custom_client_id = true;
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -919,5 +953,86 @@ mod tests {
         }
         .sanitized();
         assert_eq!(empty_skip.updates.skipped_version, None);
+    }
+
+    #[test]
+    fn use_custom_client_id_defaults_to_false_and_migrates_only_when_absent() {
+        assert!(!Config::default().use_custom_client_id);
+
+        // JSON previo con client_id guardado pero sin use_custom_client_id -> migra a true.
+        let legacy_with_id = parse(r#"{"client_id":"customclientidtest0123456789ab"}"#)
+            .expect("json previo con client_id")
+            .sanitized();
+        assert!(
+            legacy_with_id.use_custom_client_id,
+            "un config.json previo con client_id debe activar el modo propio"
+        );
+        assert_eq!(legacy_with_id.client_id, "customclientidtest0123456789ab");
+
+        // JSON previo sin client_id (o vacío) y sin el campo -> sigue en false.
+        let legacy_empty = parse(r#"{"client_id":"   "}"#)
+            .expect("json previo vacío")
+            .sanitized();
+        assert!(!legacy_empty.use_custom_client_id);
+
+        let legacy_missing = parse(r#"{"oled":true}"#)
+            .expect("json sin client_id")
+            .sanitized();
+        assert!(!legacy_missing.use_custom_client_id);
+
+        // Si el usuario desactiva después el modo propio y se guarda false explícito,
+        // al recargar se respeta false aunque siga habiendo un client_id antiguo guardado.
+        let explicit_false =
+            parse(r#"{"client_id":"customclientidtest0123456789ab","use_custom_client_id":false}"#)
+                .expect("json con false explícito")
+                .sanitized();
+        assert!(!explicit_false.use_custom_client_id);
+
+        // Roundtrip en disco manteniendo false explícito.
+        let tmp = crate::test_support::TempDir::new("config-custom-mode");
+        let path = tmp.path().join("config.json");
+        explicit_false.save_to(&path).expect("guardar config");
+        let reloaded = Config::load_from(&path);
+        assert!(!reloaded.use_custom_client_id);
+        assert_eq!(reloaded.client_id, "customclientidtest0123456789ab");
+    }
+
+    #[test]
+    fn effective_client_id_respects_mode_and_bundled_availability() {
+        let bundled = Some("abcdefghijklmnopqrstuvwxyz0123");
+
+        let bundled_mode = Config {
+            client_id: "customclientidtest0123456789ab".into(),
+            use_custom_client_id: false,
+            ..Config::default()
+        };
+        assert_eq!(
+            bundled_mode.effective_client_id(bundled).as_deref(),
+            bundled
+        );
+
+        let custom_mode = Config {
+            client_id: "customclientidtest0123456789ab".into(),
+            use_custom_client_id: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            custom_mode.effective_client_id(bundled).as_deref(),
+            Some("customclientidtest0123456789ab")
+        );
+
+        let custom_empty = Config {
+            client_id: String::new(),
+            use_custom_client_id: true,
+            ..Config::default()
+        };
+        assert_eq!(custom_empty.effective_client_id(bundled), None);
+
+        // Sin Client ID incluido, siempre usa cfg.client_id si no está vacío.
+        assert_eq!(
+            bundled_mode.effective_client_id(None).as_deref(),
+            Some("customclientidtest0123456789ab")
+        );
+        assert_eq!(Config::default().effective_client_id(None), None);
     }
 }
