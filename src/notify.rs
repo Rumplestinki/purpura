@@ -14,6 +14,7 @@ use tauri_winrt_notification::{Duration as ToastDuration, IconCrop, Toast};
 /// Pausa entre dos avisos seguidos y antes del reintento.
 const GAP: Duration = Duration::from_millis(400);
 const ACTION_LIVE: &str = "live:";
+const ACTION_SETTINGS: &str = "settings";
 
 pub struct Note {
     pub title: String,
@@ -27,16 +28,21 @@ pub struct Note {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     OpenLive(String),
+    OpenSettings,
 }
 
 impl Action {
     pub fn encode(&self) -> String {
         match self {
             Action::OpenLive(login) => format!("{ACTION_LIVE}{login}"),
+            Action::OpenSettings => ACTION_SETTINGS.to_string(),
         }
     }
 
     pub fn parse(text: &str) -> Option<Action> {
+        if text == ACTION_SETTINGS {
+            return Some(Action::OpenSettings);
+        }
         let login = text.strip_prefix(ACTION_LIVE)?;
         let valid =
             !login.is_empty() && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -158,6 +164,10 @@ mod tests {
     fn actions_round_trip_and_reject_garbage() {
         let a = Action::OpenLive("ibai".into());
         assert_eq!(Action::parse(&a.encode()), Some(a));
+        assert_eq!(
+            Action::parse(&Action::OpenSettings.encode()),
+            Some(Action::OpenSettings)
+        );
         assert_eq!(
             Action::parse("live:ReventXz"),
             Some(Action::OpenLive("reventxz".into()))
