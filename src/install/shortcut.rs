@@ -114,13 +114,15 @@ mod tests {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"MZ").unwrap();
         let lnk = tmp.path().join(r"Menu Inicio\Programas\Purpura.lnk");
+        // Rutas resueltas: si TEMP llega en forma corta 8.3, el acceso devuelve la larga.
+        let resolved = |p: &Path| std::fs::canonicalize(p).unwrap();
 
         create(&lnk, &exe).expect("crear el acceso");
         assert!(lnk.is_file());
-        assert_eq!(target_of(&lnk).unwrap(), exe);
+        assert_eq!(resolved(&target_of(&lnk).unwrap()), resolved(&exe));
 
         create(&lnk, &exe).expect("sustituir el acceso");
-        assert_eq!(target_of(&lnk).unwrap(), exe);
+        assert_eq!(resolved(&target_of(&lnk).unwrap()), resolved(&exe));
         assert!(target_of(&tmp.path().join("no-esta.lnk")).is_err());
     }
 

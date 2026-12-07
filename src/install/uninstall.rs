@@ -179,10 +179,19 @@ pub fn remove_shortcuts_and_identity(installed_exe: &Path) -> Vec<String> {
     failures
 }
 
+/// Si `a` y `b` son el mismo fichero según sus rutas resueltas (la forma corta 8.3 y la larga
+/// de una ruta resuelven igual). Si alguna no existe o no se puede resolver, no lo son.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Borra `lnk` sólo si abre `exe`: un `Purpura.lnk` que lleve a otra copia no es de ésta.
 fn remove_link_to(lnk: &Path, exe: &Path) -> anyhow::Result<()> {
     let target = super::shortcut::target_of(lnk)?;
-    if !same_dir(&target, exe) {
+    if !same_file(&target, exe) {
         log::info!("se deja {}: abre {}", lnk.display(), target.display());
         return Ok(());
     }
