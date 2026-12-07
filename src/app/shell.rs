@@ -199,6 +199,7 @@ impl App {
         }
         self.draw_deps_card(ui);
         match self.page.clone() {
+            Page::Home => self.page_home(ui),
             Page::Following => self.page_following(ui),
             Page::Explore => self.page_explore(ui),
             Page::Category { id, name } => self.page_category(ui, &id, &name),

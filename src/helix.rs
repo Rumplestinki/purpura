@@ -610,7 +610,16 @@ impl Helix {
         game_id: Option<&str>,
         language: Option<&str>,
     ) -> anyhow::Result<Vec<Stream>> {
-        let query = top_streams_query(game_id, language);
+        self.top_streams_with_limit(game_id, language, 60).await
+    }
+
+    pub async fn top_streams_with_limit(
+        &self,
+        game_id: Option<&str>,
+        language: Option<&str>,
+        first: usize,
+    ) -> anyhow::Result<Vec<Stream>> {
+        let query = top_streams_query_with_limit(game_id, language, first);
         self.get_list("/streams", &query).await
     }
 
@@ -800,9 +809,13 @@ impl Helix {
     }
 }
 
-/// Construye los parámetros de consulta para `/streams` con categoría e idioma opcionales.
-fn top_streams_query(game_id: Option<&str>, language: Option<&str>) -> Vec<(&'static str, String)> {
-    let mut query = vec![("first", "60".to_string())];
+/// Construye los parámetros de consulta para `/streams` con categoría, idioma y límite.
+fn top_streams_query_with_limit(
+    game_id: Option<&str>,
+    language: Option<&str>,
+    first: usize,
+) -> Vec<(&'static str, String)> {
+    let mut query = vec![("first", first.clamp(1, 100).to_string())];
     if let Some(g) = game_id {
         query.push(("game_id", g.to_string()));
     }
@@ -810,6 +823,12 @@ fn top_streams_query(game_id: Option<&str>, language: Option<&str>) -> Vec<(&'st
         query.push(("language", lang.to_string()));
     }
     query
+}
+
+/// Construye los parámetros de consulta para `/streams` con categoría e idioma opcionales.
+#[cfg(test)]
+fn top_streams_query(game_id: Option<&str>, language: Option<&str>) -> Vec<(&'static str, String)> {
+    top_streams_query_with_limit(game_id, language, 60)
 }
 
 /// Decide si conviene reintentar una petición cuando la sesión en `store` cambió respecto a la

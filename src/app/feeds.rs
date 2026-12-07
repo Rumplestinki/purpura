@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use super::{App, BadgeMap, ChannelPageData, Event, Loadable, Page};
 use crate::helix;
 
-/// Vigencia de los datos de páginas (`streams`, `channel_pages` y `about`) antes de refrescarlos.
-const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
+/// Vigencia de los datos de páginas (`streams`, `channel_pages`, `about`, `top_games` y recomendados)
+/// antes de refrescarlos.
+pub(super) const PAGE_DATA_TTL: Duration = Duration::from_secs(3 * 60);
 /// Tope de entradas por caché de páginas e insignias en memoria de `App`.
 pub(super) const MAX_APP_CACHE_ENTRIES: usize = 300;
 /// Número de claves que ocupa cada usuario en `avatars` (identificador numérico y login).
@@ -165,6 +166,19 @@ impl App {
     pub(super) fn on_page_enter(&mut self) {
         let now = Instant::now();
         match self.page.clone() {
+            Page::Home => {
+                if self.logged_in() {
+                    if self
+                        .followed_polled
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(20))
+                    {
+                        self.poll_followed(false);
+                    }
+                    self.ensure_streams_loaded(None, now);
+                    self.ensure_top_games_loaded(now);
+                    self.ensure_home_recommendations_loaded(now);
+                }
+            }
             Page::Following => {
                 if self.logged_in()
                     && self
@@ -176,9 +190,7 @@ impl App {
             }
             Page::Explore => {
                 if self.logged_in() {
-                    if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
-                        self.load_top_games();
-                    }
+                    self.ensure_top_games_loaded(now);
                     self.ensure_streams_loaded(None, now);
                 }
             }
@@ -217,6 +229,25 @@ impl App {
         }
         if self.streams_need_reload(&key, now) {
             self.load_streams(key, game_id.map(str::to_string), lang);
+        }
+    }
+
+    pub(super) fn ensure_top_games_loaded(&mut self, now: Instant) {
+        if self.home.top_games_refreshing || matches!(self.top_games, Loadable::Loading) {
+            return;
+        }
+        let needs_reload =
+            if self.top_games.is_idle() || matches!(self.top_games, Loadable::Failed(_)) {
+                true
+            } else if matches!(self.top_games, Loadable::Ready(_)) {
+                self.home
+                    .top_games_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= PAGE_DATA_TTL)
+            } else {
+                false
+            };
+        if needs_reload {
+            self.load_top_games();
         }
     }
 
@@ -282,6 +313,15 @@ impl App {
 
     fn protect_page_avatars(&self, protected: &mut HashSet<String>) {
         match &self.page {
+            Page::Home => {
+                let key = streams_cache_key(None, self.cfg.explore_language.as_deref());
+                if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
+                    protect_stream_avatars(list, protected);
+                }
+                if let Some(list) = self.home.recommended_streams() {
+                    protect_stream_avatars(list, protected);
+                }
+            }
             Page::Following | Page::Watch | Page::Settings => {}
             Page::Explore => {
                 let key = streams_cache_key(None, self.cfg.explore_language.as_deref());
@@ -317,7 +357,7 @@ impl App {
         let mut protected = HashSet::new();
         let lang = self.cfg.explore_language.as_deref();
         match &self.page {
-            Page::Explore => {
+            Page::Home | Page::Explore => {
                 protected.insert(streams_cache_key(None, lang));
             }
             Page::Category { id, .. } => {
@@ -447,7 +487,13 @@ impl App {
     }
 
     pub fn load_top_games(&mut self) {
-        self.top_games = Loadable::Loading;
+        if self.home.top_games_refreshing {
+            return;
+        }
+        if !matches!(self.top_games, Loadable::Ready(_)) {
+            self.top_games = Loadable::Loading;
+        }
+        self.home.top_games_refreshing = true;
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
             let r = h.top_games().await.map_err(|e| format!("{e:#}"));

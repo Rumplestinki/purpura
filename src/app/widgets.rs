@@ -890,17 +890,21 @@ pub fn box_art(
     clicked
 }
 
-/// Reparte `count` elementos en una cuadrícula de columnas del ancho disponible.
-pub fn grid(
+/// Calcula `(columnas, ancho_por_tarjeta)` para repartir tarjetas en `avail` con separación `gap`.
+fn grid_layout(avail: f32, min_width: f32, gap: f32) -> (usize, f32) {
+    let cols = ((avail + gap) / (min_width + gap)).floor().max(1.0) as usize;
+    let width = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    (cols, width)
+}
+
+fn grid_rows(
     ui: &mut egui::Ui,
-    min_width: f32,
+    cols: usize,
+    width: f32,
+    gap: f32,
     count: usize,
     mut item: impl FnMut(&mut egui::Ui, usize, f32),
 ) {
-    let gap = 16.0;
-    let avail = ui.available_width();
-    let cols = ((avail + gap) / (min_width + gap)).floor().max(1.0) as usize;
-    let width = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     let mut i = 0;
     while i < count {
         ui.horizontal_top(|ui| {
@@ -914,6 +918,78 @@ pub fn grid(
             }
         });
         ui.add_space(14.0);
+    }
+}
+
+/// Reparte `count` elementos en una cuadrícula de columnas del ancho disponible.
+pub fn grid(
+    ui: &mut egui::Ui,
+    min_width: f32,
+    count: usize,
+    item: impl FnMut(&mut egui::Ui, usize, f32),
+) {
+    let gap = 16.0;
+    let (cols, width) = grid_layout(ui.available_width(), min_width, gap);
+    grid_rows(ui, cols, width, gap, count, item);
+}
+
+/// Rejilla truncada a una sola fila por defecto; si hay más elementos (hasta `max_expanded`),
+/// muestra debajo un separador centrado con «Mostrar más ▾» / «Mostrar menos ▴».
+pub fn expandable_grid(
+    ui: &mut egui::Ui,
+    min_width: f32,
+    total: usize,
+    max_expanded: usize,
+    expanded: &mut bool,
+    item: impl FnMut(&mut egui::Ui, usize, f32),
+) {
+    let gap = 16.0;
+    let (cols, width) = grid_layout(ui.available_width(), min_width, gap);
+    let capped_total = total.min(max_expanded);
+    let shown = if *expanded {
+        capped_total
+    } else {
+        capped_total.min(cols)
+    };
+    grid_rows(ui, cols, width, gap, shown, item);
+    if capped_total <= cols {
+        return;
+    }
+    let label = if *expanded {
+        "Mostrar menos ▴"
+    } else {
+        "Mostrar más ▾"
+    };
+    let row = ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .size(12.5)
+                    .family(style::bold())
+                    .color(style::accent_soft()),
+            )
+            .fill(style::bg())
+            .stroke(egui::Stroke::new(1.0, style::border()))
+            .corner_radius(style::R_CONTROL)
+            .min_size(egui::vec2(130.0, 26.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    });
+    let r = row.inner.rect;
+    let full = row.response.rect;
+    let y = r.center().y;
+    let pad_x = 10.0;
+    let stroke = egui::Stroke::new(1.0, style::border());
+    if r.left() - pad_x > full.left() {
+        ui.painter()
+            .hline(full.left()..=(r.left() - pad_x), y, stroke);
+    }
+    if r.right() + pad_x < full.right() {
+        ui.painter()
+            .hline((r.right() + pad_x)..=full.right(), y, stroke);
+    }
+    if row.inner.clicked() {
+        *expanded = !*expanded;
     }
 }
 
