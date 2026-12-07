@@ -4,7 +4,7 @@ Cliente de escritorio **ligero y no oficial** para ver directos de Twitch en Win
 El vídeo lo reproduce [mpv](https://mpv.io) con decodificación por GPU, incrustado en una
 interfaz nativa escrita en Rust ([egui](https://github.com/emilk/egui)). Los streams los
 resuelve [Streamlink](https://streamlink.github.io) y los datos de la cuenta vienen de la
-**API oficial Helix** de Twitch con tu propio Client ID.
+**API oficial Helix** de Twitch.
 
 > Purpura no está afiliado a Twitch. Para seguir canales, suscribirte o donar bits usa el
 > botón «Abrir en Twitch» (esas acciones no están disponibles en la API).
@@ -72,17 +72,25 @@ powershell -ExecutionPolicy Bypass -File .\instalar.ps1 -Desinstalar
 Sin sesión puedes ver cualquier canal por nombre y leer el chat. Para ver tus seguidos,
 escribir en el chat, explorar, ver vídeos/clips, moderar y recibir avisos:
 
-1. Entra en <https://dev.twitch.tv/console> → **Register Your Application**.
-2. Nombre: el que quieras · OAuth Redirect URL: `http://localhost` ·
-   Categoría: *Application Integration* · **Client Type: Public**.
-3. Copia el *Client ID* en **Ajustes → Cuenta de Twitch** y pulsa «Iniciar sesión».
-4. Se abre twitch.tv/activate con el código: autoriza y listo.
+1. Abre **Ajustes → Cuenta de Twitch** y pulsa **«Iniciar sesión con Twitch»**.
+2. Se abre `twitch.tv/activate` con el código: autoriza en la web de Twitch y listo
+   (entras con tu usuario y contraseña en Twitch; Purpura nunca los ve).
 
-Los tokens se guardan cifrados con DPAPI de Windows (`%APPDATA%\Purpura\session.bin`).
+Purpura habla directamente con Twitch, sin servidor intermedio, y los tokens se guardan
+cifrados con DPAPI de Windows (`%APPDATA%\Purpura\session.bin`).
 
 Si ya tenías sesión de una versión anterior, cierra sesión y vuelve a entrar una vez para
 conceder los permisos nuevos de moderación (modos del chat, advertencias, escudo y ver desde
 cuándo te sigue alguien). Todo lo demás sigue funcionando sin hacerlo.
+
+**Opción avanzada (Client ID propio):** si prefieres usar tu propia aplicación o compilaste
+desde el código sin Client ID incluido, despliega **Opciones avanzadas → Usar mi propio Client ID**
+en **Ajustes → Cuenta de Twitch** (o pega tu *Client ID* si no hay uno incluido):
+
+1. Entra en <https://dev.twitch.tv/console> → **Register Your Application**.
+2. Nombre: el que quieras · OAuth Redirect URL: `http://localhost` ·
+   Categoría: *Application Integration* · **Client Type: Public**.
+3. Pega el *Client ID* en Purpura y pulsa **«Iniciar sesión con Twitch»**.
 
 ## Funciones
 
