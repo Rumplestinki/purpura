@@ -28,6 +28,8 @@ mod streamlink;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod update;
+#[cfg(test)]
+mod version_res;
 mod win;
 
 use std::time::Duration;
