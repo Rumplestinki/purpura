@@ -164,6 +164,32 @@ pub struct Config {
     #[serde(default)]
     pub explore_language: Option<String>,
     pub ui_scale: f32,
+    /// Preferencias y estado persistido de las actualizaciones automáticas.
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+}
+
+/// Preferencias y seguimiento de actualizaciones automáticas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Buscar actualizaciones automáticamente al iniciar (una vez cada 24 h).
+    #[serde(default = "default_true")]
+    pub check_on_startup: bool,
+    /// Marca temporal Unix (segundos) de la última comprobación completada con éxito.
+    pub last_check_unix: Option<i64>,
+    /// Versión omitida por el usuario (formato `X.Y.Z`).
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+            last_check_unix: None,
+            skipped_version: None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -228,6 +254,7 @@ impl Default for Config {
             vod_history: Vec::new(),
             explore_language: None,
             ui_scale: 1.0,
+            updates: UpdatesConfig::default(),
         }
     }
 }
@@ -312,6 +339,12 @@ impl Config {
         self.recent_channels.truncate(20);
         self.favorite_channels =
             sanitize_favorite_channels(std::mem::take(&mut self.favorite_channels));
+        self.updates.skipped_version = self
+            .updates
+            .skipped_version
+            .take()
+            .map(|v| v.trim().trim_start_matches('v').to_string())
+            .filter(|v| !v.is_empty());
         cap_channel_volumes(&mut self.channel_volumes, &[]);
         self
     }
@@ -823,5 +856,37 @@ mod tests {
             cfg.favorite_channels.last().map(String::as_str),
             Some("canal_49")
         );
+    }
+
+    #[test]
+    fn updates_config_defaults_and_sanitizes_skipped_version() {
+        let legacy: Config =
+            serde_json::from_str(r#"{"client_id":"legacy"}"#).expect("json antiguo");
+        assert!(legacy.updates.check_on_startup);
+        assert_eq!(legacy.updates.last_check_unix, None);
+        assert_eq!(legacy.updates.skipped_version, None);
+
+        let cfg = Config {
+            updates: UpdatesConfig {
+                check_on_startup: false,
+                last_check_unix: Some(1_700_000_000),
+                skipped_version: Some("  v0.6.0 ".into()),
+            },
+            ..Config::default()
+        }
+        .sanitized();
+        assert!(!cfg.updates.check_on_startup);
+        assert_eq!(cfg.updates.last_check_unix, Some(1_700_000_000));
+        assert_eq!(cfg.updates.skipped_version.as_deref(), Some("0.6.0"));
+
+        let empty_skip = Config {
+            updates: UpdatesConfig {
+                skipped_version: Some("  v ".into()),
+                ..UpdatesConfig::default()
+            },
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(empty_skip.updates.skipped_version, None);
     }
 }

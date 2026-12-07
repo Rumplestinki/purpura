@@ -27,6 +27,7 @@ mod selftest;
 mod streamlink;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod update;
 mod win;
 
 use std::time::Duration;
