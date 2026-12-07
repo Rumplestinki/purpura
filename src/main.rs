@@ -84,6 +84,14 @@ fn handoff_to_running_instance(channel: Option<&str>) {
     }
 }
 
+fn parse_after_update_pid(args: &[String]) -> Option<u32> {
+    args.iter()
+        .position(|a| a == "--tras-actualizar")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|&pid| pid != 0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir_errors = paths::ensure_all();
@@ -97,6 +105,13 @@ fn main() {
     log::info!("Purpura {} iniciando", env!("CARGO_PKG_VERSION"));
     win::kill_children_on_exit();
 
+    // Si venimos de una actualización, esperamos a que la instancia vieja suelte el mutex y el .exe.
+    let after_update_pid = parse_after_update_pid(&args);
+    if let Some(pid) = after_update_pid {
+        log::info!("esperando cierre de la instancia anterior (PID {pid})");
+        win::wait_for_process_exit(pid, Duration::from_secs(15));
+    }
+
     // `purpura --channel ibai` abre ese canal al arrancar (útil para accesos directos).
     let channel = args
         .iter()
@@ -109,6 +124,8 @@ fn main() {
         handoff_to_running_instance(channel.as_deref());
         return;
     }
+
+    update::cleanup_leftovers(after_update_pid.is_some());
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Purpura")
@@ -124,5 +141,29 @@ fn main() {
     );
     if let Err(err) = result {
         log::error!("la interfaz terminó con error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_after_update_pid;
+
+    #[test]
+    fn parses_after_update_pid_strictly() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_after_update_pid(&s(&["--tras-actualizar", "1234"])),
+            Some(1234)
+        );
+        assert_eq!(
+            parse_after_update_pid(&s(&["--tras-actualizar", "0"])),
+            None
+        );
+        assert_eq!(
+            parse_after_update_pid(&s(&["--tras-actualizar", "abc"])),
+            None
+        );
+        assert_eq!(parse_after_update_pid(&s(&["--tras-actualizar"])), None);
+        assert_eq!(parse_after_update_pid(&s(&["--channel", "ibai"])), None);
     }
 }
