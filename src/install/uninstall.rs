@@ -121,8 +121,10 @@ pub fn cleanup_command(count: usize) -> String {
         .collect();
     let mut after: Vec<String> = (2..=count).map(rd).collect();
     after.push(format!("{all_gone}exit 0"));
+    // El `if` va entre paréntesis: sin ellos, `& ping` sería parte del `if` y, mientras Purpura
+    // sigue abierta, los intentos se agotarían en milisegundos sin esperar a que se cierre.
     format!(
-        "for /l %i in (1,1,{CLEANUP_TRIES}) do @({} & if not exist {} ({}) & ping -n 2 127.0.0.1 >nul)",
+        "for /l %i in (1,1,{CLEANUP_TRIES}) do @({} & (if not exist {} ({})) & ping -n 2 127.0.0.1 >nul)",
         rd(1),
         var(1),
         after.join(" & ")

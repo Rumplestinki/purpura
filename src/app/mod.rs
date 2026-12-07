@@ -784,6 +784,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        log::info!("cerrando Purpura");
         let ctx = self.bridge.ctx.clone();
         self.flush_settings_list_drafts(&ctx);
         self.save_positions_on_exit();

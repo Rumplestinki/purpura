@@ -302,8 +302,9 @@ impl App {
         let Some(dirs) = self.install.cleanup_on_exit.take() else {
             return;
         };
-        if let Err(err) = install::uninstall::spawn_cleanup(&dirs) {
-            log::error!("desinstalar: {err:#}");
+        match install::uninstall::spawn_cleanup(&dirs) {
+            Ok(child) => log::info!("desinstalar: limpieza en marcha (pid {})", child.id()),
+            Err(err) => log::error!("desinstalar: {err:#}"),
         }
     }
 }
