@@ -1,6 +1,7 @@
 ﻿# Instala Purpura para el usuario actual (sin permisos de administrador).
 #   powershell -ExecutionPolicy Bypass -File .\instalar.ps1 [-Escritorio] [-Abrir] [-Desinstalar]
-# Desde el zip de la versión publicada basta con abrir «Instalar.cmd».
+# Para quien compila desde el código («Instalar.cmd» lo abre). La versión publicada es un solo
+# exe que se ofrece a instalarse al abrirlo.
 param(
     [switch]$Escritorio,
     [switch]$Abrir,
@@ -20,7 +21,7 @@ if ($Desinstalar) {
     exit 0
 }
 
-# En el zip descargado el exe va junto a este script; en el código fuente, en target\release.
+# Un Purpura.exe junto a este script si lo hay; si no, el de target\release.
 $src = Join-Path $PSScriptRoot 'Purpura.exe'
 if (-not (Test-Path $src)) { $src = Join-Path $PSScriptRoot 'target\release\purpura.exe' }
 if (-not (Test-Path $src)) {

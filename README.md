@@ -25,14 +25,27 @@ el «conjunto de trabajo» de la interfaz muestre ~50 MB más de páginas compar
 
 ## Descargar y usar
 
-1. En **Releases** (a la derecha de la página del repositorio) descarga
-   `Purpura-<versión>-windows-x64.zip` y descomprímelo.
-2. Abre **`Instalar.cmd`**. Copia Purpura a tu usuario (sin permisos de administrador), crea
-   los accesos del menú Inicio y del escritorio y, si faltan mpv o Streamlink, ofrece
-   instalarlos con winget. Al terminar abre Purpura. Si Windows avisa al abrirlo (el
-   programa no está firmado), pulsa «Más información» → «Ejecutar de todas formas».
-3. Para actualizar, usa la tarjeta **Acerca de Purpura** en Ajustes o repite el paso anterior
-   con el zip nuevo (tus ajustes y tu sesión se conservan).
+1. Descarga **`Purpura-<versión>-windows-x64.exe`** de la
+   [última versión](https://github.com/Rumplestinki/purpura/releases/latest). Es un solo
+   archivo: no hay nada que descomprimir.
+2. Ábrelo. Como el programa no está firmado, Windows puede avisar:
+   - SmartScreen («Windows protegió su PC»): pulsa **«Más información» → «Ejecutar de todas
+     formas»**.
+   - Si el navegador lo marca como poco habitual, elige **«Conservar»** en la lista de
+     descargas.
+
+   Puedes comprobar el archivo con `SHA256SUMS.txt`, publicado junto al exe:
+   `Get-FileHash .\Purpura-<versión>-windows-x64.exe` debe dar el mismo hash.
+3. Purpura pregunta si quieres **instalarla en este equipo** (se copia a
+   `%LOCALAPPDATA%\Programs\Purpura` sin permisos de administrador, aparece en el menú Inicio
+   y, si quieres, en el escritorio) o **usarla sin instalar** desde el propio archivo. Sólo la
+   copia instalada se actualiza sola.
+4. Si faltan Streamlink o mpv, una tarjeta ofrece instalarlos con winget, indicar su ruta o
+   abrir su página de descarga. Streamlink se instala para tu usuario; mpv sólo tiene
+   instalador para todo el equipo, así que Windows pedirá permiso.
+5. Para actualizar, usa **Ajustes → Acerca de Purpura** (tus ajustes y tu sesión se conservan).
+   Para desinstalar, **Ajustes → Instalación → Desinstalar Purpura…**; los clips de
+   `Vídeos\Purpura` no se borran.
 
 ## Actualizaciones
 
@@ -60,6 +73,9 @@ winget install shinchiro.mpv
 Para compilar: Rust estable (edición 2024) con el toolchain MSVC.
 
 ## Instalar desde el código
+
+Al compilar tú mismo, `target\release\purpura.exe` no ofrece instalarse (es una compilación
+de desarrollo); usa el script:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\instalar.ps1            # menú Inicio
