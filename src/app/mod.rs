@@ -8,6 +8,7 @@ mod chat_pause;
 mod chat_store;
 mod chat_view;
 mod controls;
+mod controls_overflow;
 mod emote_picker;
 mod events;
 mod feeds;

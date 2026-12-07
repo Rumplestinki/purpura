@@ -5,6 +5,8 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::controls_overflow::{self, OverflowPick, OverflowState};
+use super::layout::{Control, Controls};
 use super::player_actions::{CACHE_START_MARGIN_SECS, GO_LIVE_MARGIN_SECS};
 use super::quality_menu::{self, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
@@ -208,11 +210,43 @@ struct Bar {
     listen_button: bool,
 }
 
+impl Bar {
+    /// Controles que existen ahora (en la barra o en «⋯»). Sin vídeo (desconectado, error)
+    /// sólo quedan los de distribución.
+    fn present(&self) -> Controls {
+        let on = self.active;
+        Controls::default()
+            .with(Control::Theater, self.theater_button)
+            .with(Control::Chat, self.chat_button)
+            .with(Control::Listen, self.listen_button)
+            .with(Control::Pip, true)
+            .with(Control::Speed, on && self.speed.is_some())
+            .with(Control::Clip, on && self.live)
+            .with(Control::Volume, on)
+            .with(Control::Skip, on)
+    }
+
+    fn shows(&self, c: Control) -> bool {
+        self.set.bar.has(c)
+    }
+
+    fn overflow_state(&self) -> OverflowState {
+        OverflowState {
+            theater_on: self.theater_on,
+            chat_shown: self.chat_shown,
+            chat_fits: self.chat_fits,
+            listening: self.listening,
+            speed: self.speed,
+            volume: self.props.volume,
+        }
+    }
+}
+
 impl App {
     fn build_bar(&self, ui: &egui::Ui, idx: usize) -> Option<Bar> {
         let t = self.tiles.get(idx)?;
         let listening = t.quality == modes::AUDIO_ONLY;
-        Some(Bar {
+        let mut bar = Bar {
             idx,
             active: matches!(t.status, TileStatus::Playing | TileStatus::Starting),
             props: t.props(),
@@ -222,7 +256,7 @@ impl App {
             quality: t.quality.clone(),
             manual: t.manual_quality.is_some(),
             listening,
-            set: layout::ControlSet::for_width(ui.available_width()),
+            set: layout::ControlSet::for_width(0.0, Controls::default(), false),
             // En pantalla completa no hay chat ni modo cine que cambiar.
             chat_button: !self.fullscreen && self.focused_chat_login().is_some(),
             chat_shown: !self.cfg.chat_hidden,
@@ -232,7 +266,9 @@ impl App {
             theater_button: !self.fullscreen && self.page == Page::Watch,
             theater_on: self.theater_active(),
             listen_button: self.can_listen(idx),
-        })
+        };
+        bar.set = layout::ControlSet::for_width(ui.available_width(), bar.present(), bar.active);
+        Some(bar)
     }
 
     pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
@@ -347,7 +383,7 @@ fn draw_volume_controls(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
             a.player_key(Some(idx), "m", &a.bridge.ctx.clone())
         }));
     }
-    if bar.set.volume_slider {
+    if bar.shows(Control::Volume) {
         let mut vol = p.volume;
         let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, layout::VOLUME_W)
             .on_hover_text(format!("Volumen {vol:.0} %"));
@@ -403,7 +439,7 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred
             a.player_key(Some(idx), "space", &a.bridge.ctx.clone())
         }));
     }
-    if bar.set.skip {
+    if bar.shows(Control::Skip) {
         for (label, secs, hint) in [("⏪", -10.0, "-10 s (←)"), ("⏩", 10.0, "+10 s (→)")] {
             if ui
                 .add(widgets::ghost_button(label, 14.0))
@@ -427,8 +463,9 @@ fn toggle_icon(ui: &mut egui::Ui, icon: &str, size: f32, on: bool, tip: &str) ->
     ui.add(b).on_hover_text(tip).clicked()
 }
 
+/// Modos de vista, de derecha a izquierda: pantalla completa, «⋯» (si algo no cabe), cine,
+/// chat, sólo audio y ventana flotante.
 fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
-    let idx = bar.idx;
     if ui
         .add(widgets::ghost_button("⛶", 15.0))
         .on_hover_text("Pantalla completa (F)")
@@ -436,45 +473,77 @@ fn view_mode_buttons(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     {
         act.push(Box::new(|a| a.toggle_fullscreen(&a.bridge.ctx.clone())));
     }
-    if bar.theater_button {
-        let tip = if bar.theater_on {
-            "Salir del modo cine (T o Esc)"
-        } else {
-            "Modo cine: sólo vídeo y chat (T)"
-        };
-        if toggle_icon(ui, "▭", 16.0, bar.theater_on, tip) {
-            act.push(Box::new(|a| a.toggle_theater()));
+    if bar.set.more()
+        && let Some(pick) =
+            controls_overflow::draw(ui, bar.idx, bar.set.overflow, &bar.overflow_state())
+    {
+        act.push(overflow_action(bar.idx, pick));
+    }
+    for c in [Control::Theater, Control::Chat, Control::Listen] {
+        if bar.shows(c) && mode_toggle(ui, bar, c) {
+            act.push(control_action(bar.idx, c));
         }
     }
-    if bar.chat_button {
-        let tip = if !bar.chat_fits {
-            "La ventana es demasiado pequeña para el chat"
-        } else if bar.chat_shown {
-            "Ocultar chat (H)"
-        } else {
-            "Mostrar chat (H)"
-        };
-        if toggle_icon(ui, "💬", 14.0, bar.chat_shown && bar.chat_fits, tip) {
-            act.push(Box::new(|a| a.toggle_chat()));
-        }
-    }
-    if bar.listen_button {
-        let tip = if bar.listening {
-            "Volver al vídeo (A)"
-        } else {
-            "Sólo audio: escuchar con el chat, gasta menos datos y CPU (A)"
-        };
-        if toggle_icon(ui, "🎧", 14.0, bar.listening, tip) {
-            act.push(Box::new(move |a| a.toggle_listen(idx)));
-        }
-    }
-    if bar.set.pip
+    if bar.shows(Control::Pip)
         && ui
             .add(widgets::ghost_button("⧉", 15.0))
             .on_hover_text("Ventana flotante siempre visible (P)")
             .clicked()
     {
-        act.push(Box::new(|a| a.toggle_pip(&a.bridge.ctx.clone())));
+        act.push(control_action(bar.idx, Control::Pip));
+    }
+}
+
+/// Botón de modo cine, chat o sólo audio, marcado mientras está activo; devuelve si se pulsó.
+fn mode_toggle(ui: &mut egui::Ui, bar: &Bar, c: Control) -> bool {
+    let (icon, size, on, tip) = match c {
+        Control::Theater if bar.theater_on => ("▭", 16.0, true, "Salir del modo cine (T o Esc)"),
+        Control::Theater => ("▭", 16.0, false, "Modo cine: sólo vídeo y chat (T)"),
+        Control::Chat if !bar.chat_fits => (
+            "💬",
+            14.0,
+            false,
+            "La ventana es demasiado pequeña para el chat",
+        ),
+        Control::Chat => ("💬", 14.0, bar.chat_shown, chat_tip(bar.chat_shown)),
+        _ if bar.listening => ("🎧", 14.0, true, "Volver al vídeo (A)"),
+        _ => (
+            "🎧",
+            14.0,
+            false,
+            "Sólo audio: escuchar con el chat, gasta menos datos y CPU (A)",
+        ),
+    };
+    toggle_icon(ui, icon, size, on, tip)
+}
+
+fn chat_tip(shown: bool) -> &'static str {
+    if shown {
+        "Ocultar chat (H)"
+    } else {
+        "Mostrar chat (H)"
+    }
+}
+
+/// Lo que hace pulsar un control que se pulsa (en la barra o en «⋯»).
+fn control_action(idx: usize, c: Control) -> Deferred {
+    match c {
+        Control::Theater => Box::new(|a| a.toggle_theater()),
+        Control::Chat => Box::new(|a| a.toggle_chat()),
+        Control::Listen => Box::new(move |a| a.toggle_listen(idx)),
+        Control::Pip => Box::new(|a| a.toggle_pip(&a.bridge.ctx.clone())),
+        Control::Clip => Box::new(move |a| a.save_clip(idx, None)),
+        Control::Speed | Control::Volume | Control::Skip => Box::new(|_| {}),
+    }
+}
+
+/// Lo elegido en el menú «⋯», como acción diferida.
+fn overflow_action(idx: usize, pick: OverflowPick) -> Deferred {
+    match pick {
+        OverflowPick::Press(c) => control_action(idx, c),
+        OverflowPick::Skip(secs) => Box::new(move |a| a.seek_relative(idx, secs)),
+        OverflowPick::Volume(vol) => Box::new(move |a| a.set_volume(idx, vol)),
+        OverflowPick::Speed(speed) => Box::new(move |a| a.set_speed(idx, speed)),
     }
 }
 
@@ -509,16 +578,15 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Ve
         return;
     }
     group_separator(ui);
-    if bar.set.clip
-        && bar.live
+    if bar.shows(Control::Clip)
         && ui
             .add(widgets::ghost_button("🎬", 14.0))
             .on_hover_text("Guardar clip local (C)")
             .clicked()
     {
-        act.push(Box::new(move |a| a.save_clip(idx, None)));
+        act.push(control_action(idx, Control::Clip));
     }
-    if let Some(speed) = bar.speed {
+    if let Some(speed) = bar.speed.filter(|_| bar.shows(Control::Speed)) {
         let b = widgets::ghost_button(speed_label(speed), 13.0).selected(speed != 1.0);
         let resp = ui
             .add(b)
