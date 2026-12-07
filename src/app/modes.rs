@@ -84,7 +84,11 @@ impl App {
     pub(super) fn toggle_listen(&mut self, idx: usize) {
         let Some(t) = self.tiles.get(idx) else { return };
         let snap = super::player_swap::TileSwapSnapshot::of(t);
-        if t.quality == AUDIO_ONLY {
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        if playing == AUDIO_ONLY {
             let back = t
                 .listen_prev
                 .clone()
@@ -97,8 +101,7 @@ impl App {
             self.tiles[idx].battery_prev = None;
             self.restart_with_quality_snapshot(idx, &back, snap, Some(None));
         } else if self.can_listen(idx) {
-            let prev = t.quality.clone();
-            self.tiles[idx].listen_prev = Some(prev);
+            self.tiles[idx].listen_prev = Some(playing);
             self.tiles[idx].battery_prev = None;
             self.restart_with_quality_snapshot(idx, AUDIO_ONLY, snap, Some(None));
         } else {

@@ -37,6 +37,7 @@ mod settings_lists;
 mod shell;
 mod sidebar;
 mod style;
+mod swap_queue;
 mod tile;
 mod tray;
 mod updates;

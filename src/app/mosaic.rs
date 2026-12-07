@@ -460,10 +460,14 @@ impl App {
         let Some(source @ Source::Live { .. }) = t.source.clone() else {
             return false;
         };
-        let current = t.battery_prev.clone().unwrap_or_else(|| t.quality.clone());
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        let current = t.battery_prev.clone().unwrap_or_else(|| playing.clone());
         let single_view = self.tiles.len() <= 1 || self.solo_idx() == Some(idx);
         let (want, px_w) = if single_view {
-            if current == modes::AUDIO_ONLY || t.quality == modes::AUDIO_ONLY {
+            if current == modes::AUDIO_ONLY || playing == modes::AUDIO_ONLY {
                 return false;
             }
             let target = t
@@ -490,7 +494,7 @@ impl App {
             (want, Some(px_w))
         };
         let effective = self.effective_quality_for_battery(&want);
-        if effective == t.quality {
+        if effective == playing {
             if let Some(t_mut) = self.tiles.get_mut(idx) {
                 t_mut.battery_prev = (effective != want).then_some(want);
             }
@@ -499,15 +503,9 @@ impl App {
         let login = t.label();
         let keep_probe = !t.qualities.is_empty();
         if let Some(px_w) = px_w {
-            log::info!(
-                "calidad por tamaño para {login} ({px_w} px): {} -> {want}",
-                t.quality
-            );
+            log::info!("calidad por tamaño para {login} ({px_w} px): {playing} -> {want}");
         } else {
-            log::info!(
-                "calidad para {login} (directo único): {} -> {want}",
-                t.quality
-            );
+            log::info!("calidad para {login} (directo único): {playing} -> {want}");
         }
         self.apply_quality_change(super::player_swap::QualityChangeArgs {
             idx,
@@ -521,19 +519,25 @@ impl App {
         true
     }
 
-    /// Fija una calidad manual concreta en el recuadro `idx` y la aplica respetando batería.
+    /// Fija una calidad manual concreta en el recuadro `idx`. Si con batería ya suena el tope,
+    /// la deja anotada para cuando se enchufe; si no, se aplica tal cual.
     pub(super) fn set_manual_quality(&mut self, idx: usize, quality: &str) {
         let effective = self.effective_quality_for_battery(quality);
-        let Some(t) = self.tiles.get_mut(idx) else {
+        let Some(t) = self.tiles.get(idx) else {
             return;
         };
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        let t = &mut self.tiles[idx];
         let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = Some(quality.to_string());
-        let current = t.battery_prev.as_deref().unwrap_or(&t.quality);
+        let current = t.battery_prev.as_deref().unwrap_or(&playing);
         if current == quality {
             return;
         }
-        if effective == t.quality {
+        if effective == playing {
             t.battery_prev = (effective != quality).then(|| quality.to_string());
             return;
         }
@@ -572,8 +576,10 @@ impl App {
             self.start_capped_inner(idx, source, target, start, false);
             return;
         }
-        let was_audio_only = t.quality == modes::AUDIO_ONLY;
-        let login = t.label();
+        let (tile_id, sounding) = (t.id, t.quality.clone());
+        let was_audio_only =
+            self.pending_swap_quality(tile_id).unwrap_or(sounding) == modes::AUDIO_ONLY;
+        let login = self.tiles[idx].label();
         log::info!("calidad automática restaurada para {login}");
         if was_audio_only {
             let target = self.role_quality_of(idx);
