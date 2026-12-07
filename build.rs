@@ -1,9 +1,13 @@
 //! Pone el icono de Purpura en el .exe (Explorador, accesos directos, barra de tareas). Se
 //! dibuja con el mismo código que el de la ventana (`src/icon_art.rs`) y se escribe como
 //! recurso de Windows (.res), que el enlazador de MSVC acepta tal cual: no hace falta rc.exe.
+//! El mismo .res lleva la versión (`src/version_res.rs`), que Purpura lee para comparar su
+//! versión con la de una copia ya instalada.
 
 #[path = "src/icon_art.rs"]
 mod icon_art;
+#[path = "src/version_res.rs"]
+mod version_res;
 
 use std::path::PathBuf;
 
@@ -11,15 +15,21 @@ use std::path::PathBuf;
 const SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_VERSION: u16 = 16;
 /// Inglés (EE. UU.), el idioma que pone rc.exe por defecto.
 const LANG: u16 = 0x0409;
 /// MOVEABLE | DISCARDABLE (iconos) y además PURE (grupo), como rc.exe.
 const ICON_FLAGS: u16 = 0x1010;
 const GROUP_FLAGS: u16 = 0x1030;
+/// MOVEABLE | PURE, como pone rc.exe al recurso de versión.
+const VERSION_FLAGS: u16 = 0x0030;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon_art.rs");
+    println!("cargo:rerun-if-changed=src/version_res.rs");
+    // La versión sale de Cargo.toml: al subirla hay que volver a escribir el recurso.
+    println!("cargo:rerun-if-changed=Cargo.toml");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if os != "windows" || env != "msvc" {
@@ -51,7 +61,30 @@ fn icon_resources() -> Vec<u8> {
         push_resource(&mut res, RT_ICON, id, ICON_FLAGS, LANG, &image);
     }
     push_resource(&mut res, RT_GROUP_ICON, 1, GROUP_FLAGS, LANG, &group);
+    push_resource(
+        &mut res,
+        RT_VERSION,
+        1,
+        VERSION_FLAGS,
+        LANG,
+        &version_resource(),
+    );
     res
+}
+
+/// `VS_VERSIONINFO` con la versión de `Cargo.toml`.
+fn version_resource() -> Vec<u8> {
+    let part = |name: &str| -> u16 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .expect("cargo define la versión del paquete")
+    };
+    version_res::version_info(
+        part("CARGO_PKG_VERSION_MAJOR"),
+        part("CARGO_PKG_VERSION_MINOR"),
+        part("CARGO_PKG_VERSION_PATCH"),
+    )
 }
 
 /// Una entrada del .res: cabecera de 32 bytes (tipo y nombre numéricos) y los datos,

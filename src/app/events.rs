@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::install_ui::InstallEvent;
 use super::updates::UpdateEvent;
 use super::{
     App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, PlayerEv, feeds, open_channel, session,
@@ -159,6 +160,8 @@ pub enum Event {
     },
     /// Estado y progreso de la comprobación o descarga de actualizaciones.
     Update(UpdateEvent),
+    /// Instalar Purpura, instalar Streamlink y mpv con winget y desinstalar.
+    Install(InstallEvent),
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -295,6 +298,7 @@ impl App {
                 self.handle_player_swap_timeout(tile, swap_id);
             }
             Event::Update(ev) => self.handle_update_event(ev),
+            Event::Install(ev) => self.handle_install_event(ev),
         }
     }
 

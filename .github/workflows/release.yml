@@ -85,7 +85,7 @@ jobs:
             exit $LASTEXITCODE
           }
 
-      - name: Empaquetar artefactos y generar SHA256SUMS.txt
+      - name: Preparar el exe y generar SHA256SUMS.txt
         id: empaquetar
         shell: pwsh
         env:
@@ -93,48 +93,24 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_VERSION
-          $zipName = "Purpura-$version-windows-x64.zip"
           $exeName = "Purpura-$version-windows-x64.exe"
           $sumsName = 'SHA256SUMS.txt'
-          $staging = Join-Path $env:RUNNER_TEMP "purpura-staging-$version"
 
-          if (Test-Path $staging) {
-            Remove-Item -Path $staging -Recurse -Force
-          }
-          New-Item -ItemType Directory -Path $staging -Force | Out-Null
-
-          Copy-Item -Path 'target\release\purpura.exe' -Destination (Join-Path $staging 'Purpura.exe') -Force
           Copy-Item -Path 'target\release\purpura.exe' -Destination $exeName -Force
-          Copy-Item -Path 'Instalar.cmd' -Destination (Join-Path $staging 'Instalar.cmd') -Force
-          Copy-Item -Path 'instalar.ps1' -Destination (Join-Path $staging 'instalar.ps1') -Force
-          Copy-Item -Path 'README.md' -Destination (Join-Path $staging 'README.md') -Force
 
-          if (Test-Path $zipName) {
-            Remove-Item -Path $zipName -Force
-          }
-          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zipName -Force
-
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipName).Path)
-          try {
-            $entries = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object -CaseSensitive)
-          } finally {
-            $archive.Dispose()
-          }
-
-          $expected = @('Instalar.cmd', 'Purpura.exe', 'README.md', 'instalar.ps1') | Sort-Object -CaseSensitive
-          if (($entries -join ',') -cne ($expected -join ',')) {
-            Write-Host "::error::Contenido inesperado en $zipName. Esperado: $($expected -join ', '). Obtenido: $($entries -join ', ')."
+          # El exe se instala solo: comprobar que lleva su versión, que es lo que compara al
+          # decidir si sustituye a una copia ya instalada.
+          $fileVersion = (Get-Item $exeName).VersionInfo.ProductVersion
+          if ($fileVersion -ne $version) {
+            Write-Host "::error::$exeName lleva la versión '$fileVersion' y se esperaba '$version'."
             exit 1
           }
 
-          $zipHash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -Path $exeName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsContent = "$zipHash  $zipName`n$exeHash  $exeName`n"
+          $sumsContent = "$exeHash  $exeName`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) $sumsName), $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
-          Write-Host "Artefactos generados y verificados: $zipName, $exeName, $sumsName"
-          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Artefactos generados y verificados: $exeName, $sumsName"
           "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "sums_name=$sumsName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -143,12 +119,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.event.release.tag_name }}
-          ZIP_FILE: ${{ steps.empaquetar.outputs.zip_name }}
           EXE_FILE: ${{ steps.empaquetar.outputs.exe_name }}
           SUMS_FILE: ${{ steps.empaquetar.outputs.sums_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release upload "$env:TAG_NAME" "$env:ZIP_FILE" "$env:EXE_FILE" "$env:SUMS_FILE" --clobber
+          gh release upload "$env:TAG_NAME" "$env:EXE_FILE" "$env:SUMS_FILE" --clobber
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }

@@ -70,6 +70,7 @@ impl App {
             .show(ui, |ui| {
                 widgets::section_title(ui, "Ajustes");
                 self.settings_about(ui);
+                self.settings_install(ui);
                 self.settings_account(ui);
                 self.settings_playback(ui);
                 self.settings_chat(ui);

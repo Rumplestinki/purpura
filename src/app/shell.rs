@@ -124,6 +124,9 @@ fn merge_notice_repaint(a: NoticeRepaint, b: NoticeRepaint) -> NoticeRepaint {
 
 impl App {
     pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
+        if self.draw_first_run(ui) {
+            return;
+        }
         if self.pip.is_some() {
             self.draw_pip(ui);
             return;
@@ -194,6 +197,7 @@ impl App {
                 ui.multiply_opacity(opacity);
             }
         }
+        self.draw_deps_card(ui);
         match self.page.clone() {
             Page::Following => self.page_following(ui),
             Page::Explore => self.page_explore(ui),
