@@ -261,6 +261,11 @@ impl App {
     /// Desinstalación confirmada: quita accesos e identidad ya, deja preparada la limpieza de
     /// carpetas para cuando Purpura se cierre y, si se borran los datos, revoca antes el token.
     pub(super) fn confirm_uninstall(&mut self, delete_data: bool) {
+        if delete_data && !self.session_checked {
+            // Sin saber aún si hay sesión no se puede revocar su token antes de borrarla.
+            log::warn!("desinstalar: la sesión aún se está comprobando; no se desinstala");
+            return;
+        }
         let dirs = match install::uninstall::planned_dirs(delete_data) {
             Ok(dirs) => dirs,
             Err(err) => {
