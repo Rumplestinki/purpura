@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::player_swap::{MpvRoute, QualityChangeArgs, TileSwapSnapshot};
 use super::tile::{
     MAX_TILES, Meta, PlayerEv, Props, Source, Tile, TileStatus, apply_prop, parse_channel,
     tile_uses_disk_cache,
@@ -34,6 +35,7 @@ impl App {
     fn build_mpv_options(
         &self,
         host: RawHwnd,
+        volume: f64,
         muted: bool,
         slot: usize,
         disk_cache: bool,
@@ -53,7 +55,7 @@ impl App {
         Ok(MpvOptions {
             exe,
             wid: Some(host),
-            volume: self.cfg.volume,
+            volume,
             muted,
             hwdec: self.cfg.hwdec,
             rewind_minutes: self.cfg.rewind_minutes,
@@ -67,40 +69,77 @@ impl App {
         })
     }
 
-    fn spawn_mpv(
+    pub(super) fn spawn_mpv_routed(
         &self,
-        host: RawHwnd,
-        id: u64,
+        cfg: MpvSpawnCfg,
         props: Arc<Mutex<Props>>,
-        muted: bool,
-        slot: usize,
-        disk_cache: bool,
+        route: Arc<Mutex<MpvRoute>>,
     ) -> Result<Mpv, String> {
-        let opts = self.build_mpv_options(host, muted, slot, disk_cache)?;
-        let video_enabled = self
-            .power
-            .tile_should_enable_video(self.cfg.audio_only_when_minimized, id);
+        let opts =
+            self.build_mpv_options(cfg.host, cfg.volume, cfg.muted, cfg.slot, cfg.disk_cache)?;
         if let Ok(mut p) = props.lock() {
-            p.vid_on = video_enabled;
+            p.vid_on = cfg.video_enabled;
         }
         let bridge = self.bridge.clone();
         let repaint = self.bridge.clone();
-        Mpv::spawn_with_video(&self.bridge.rt, &opts, video_enabled, move |ev| match ev {
-            MpvEvent::Prop(name, v) => {
-                let important = props
-                    .lock()
-                    .map(|mut p| apply_prop(&mut p, &name, &v))
-                    .unwrap_or(false);
-                if important {
-                    repaint.ctx.request_repaint();
-                }
+        Mpv::spawn_with_video(&self.bridge.rt, &opts, cfg.video_enabled, move |ev| {
+            let cur_route = *route.lock().unwrap_or_else(|e| e.into_inner());
+            match cur_route {
+                MpvRoute::Tile { tile_id, mpv_gen } => match ev {
+                    MpvEvent::Prop(name, v) => {
+                        let important = props
+                            .lock()
+                            .map(|mut p| apply_prop(&mut p, &name, &v))
+                            .unwrap_or(false);
+                        if important {
+                            repaint.ctx.request_repaint();
+                        }
+                    }
+                    other => bridge.send(Event::Player {
+                        tile: tile_id,
+                        ev: PlayerEv::Mpv { mpv_gen, ev: other },
+                    }),
+                },
+                MpvRoute::Swap { tile_id, swap_id } => match ev {
+                    MpvEvent::Prop(name, v) => {
+                        let _ = props.lock().map(|mut p| apply_prop(&mut p, &name, &v));
+                        if name == "video-params" {
+                            bridge.send(Event::PlayerSwap {
+                                tile: tile_id,
+                                swap_id,
+                                ev: PlayerEv::Mpv {
+                                    mpv_gen: 0,
+                                    ev: MpvEvent::Prop(name, v),
+                                },
+                            });
+                        }
+                    }
+                    other => bridge.send(Event::PlayerSwap {
+                        tile: tile_id,
+                        swap_id,
+                        ev: PlayerEv::Mpv {
+                            mpv_gen: 0,
+                            ev: other,
+                        },
+                    }),
+                },
             }
-            other => bridge.send(Event::Player {
-                tile: id,
-                ev: PlayerEv::Mpv(other),
-            }),
         })
         .map_err(|e| format!("{e:#}"))
+    }
+
+    fn spawn_mpv(
+        &self,
+        id: u64,
+        mpv_gen: u64,
+        cfg: MpvSpawnCfg,
+        props: Arc<Mutex<Props>>,
+    ) -> Result<Mpv, String> {
+        let route = Arc::new(Mutex::new(MpvRoute::Tile {
+            tile_id: id,
+            mpv_gen,
+        }));
+        self.spawn_mpv_routed(cfg, props, route)
     }
 
     fn create_tile(&mut self, muted: bool, disk_cache: bool) -> Result<usize, String> {
@@ -122,7 +161,18 @@ impl App {
             vid_on: true,
             ..Default::default()
         }));
-        let mpv = match self.spawn_mpv(host, id, props.clone(), muted, slot, disk_cache) {
+        let video_enabled = self
+            .power
+            .tile_should_enable_video(self.cfg.audio_only_when_minimized, id);
+        let mpv_cfg = MpvSpawnCfg {
+            host,
+            volume: self.cfg.volume,
+            muted,
+            slot,
+            disk_cache,
+            video_enabled,
+        };
+        let mpv = match self.spawn_mpv(id, 0, mpv_cfg, props.clone()) {
             Ok(m) => m,
             Err(e) => {
                 win::destroy(host);
@@ -164,6 +214,8 @@ impl App {
         let Some(idx) = self.target_tile(tile) else {
             return;
         };
+        let tile_id = self.tiles[idx].id;
+        self.cancel_tile_swap(tile_id);
         let same_channel = self.tiles[idx].live_login() == Some(login.as_str());
         if !same_channel {
             if let Some(old_login) = self.tiles[idx].live_login().map(str::to_string) {
@@ -178,10 +230,13 @@ impl App {
         self.mark_dirty();
         self.ensure_chat(&login);
         let quality = self.role_quality_of(idx);
-        if let Some(v) = self.cfg.channel_volumes.get(&login).copied()
-            && let Some(m) = self.tiles[idx].mpv()
-        {
-            m.set("volume", v);
+        if let Some(v) = self.cfg.channel_volumes.get(&login).copied() {
+            if let Some(m) = self.tiles[idx].mpv() {
+                m.set("volume", v);
+            }
+            if let Ok(mut p) = self.tiles[idx].props.lock() {
+                p.volume = v;
+            }
         }
         if self.tiles[idx].chat_login() != Some(login.as_str()) {
             self.clear_all_chat_pauses();
@@ -190,6 +245,106 @@ impl App {
         self.prune_chats();
         if self.page != Page::Watch {
             self.navigate(Page::Watch);
+        }
+    }
+
+    /// Abre una lista de canales (`--channel a,b`) difiriendo el arranque de Streamlink hasta que
+    /// `draw_tiles` conozca el tamaño real de cada recuadro, evitando recargas tras el primer fotograma.
+    pub(super) fn open_pending_channels_batch(&mut self, list: &str) {
+        let mut logins = Vec::new();
+        for raw in list.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let Some(login) = parse_channel(raw) else {
+                self.notice(invalid_channel_notice(raw));
+                continue;
+            };
+            if self
+                .tiles
+                .iter()
+                .any(|t| t.live_login() == Some(login.as_str()))
+                || logins.contains(&login)
+            {
+                continue;
+            }
+            logins.push(login);
+        }
+        if logins.is_empty() {
+            return;
+        }
+        if self.hidden || (logins.len() == 1 && self.tiles.is_empty()) {
+            for (i, login) in logins.into_iter().enumerate() {
+                if i == 0 && self.tiles.is_empty() {
+                    self.open_live(None, &login);
+                } else {
+                    self.add_to_mosaic(&login);
+                }
+            }
+            return;
+        }
+        if !self.tiles.is_empty() {
+            self.solo = None;
+        }
+        let mut prepared = 0usize;
+        for login in logins {
+            let idx = if self.tiles.is_empty() {
+                let Some(i) = self.target_tile(None) else {
+                    break;
+                };
+                i
+            } else {
+                let next_idx = self.tiles.len();
+                let disk_cache = tile_uses_disk_cache(next_idx, self.focused, next_idx + 1);
+                match self.create_tile(true, disk_cache) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        self.notice(e);
+                        break;
+                    }
+                }
+            };
+            self.cfg.remember_channel(&login);
+            self.ensure_chat(&login);
+            if let Some(v) = self.cfg.channel_volumes.get(&login).copied() {
+                if let Some(m) = self.tiles[idx].mpv() {
+                    m.set("volume", v);
+                }
+                if let Ok(mut p) = self.tiles[idx].props.lock() {
+                    p.volume = v;
+                }
+            }
+            let t = &mut self.tiles[idx];
+            t.source = Some(Source::Live { login });
+            t.status = TileStatus::Starting;
+            t.qualities.clear();
+            t.manual_quality = None;
+            t.meta = Meta::default();
+            t.pending_start = true;
+            prepared += 1;
+        }
+        if prepared > 0 {
+            self.mark_dirty();
+            self.clear_all_chat_pauses();
+            self.prune_chats();
+            if self.page != Page::Watch {
+                self.navigate(Page::Watch);
+            }
+            self.bridge.ctx.request_repaint();
+        }
+    }
+
+    /// Arranca los directos cuya carga se difirió hasta conocer su área real en `draw_tiles`.
+    pub(super) fn flush_pending_starts(&mut self) {
+        for idx in 0..self.tiles.len() {
+            if !self.tiles[idx].pending_start {
+                continue;
+            }
+            self.tiles[idx].pending_start = false;
+            let Some(source) = self.tiles[idx].source.clone() else {
+                continue;
+            };
+            let q = self.role_quality_of(idx);
+            let effective = self.effective_quality_for_battery(&q);
+            self.tiles[idx].quality = effective;
+            self.start_capped(idx, source, q, None);
         }
     }
 
@@ -233,6 +388,8 @@ impl App {
         let Some(idx) = self.target_tile(None) else {
             return;
         };
+        let tile_id = self.tiles[idx].id;
+        self.cancel_tile_swap(tile_id);
         let start = self.cfg.vod_positions.get(&v.id).copied();
         crate::history::remember(
             &mut self.cfg.vod_history,
@@ -259,6 +416,8 @@ impl App {
         let Some(idx) = self.target_tile(None) else {
             return;
         };
+        let tile_id = self.tiles[idx].id;
+        self.cancel_tile_swap(tile_id);
         if !streamlink::valid_twitch_url(&c.url) {
             let tile = &mut self.tiles[idx];
             tile.stop_playback();
@@ -338,16 +497,29 @@ impl App {
         if !respawn {
             return true;
         }
+        let next_gen = self.tiles[idx].mpv_gen + 1;
+        self.tiles[idx].mpv_gen = next_gen;
         let t = &self.tiles[idx];
-        let (host, id, props, muted, slot) = (
-            t.host,
-            t.id,
-            t.props.clone(),
-            idx != self.focused && !t.extra_audio,
-            t.log_slot,
-        );
+        let p = t.props();
+        let muted = if self.tiles.len() > 1 {
+            idx != self.focused && !t.extra_audio
+        } else {
+            p.mute
+        };
+        let (host, id, props, volume, slot) = (t.host, t.id, t.props.clone(), p.volume, t.log_slot);
         let disk_cache = self.tile_wants_disk_cache(idx);
-        match self.spawn_mpv(host, id, props, muted, slot, disk_cache) {
+        let video_enabled = self
+            .power
+            .tile_should_enable_video(self.cfg.audio_only_when_minimized, id);
+        let mpv_cfg = MpvSpawnCfg {
+            host,
+            volume,
+            muted,
+            slot,
+            disk_cache,
+            video_enabled,
+        };
+        match self.spawn_mpv(id, next_gen, mpv_cfg, props) {
             Ok(m) => {
                 self.tiles[idx].mpv = Some(m);
                 self.tiles[idx].disk_cache = disk_cache;
@@ -370,6 +542,7 @@ impl App {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
+        tile.pending_start = false;
         tile.disk_cache_pending = None;
         if let Some(mut s) = tile.server.take()
             && let Err(e) = s.start_kill()
@@ -418,12 +591,17 @@ impl App {
             light,
             run_probe,
         } = launch;
+        let target = StreamTaskTarget {
+            tile_id,
+            epoch,
+            swap_id: None,
+        };
         match source {
             Source::Live { login } if !light => {
                 log::info!("cargando {login} en calidad {quality} (probe={run_probe})");
                 let url = streamlink::channel_url(&login);
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.spawn_live_server_tasks(sl, tile_id, epoch, url, fallbacks, run_probe);
+                drop(self.spawn_live_server_tasks(sl, target, url, fallbacks, run_probe));
             }
             Source::Live { login } => {
                 let url = streamlink::channel_url(&login);
@@ -442,85 +620,105 @@ impl App {
                     return;
                 }
                 log::info!("cargando {login} en calidad {quality} (modo=ligero)");
-                self.spawn_direct_task(sl, tile_id, epoch, url, fallbacks, None);
+                drop(self.spawn_direct_task(sl, target, url, fallbacks, None));
             }
             Source::Vod { id, .. } => {
                 let url = streamlink::vod_url(&id);
                 let fallbacks = streamlink::quality_fallbacks(&quality);
-                self.spawn_direct_task(sl, tile_id, epoch, url, fallbacks, start);
+                drop(self.spawn_direct_task(sl, target, url, fallbacks, start));
             }
             Source::Clip { url, .. } => {
-                self.spawn_direct_task(sl, tile_id, epoch, url, "best".into(), None);
+                drop(self.spawn_direct_task(sl, target, url, "best".into(), None));
             }
         }
     }
 
-    fn spawn_live_server_tasks(
+    pub(super) fn spawn_live_server_tasks(
         &self,
         sl: PathBuf,
-        tile_id: u64,
-        epoch: u64,
+        target: StreamTaskTarget,
         url: String,
         fallbacks: String,
         run_probe: bool,
-    ) {
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let opts = self.stream_opts();
+        let mut handles = Vec::new();
         if run_probe {
             let (b1, sl2, opts2, url2) =
                 (self.bridge.clone(), sl.clone(), opts.clone(), url.clone());
-            self.bridge.spawn(async move {
+            handles.push(self.bridge.rt.spawn(async move {
                 let result = streamlink::probe(&sl2, &url2, &opts2).await;
-                b1.send(Event::Player {
-                    tile: tile_id,
-                    ev: PlayerEv::Probed { epoch, result },
-                });
-            });
+                send_player_or_swap(
+                    &b1,
+                    target.tile_id,
+                    target.swap_id,
+                    PlayerEv::Probed {
+                        epoch: target.epoch,
+                        result,
+                    },
+                );
+            }));
         }
         let b2 = self.bridge.clone();
-        self.bridge.spawn(async move {
+        handles.push(self.bridge.rt.spawn(async move {
             let result = streamlink::start_live_server(&sl, &url, &fallbacks, &opts)
                 .await
                 .map_err(|e| format!("{e:#}"));
-            b2.send(Event::Player {
-                tile: tile_id,
-                ev: PlayerEv::Server { epoch, result },
-            });
-        });
+            send_player_or_swap(
+                &b2,
+                target.tile_id,
+                target.swap_id,
+                PlayerEv::Server {
+                    epoch: target.epoch,
+                    result,
+                },
+            );
+        }));
+        handles
     }
 
-    fn spawn_direct_task(
+    pub(super) fn spawn_direct_task(
         &self,
         sl: PathBuf,
-        tile_id: u64,
-        epoch: u64,
+        target: StreamTaskTarget,
         url: String,
         quality: String,
         start: Option<f64>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let opts = self.stream_opts();
         let b = self.bridge.clone();
-        self.bridge.spawn(async move {
+        self.bridge.rt.spawn(async move {
             let result = streamlink::probe_direct(&sl, &url, &quality, &opts).await;
-            b.send(Event::Player {
-                tile: tile_id,
-                ev: PlayerEv::Direct {
-                    epoch,
+            send_player_or_swap(
+                &b,
+                target.tile_id,
+                target.swap_id,
+                PlayerEv::Direct {
+                    epoch: target.epoch,
                     result,
                     start,
                 },
-            });
-        });
+            );
+        })
     }
 
     /// Cambio de calidad elegido a mano: se respeta aunque se vaya con batería.
     pub fn set_quality(&mut self, idx: usize, quality: &str) {
-        if let Some(t) = self.tiles.get_mut(idx) {
-            t.battery_prev = None;
-        }
-        self.restart_with_quality(idx, quality);
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
+        let snap = TileSwapSnapshot::of(t);
+        t.battery_prev = None;
+        self.restart_with_quality_snapshot(idx, quality, snap, Some(None));
     }
 
-    pub(super) fn restart_with_quality(&mut self, idx: usize, quality: &str) {
+    pub(super) fn restart_with_quality_snapshot(
+        &mut self,
+        idx: usize,
+        quality: &str,
+        snap: TileSwapSnapshot,
+        battery_prev_override: Option<Option<String>>,
+    ) {
         let Some(t) = self.tiles.get(idx) else { return };
         let Some(source) = t.source.clone() else {
             return;
@@ -530,18 +728,28 @@ impl App {
             _ => None,
         };
         let keep_probe = should_skip_probe(&source, &t.qualities);
-        self.start_source_inner(idx, source, quality.to_string(), start, keep_probe);
+        self.apply_quality_change(QualityChangeArgs {
+            idx,
+            source,
+            quality: quality.to_string(),
+            start,
+            keep_probe,
+            snap,
+            battery_prev_override,
+        });
     }
 
     pub fn retry(&mut self, idx: usize) {
         if let Some(t) = self.tiles.get(idx)
             && let Some(source) = t.source.clone()
         {
+            let tile_id = t.id;
+            let q = t.quality.clone();
+            self.cancel_tile_swap(tile_id);
             if let Source::Live { login } = &source {
                 self.direct_cache
                     .invalidate_url(&streamlink::channel_url(login));
             }
-            let q = t.quality.clone();
             self.start_source(idx, source, q, None);
         }
     }
@@ -562,8 +770,10 @@ impl App {
         if idx >= self.tiles.len() {
             return;
         }
+        let closed_id = self.tiles[idx].id;
+        self.cancel_tile_swap(closed_id);
         self.save_vod_position(idx);
-        if self.solo == Some(self.tiles[idx].id) {
+        if self.solo == Some(closed_id) {
             self.solo = None;
         }
         let closed_login = self.tiles[idx].live_login().map(str::to_string);
@@ -579,6 +789,7 @@ impl App {
             && !last.extra_audio
         {
             last.set_muted(false);
+            self.swaps.set_tile_target_mute(last.id, false);
         }
         if self.tiles.is_empty() {
             self.focused = 0;
@@ -619,8 +830,14 @@ impl App {
         }
         self.focused = idx;
         if self.tiles.len() > 1 {
+            let mut mutes = Vec::with_capacity(self.tiles.len());
             for (i, t) in self.tiles.iter().enumerate() {
-                t.set_muted(i != idx && !t.extra_audio);
+                let muted = i != idx && !t.extra_audio;
+                t.set_muted(muted);
+                mutes.push((t.id, muted));
+            }
+            for (id, muted) in mutes {
+                self.swaps.set_tile_target_mute(id, muted);
             }
         }
         if changed {
@@ -683,6 +900,36 @@ impl App {
             }
         }
         self.focus_tile(0);
+    }
+}
+
+/// Parámetros de lanzamiento de un proceso `mpv` (reproductor o `PendingSwap`).
+pub(super) struct MpvSpawnCfg {
+    pub host: RawHwnd,
+    pub volume: f64,
+    pub muted: bool,
+    pub slot: usize,
+    pub disk_cache: bool,
+    pub video_enabled: bool,
+}
+
+/// Destino de las tareas asíncronas de Streamlink (`Tile` o `PendingSwap`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StreamTaskTarget {
+    pub tile_id: u64,
+    pub epoch: u64,
+    pub swap_id: Option<u64>,
+}
+
+/// Envía un evento al reproductor normal o al `PendingSwap` activo según corresponda.
+fn send_player_or_swap(bridge: &super::Bridge, tile_id: u64, swap_id: Option<u64>, ev: PlayerEv) {
+    match swap_id {
+        Some(swap_id) => bridge.send(Event::PlayerSwap {
+            tile: tile_id,
+            swap_id,
+            ev,
+        }),
+        None => bridge.send(Event::Player { tile: tile_id, ev }),
     }
 }
 

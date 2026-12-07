@@ -379,7 +379,10 @@ impl App {
             return;
         };
         t.extra_audio = !t.extra_audio;
-        t.set_muted(!t.extra_audio);
+        let muted = !t.extra_audio;
+        let tile_id = t.id;
+        t.set_muted(muted);
+        self.swaps.set_tile_target_mute(tile_id, muted);
     }
 
     /// Calidad que corresponde al recuadro `idx` según su selección manual o su ancho físico.
@@ -442,6 +445,18 @@ impl App {
         let Some(t) = self.tiles.get(idx) else {
             return false;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
+        self.requality_for_size_with_snapshot(idx, snap)
+    }
+
+    pub(super) fn requality_for_size_with_snapshot(
+        &mut self,
+        idx: usize,
+        snap: super::player_swap::TileSwapSnapshot,
+    ) -> bool {
+        let Some(t) = self.tiles.get(idx) else {
+            return false;
+        };
         let Some(source @ Source::Live { .. }) = t.source.clone() else {
             return false;
         };
@@ -494,7 +509,15 @@ impl App {
                 t.quality
             );
         }
-        self.start_capped_inner(idx, source, want, None, keep_probe);
+        self.apply_quality_change(super::player_swap::QualityChangeArgs {
+            idx,
+            source,
+            quality: want,
+            start: None,
+            keep_probe,
+            snap,
+            battery_prev_override: None,
+        });
         true
     }
 
@@ -504,6 +527,7 @@ impl App {
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = Some(quality.to_string());
         let current = t.battery_prev.as_deref().unwrap_or(&t.quality);
         if current == quality {
@@ -515,7 +539,8 @@ impl App {
         }
         let login = t.label();
         log::info!("calidad manual fijada para {login}: {quality}");
-        self.set_quality(idx, quality);
+        t.battery_prev = None;
+        self.restart_with_quality_snapshot(idx, quality, snap, Some(None));
     }
 
     /// Limpia la calidad manual del recuadro `idx` («Automática») y aplica la regla por tamaño
@@ -524,6 +549,7 @@ impl App {
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = None;
         let is_live = matches!(t.source, Some(Source::Live { .. }));
         if !is_live {
@@ -553,13 +579,21 @@ impl App {
             let target = self.role_quality_of(idx);
             if let Some(source @ Source::Live { .. }) = self.tiles[idx].source.clone() {
                 let keep_probe = !self.tiles[idx].qualities.is_empty();
-                self.start_capped_inner(idx, source, target, None, keep_probe);
+                self.apply_quality_change(super::player_swap::QualityChangeArgs {
+                    idx,
+                    source,
+                    quality: target,
+                    start: None,
+                    keep_probe,
+                    snap,
+                    battery_prev_override: None,
+                });
             } else {
                 self.set_quality(idx, &target);
             }
             return;
         }
-        self.requality_for_size(idx);
+        self.requality_for_size_with_snapshot(idx, snap);
     }
 
     /// Mosaico con el principal grande arriba (o todos del mismo tamaño); se recuerda.
@@ -599,6 +633,9 @@ impl App {
         let mut cutting = false;
         for t in &mut self.tiles {
             cutting |= t.update_cut(&overlays);
+        }
+        for swap in &mut self.swaps.active {
+            swap.update_cut(&overlays);
         }
         // Al cerrarse un menú, el recorte se quita en el fotograma siguiente.
         if cutting {
@@ -673,6 +710,9 @@ impl App {
         } else if let Some((i, g)) = gesture {
             let ctx = ui.ctx().clone();
             self.video_gesture(i, g, &ctx);
+        }
+        if area.width() > 0.0 && area.height() > 0.0 {
+            self.flush_pending_starts();
         }
         if evaluate_mosaic_size && !snapshot.is_empty() {
             match self.size_debounce.observe_and_poll(
@@ -1705,5 +1745,50 @@ mod tests {
             vod_actions.contains(&TileAction::ManualQuality("best".into())),
             "un VOD debe seguir permitiendo elegir Mejor: {vod_actions:?}"
         );
+    }
+
+    #[test]
+    fn multichannel_startup_computes_quality_after_draw_tiles_without_reload() {
+        use super::super::chat_pause::test_support::test_app;
+        use super::super::tile::tests::new_for_test;
+
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        app.cfg.secondary_quality = "480p".into();
+
+        // Simulamos un arranque con 2 canales diferido hasta la primera pasada de draw_tiles
+        // en una ventana estrecha (cada recuadro < 720 px) y verificamos que al dibujarse por
+        // primera vez ambos eligen `480p` sin recargar luego al evaluar por tamaño.
+        let mut t0 = new_for_test(1, "canal_a");
+        t0.pending_start = true;
+        t0.quality = "best".into();
+        t0.epoch = 0;
+        let mut t1 = new_for_test(2, "canal_b");
+        t1.pending_start = true;
+        t1.quality = "best".into();
+        t1.epoch = 0;
+        app.tiles.push(t0);
+        app.tiles.push(t1);
+
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_tiles(ui, area);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !app.tiles[0].pending_start && !app.tiles[1].pending_start,
+            "draw_tiles debe lanzar los recuadros pendientes en la primera pasada"
+        );
+        assert_eq!(app.tiles[0].quality, "480p");
+        assert_eq!(app.tiles[1].quality, "480p");
+
+        // Una evaluación posterior por tamaño no debe provocar ninguna recarga.
+        app.apply_size_qualities();
+        assert_eq!(app.tiles[0].quality, "480p");
+        assert_eq!(app.tiles[1].quality, "480p");
+        assert_eq!(app.swaps.active.len(), 0);
+        assert_eq!(app.swaps.scheduler.queued_len(), 0);
     }
 }

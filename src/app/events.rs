@@ -141,6 +141,15 @@ pub enum Event {
         tile: u64,
         ev: PlayerEv,
     },
+    PlayerSwap {
+        tile: u64,
+        swap_id: u64,
+        ev: PlayerEv,
+    },
+    PlayerSwapTimeout {
+        tile: u64,
+        swap_id: u64,
+    },
     /// Bandeja, notificaciones pulsadas, otra instancia o teclas multimedia.
     Desktop(DesktopCmd),
     /// Resultado en segundo plano de `mpv --list-options` para `--media-controls`.
@@ -279,6 +288,12 @@ impl App {
             Event::Emotes { channel, map } => self.handle_emotes_loaded(channel, map),
             Event::Chat(ev) => self.handle_chat(ev),
             Event::Player { tile, ev } => self.handle_player(tile, ev),
+            Event::PlayerSwap { tile, swap_id, ev } => {
+                self.handle_player_swap(tile, swap_id, ev);
+            }
+            Event::PlayerSwapTimeout { tile, swap_id } => {
+                self.handle_player_swap_timeout(tile, swap_id);
+            }
             Event::Update(ev) => self.handle_update_event(ev),
         }
     }

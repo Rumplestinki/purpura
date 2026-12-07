@@ -337,6 +337,40 @@ pub fn place(host: RawHwnd, rect: PixelRect) {
     };
 }
 
+/// Coloca y muestra la ventana del vídeo detrás de `behind` en el orden Z.
+pub fn place_behind(host: RawHwnd, behind: RawHwnd, rect: PixelRect) {
+    // SAFETY: `host` y `behind` son ventanas hijas creadas por nosotros; si alguna ya no
+    // existe, Win32 devuelve error sin efectos secundarios y se ignora.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd(host),
+            Some(hwnd(behind)),
+            rect.x,
+            rect.y,
+            rect.w.max(1),
+            rect.h.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+}
+
+/// Coloca y muestra la ventana del vídeo al frente del orden Z respecto a sus hermanas.
+pub fn place_above(host: RawHwnd, rect: PixelRect) {
+    // SAFETY: `host` es una ventana hija creada por nosotros y aún no destruida; `None`
+    // equivale a `HWND_TOP` al omitir `SWP_NOZORDER`.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd(host),
+            None,
+            rect.x,
+            rect.y,
+            rect.w.max(1),
+            rect.h.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+}
+
 pub fn hide(host: RawHwnd) {
     // SAFETY: `host` es una ventana hija creada por nosotros y aún no destruida.
     unsafe {

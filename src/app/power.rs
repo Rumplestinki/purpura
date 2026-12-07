@@ -73,7 +73,11 @@ impl App {
             || ((want_off || solo.is_some()) && tiles_changed)
         {
             for t in &self.tiles {
-                t.set_video_enabled(tile_video_enabled(want_off, solo, t.id));
+                let on = tile_video_enabled(want_off, solo, t.id);
+                t.set_video_enabled(on);
+                if let Some(swap) = self.swaps.active_for_tile_mut(t.id) {
+                    swap.set_video_enabled(on);
+                }
             }
             p.video_off = want_off;
             p.solo = solo;
@@ -125,17 +129,19 @@ impl App {
         let Some(lower) = battery_cap(&t.quality) else {
             return false;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
         let prev = t.quality.clone();
-        self.restart_with_quality(idx, &lower);
-        self.tiles[idx].battery_prev = Some(prev);
+        self.tiles[idx].battery_prev = Some(prev.clone());
+        self.restart_with_quality_snapshot(idx, &lower, snap, Some(Some(prev)));
         true
     }
 
     fn restore_tile(&mut self, idx: usize) -> bool {
+        let snap = super::player_swap::TileSwapSnapshot::of(&self.tiles[idx]);
         let Some(prev) = self.tiles[idx].battery_prev.take() else {
             return false;
         };
-        self.restart_with_quality(idx, &prev);
+        self.restart_with_quality_snapshot(idx, &prev, snap, Some(None));
         true
     }
 

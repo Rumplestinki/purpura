@@ -47,7 +47,7 @@ impl App {
                 }
                 Err(e) => self.notice(format!("No se pudo guardar el clip: {e}")),
             },
-            PlayerEv::Mpv(ev) => self.handle_mpv(idx, ev),
+            PlayerEv::Mpv { mpv_gen, ev } => self.handle_mpv(idx, mpv_gen, ev),
         }
     }
 
@@ -204,7 +204,10 @@ impl App {
         }
     }
 
-    fn handle_mpv(&mut self, idx: usize, ev: MpvEvent) {
+    fn handle_mpv(&mut self, idx: usize, mpv_gen: u64, ev: MpvEvent) {
+        if self.tiles[idx].mpv_gen != mpv_gen {
+            return;
+        }
         match ev {
             MpvEvent::Event(name, msg) => self.handle_mpv_event(idx, &name, &msg),
             MpvEvent::Input(args) => {

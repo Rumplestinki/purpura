@@ -124,7 +124,10 @@ pub struct Meta {
 }
 
 pub enum PlayerEv {
-    Mpv(MpvEvent),
+    Mpv {
+        mpv_gen: u64,
+        ev: MpvEvent,
+    },
     Probed {
         epoch: u64,
         result: Result<streamlink::Probe, ProbeError>,
@@ -181,6 +184,10 @@ pub struct Tile {
     pub video_px_w: Option<i32>,
     /// Época y estado objetivo (`true` activar, `false` desactivar) de la caché en disco en curso.
     pub(super) disk_cache_pending: Option<(u64, bool)>,
+    /// Generación del proceso `mpv` activo en este recuadro para descartar eventos tardíos.
+    pub(super) mpv_gen: u64,
+    /// Arranque diferido hasta la primera pasada de `draw_tiles` (multi-canal).
+    pub(super) pending_start: bool,
 }
 
 impl Tile {
@@ -218,6 +225,8 @@ impl Tile {
             manual_quality: None,
             video_px_w: None,
             disk_cache_pending: None,
+            mpv_gen: 0,
+            pending_start: false,
         }
     }
 
@@ -269,6 +278,7 @@ impl Tile {
     pub(super) fn stop_playback(&mut self) {
         self.epoch += 1;
         self.disk_cache_pending = None;
+        self.pending_start = false;
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
@@ -276,6 +286,27 @@ impl Tile {
             m.stop();
         }
         self.status = TileStatus::Starting;
+    }
+
+    /// Detiene el directo y cierra el proceso `mpv` al aparcar en la bandeja para liberar RAM.
+    pub(super) fn park_stop(&mut self) {
+        self.epoch += 1;
+        self.mpv_gen += 1;
+        self.disk_cache_pending = None;
+        self.pending_start = false;
+        if let Some(mut s) = self.server.take() {
+            let _ = s.start_kill();
+        }
+        drop(self.mpv.take());
+        if let Ok(mut p) = self.props.lock() {
+            p.pause = false;
+            p.time_pos = None;
+            p.cache = None;
+            p.duration = None;
+            p.video = None;
+            p.buffering = false;
+        }
+        self.status = TileStatus::Idle;
     }
 
     /// Recorta su ventana de vídeo bajo `overlays` (píxeles de la ventana principal). Devuelve
@@ -297,6 +328,10 @@ impl Tile {
             self.cut = want;
         }
         !self.cut.2.is_empty()
+    }
+
+    pub(super) fn set_cut_state(&mut self, cut: (i32, i32, Vec<PixelRect>)) {
+        self.cut = cut;
     }
 
     pub(super) fn label(&self) -> String {
@@ -375,6 +410,8 @@ pub(super) mod tests {
             manual_quality: None,
             video_px_w: None,
             disk_cache_pending: None,
+            mpv_gen: 0,
+            pending_start: false,
         }
     }
 
