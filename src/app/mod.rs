@@ -14,6 +14,7 @@ mod emote_picker;
 mod events;
 mod feeds;
 mod first_run;
+mod home;
 mod input_preview;
 mod install_ui;
 mod layout;
@@ -77,6 +78,7 @@ pub type BadgeMap = HashMap<(String, String), (String, String)>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
+    Home,
     Following,
     Explore,
     Category { id: String, name: String },
@@ -262,6 +264,7 @@ pub struct App {
     alert_state: alerts::AlertState,
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
+    home: home::HomeState,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
     streams_cache: feeds::CacheTracker,
     pub search: (String, Loadable<Vec<helix::ChannelResult>>),
@@ -449,6 +452,7 @@ impl App {
             alert_state: alerts::AlertState::new(),
             followed_error: None,
             top_games: Loadable::Idle,
+            home: home::HomeState::default(),
             streams: HashMap::new(),
             streams_cache: feeds::CacheTracker::default(),
             search: (String::new(), Loadable::Idle),

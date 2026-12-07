@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::home::HomeEvent;
 use super::install_ui::InstallEvent;
 use super::updates::UpdateEvent;
 use super::{
-    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, PlayerEv, feeds, open_channel, session,
-    user_card,
+    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, Page, PlayerEv, feeds, open_channel,
+    session, user_card,
 };
 use crate::alerts::{self, LiveSnapshot};
 use crate::auth::{self, DeviceCode, Session};
@@ -164,6 +165,8 @@ pub enum Event {
     Update(UpdateEvent),
     /// Instalar Purpura, instalar Streamlink y mpv con winget y desinstalar.
     Install(InstallEvent),
+    /// Eventos en segundo plano de la página de Inicio y recomendados.
+    Home(HomeEvent),
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -266,9 +269,19 @@ impl App {
             Event::Users(users) => self.handle_users_loaded(users),
             Event::ChannelUsersFailed(logins) => self.handle_channel_users_failed(logins),
             Event::TopGames(r) => {
-                self.top_games = match r {
-                    Ok(g) => Loadable::Ready(g),
-                    Err(e) => Loadable::Failed(e),
+                self.home.top_games_refreshing = false;
+                match r {
+                    Ok(g) => {
+                        self.top_games = Loadable::Ready(g);
+                        self.home.top_games_at = Some(Instant::now());
+                    }
+                    Err(e) => {
+                        if matches!(self.top_games, Loadable::Ready(_)) {
+                            log::warn!("refresco de categorías populares falló: {e}");
+                        } else {
+                            self.top_games = Loadable::Failed(e);
+                        }
+                    }
                 }
             }
             Event::Streams { key, result } => self.handle_streams_loaded(key, result),
@@ -302,6 +315,7 @@ impl App {
             }
             Event::Update(ev) => self.handle_update_event(ev),
             Event::Install(ev) => self.handle_install_event(ev),
+            Event::Home(ev) => self.handle_home_event(ev),
         }
     }
 
@@ -356,6 +370,9 @@ impl App {
             c.sort_by_key(|c| c.broadcaster_name.to_lowercase());
             self.followed = c;
             self.followed_ver = self.followed_ver.wrapping_add(1);
+        }
+        if self.page == Page::Home {
+            self.ensure_home_recommendations_loaded(Instant::now());
         }
     }
 

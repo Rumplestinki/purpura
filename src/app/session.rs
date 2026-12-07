@@ -250,6 +250,8 @@ impl App {
         self.followed_live_ver = self.followed_live_ver.wrapping_add(1);
         self.followed.clear();
         self.followed_ver = self.followed_ver.wrapping_add(1);
+        self.home.clear();
+        self.top_games = super::Loadable::Idle;
         self.login_state = LoginState::Idle;
         self.notice("Sesión cerrada.");
     }
@@ -274,6 +276,8 @@ impl App {
             self.poll_stream_info();
         } else {
             self.start_session_epoch();
+            self.home.clear();
+            self.top_games = super::Loadable::Idle;
         }
     }
 
@@ -309,6 +313,8 @@ impl App {
                 }
                 self.notice(format!("Sesión iniciada como {}", session.login));
                 self.start_session_epoch();
+                self.home.clear();
+                self.top_games = super::Loadable::Idle;
                 self.store.set(Some(session));
                 self.login_state = LoginState::Idle;
                 if should_navigate_to_following(had_prev, self.page == Page::Settings) {

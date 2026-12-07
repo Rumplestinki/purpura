@@ -1,5 +1,6 @@
 //! Barra superior y páginas de navegación.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use eframe::egui::{self, RichText, Sense};
@@ -8,7 +9,7 @@ use super::widgets::{self, CardClick, CardData};
 use super::{App, ExploreTab, Loadable, Page, style};
 use crate::config;
 use crate::helix;
-use crate::images::ImgKind;
+use crate::images::{ImageCache, ImgKind};
 
 /// Ancho del desplegable de idioma en Explorar y categorías.
 const LANGUAGE_COMBO_WIDTH: f32 = 168.0;
@@ -45,9 +46,40 @@ impl App {
                     {
                         self.go_back();
                     }
-                    ui.label(RichText::new("◆").size(18.0).color(style::accent()));
-                    if self.layout.wordmark {
-                        ui.label(widgets::heading("Purpura", 18.0));
+                    let bg_idx = ui.painter().add(egui::Shape::Noop);
+                    let logo_frame = egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new("◆").size(18.0).color(style::accent()));
+                                if self.layout.wordmark {
+                                    ui.label(widgets::heading("Purpura", 18.0));
+                                }
+                            });
+                        });
+                    let logo_rect = logo_frame.response.rect;
+                    let logo = ui
+                        .interact(logo_rect, egui::Id::unique("top_bar_logo"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Inicio");
+                    let t = ui.ctx().animate_bool_with_time(
+                        logo.id.with("hover"),
+                        logo.hovered(),
+                        style::motion(0.12),
+                    );
+                    if t > 0.0 {
+                        ui.painter().set(
+                            bg_idx,
+                            egui::Shape::rect_filled(
+                                logo_rect,
+                                style::R_CONTROL,
+                                style::hover().gamma_multiply(t),
+                            ),
+                        );
+                    }
+                    if logo.clicked() {
+                        self.navigate(Page::Home);
                     }
                     ui.add_space(if self.layout.wordmark { 14.0 } else { 6.0 });
                     let mut nav_tabs = widgets::TabGroup::new(egui::Id::unique("top_nav_tabs"));
@@ -176,7 +208,7 @@ impl App {
 
     // ------------------------------------------------------------ páginas
 
-    fn guest_hero(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn guest_hero(&mut self, ui: &mut egui::Ui) {
         ui.add_space(20.0);
         ui.label(
             RichText::new("Bienvenido a Purpura")
@@ -274,7 +306,7 @@ impl App {
     }
 
     /// Vídeos empezados: clic para seguir donde se dejó, clic derecho para quitarlo.
-    fn continue_watching(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn continue_watching(&mut self, ui: &mut egui::Ui) {
         let items: Vec<(crate::history::VodEntry, f64)> =
             crate::history::in_progress(&self.cfg.vod_history, &self.cfg.vod_positions)
                 .into_iter()
@@ -335,34 +367,21 @@ impl App {
         let mut mosaic = None;
         widgets::grid(ui, 280.0, streams.len(), |ui, i, w| {
             let s = &streams[i];
-            let thumb = s.thumbnail(440, 248);
-            let viewers = helix::compact_number(s.viewer_count);
-            let up = helix::uptime(&s.started_at);
-            let avatar = self.avatars.get(&s.user_id).cloned().unwrap_or_default();
             let favorite = show_favorites && self.is_favorite(&s.user_login);
-            let d = CardData {
-                thumb: &thumb,
-                kind: ImgKind::Thumbnail,
-                title: &s.title,
-                line1: &s.user_name,
-                line2: &s.game_name,
-                badge: Some("EN DIRECTO".into()),
-                corner: Some(if up.is_empty() {
-                    viewers
-                } else {
-                    format!("{viewers} · {up}")
-                }),
-                live: true,
-                avatar: Some((&avatar, &s.user_name)),
-                progress: None,
-                favorite,
-            };
-            match widgets::card(ui, &mut self.images, w, &d) {
+            match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
                 CardClick::Open => open = Some(s.user_login.clone()),
                 CardClick::Secondary => mosaic = Some(s.user_login.clone()),
                 CardClick::None => {}
             }
         });
+        self.handle_stream_card_actions(open, mosaic);
+    }
+
+    pub(super) fn handle_stream_card_actions(
+        &mut self,
+        open: Option<String>,
+        mosaic: Option<String>,
+    ) {
         if let Some(c) = open {
             self.open_live(None, &c);
         }
@@ -855,6 +874,43 @@ impl App {
             self.open_clip(&c, login);
         }
     }
+}
+
+/// Dibuja la tarjeta de un directo y devuelve el clic realizado.
+pub(super) fn stream_card_click(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    avatars: &HashMap<String, String>,
+    s: &helix::Stream,
+    width: f32,
+    favorite: bool,
+) -> CardClick {
+    let thumb = if s.thumbnail_url.is_empty() || s.thumbnail_url.contains("404_processing") {
+        String::new()
+    } else {
+        s.thumbnail(440, 248)
+    };
+    let viewers = helix::compact_number(s.viewer_count);
+    let up = helix::uptime(&s.started_at);
+    let avatar = avatars.get(&s.user_id).cloned().unwrap_or_default();
+    let d = CardData {
+        thumb: &thumb,
+        kind: ImgKind::Thumbnail,
+        title: &s.title,
+        line1: &s.user_name,
+        line2: &s.game_name,
+        badge: Some("EN DIRECTO".into()),
+        corner: Some(if up.is_empty() {
+            viewers
+        } else {
+            format!("{viewers} · {up}")
+        }),
+        live: true,
+        avatar: Some((&avatar, &s.user_name)),
+        progress: None,
+        favorite,
+    };
+    widgets::card(ui, images, width, &d)
 }
 
 #[cfg(test)]

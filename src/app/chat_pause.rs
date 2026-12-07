@@ -567,6 +567,7 @@ pub(super) mod test_support {
             alert_state: crate::alerts::AlertState::new(),
             followed_error: None,
             top_games: super::super::Loadable::Idle,
+            home: Default::default(),
             streams: std::collections::HashMap::new(),
             streams_cache: Default::default(),
             search: (String::new(), super::super::Loadable::Idle),
