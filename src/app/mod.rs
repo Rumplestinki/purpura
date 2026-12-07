@@ -24,6 +24,7 @@ mod park;
 mod player;
 mod player_actions;
 mod player_events;
+mod player_swap;
 mod player_view;
 mod power;
 mod quality_menu;
@@ -36,6 +37,7 @@ mod settings_lists;
 mod shell;
 mod sidebar;
 mod style;
+mod swap_queue;
 mod tile;
 mod tray;
 mod updates;
@@ -283,6 +285,8 @@ pub struct App {
     pub tiles: Vec<Tile>,
     pub focused: usize,
     next_tile_id: u64,
+    swaps: player_swap::SwapManager,
+    next_swap_id: u64,
     pub fullscreen: bool,
     pip: Option<SavedWindow>,
     power: power::PowerState,
@@ -450,6 +454,8 @@ impl App {
             tiles: Vec::new(),
             focused: 0,
             next_tile_id: 1,
+            swaps: player_swap::SwapManager::default(),
+            next_swap_id: 1,
             fullscreen: false,
             pip: None,
             power: power::PowerState::default(),
@@ -624,6 +630,7 @@ impl App {
         self.power_tick(ctx);
         self.reminders_tick();
         self.player_tick();
+        self.swap_tick(Instant::now());
 
         if self.cfg_dirty && self.last_save.elapsed() > CONFIG_SAVE_DEBOUNCE {
             self.save_config();
@@ -708,19 +715,7 @@ impl App {
         }
         self.pending_channel_since = None;
         if let Some(list) = self.pending_channel.take() {
-            // "--channel a,b,c": el primero en grande y el resto en el mosaico.
-            for (i, login) in list
-                .split(',')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .enumerate()
-            {
-                if i == 0 {
-                    self.open_live(None, login);
-                } else {
-                    self.add_to_mosaic(login);
-                }
-            }
+            self.open_pending_channels_batch(&list);
         }
     }
 
@@ -768,6 +763,7 @@ impl eframe::App for App {
         self.flush_settings_list_drafts(&ctx);
         self.save_positions_on_exit();
         self.save_config();
+        self.swaps.clear_all();
         self.tiles.clear();
         if let Some(rt) = self.runtime.take() {
             // `shutdown_timeout` deja terminar tareas `spawn_blocking` en curso (p. ej.

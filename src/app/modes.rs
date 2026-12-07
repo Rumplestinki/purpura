@@ -83,7 +83,12 @@ impl App {
     /// Cambia entre sólo audio (se descarga únicamente el sonido) y la calidad anterior.
     pub(super) fn toggle_listen(&mut self, idx: usize) {
         let Some(t) = self.tiles.get(idx) else { return };
-        if t.quality == AUDIO_ONLY {
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        if playing == AUDIO_ONLY {
             let back = t
                 .listen_prev
                 .clone()
@@ -93,11 +98,12 @@ impl App {
             } else {
                 back
             };
-            self.set_quality(idx, &back);
+            self.tiles[idx].battery_prev = None;
+            self.restart_with_quality_snapshot(idx, &back, snap, Some(None));
         } else if self.can_listen(idx) {
-            let prev = t.quality.clone();
-            self.tiles[idx].listen_prev = Some(prev);
-            self.set_quality(idx, AUDIO_ONLY);
+            self.tiles[idx].listen_prev = Some(playing);
+            self.tiles[idx].battery_prev = None;
+            self.restart_with_quality_snapshot(idx, AUDIO_ONLY, snap, Some(None));
         } else {
             self.notice("Este vídeo no tiene versión de sólo audio.");
         }

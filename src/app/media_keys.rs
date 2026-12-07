@@ -129,9 +129,11 @@ impl App {
     /// Datos del reproductor enfocado para el panel de medios.
     pub(super) fn now_playing(&self) -> Option<NowPlaying> {
         let t = self.tiles.get(self.focused)?;
+        let paused = t.props().pause
+            || (self.hidden && (self.parked.is_stopped(t.id) || self.parked.is_paused(t.id)));
         Some(build_now_playing(
             t.source.as_ref(),
-            t.props().pause,
+            paused,
             &self.stream_info,
             &self.avatars,
         ))
@@ -144,6 +146,10 @@ impl App {
         }
     }
 
+    pub(super) fn media_playback_allowed_for_tile(&self, tile_id: u64) -> bool {
+        !self.hidden || !self.parked.is_stopped(tile_id)
+    }
+
     pub(super) fn apply_media(&mut self, cmd: MediaCmd, ctx: &eframe::egui::Context) {
         if self.tiles.is_empty() {
             if cmd == MediaCmd::Raise {
@@ -152,8 +158,11 @@ impl App {
             return;
         }
         let idx = self.focused.min(self.tiles.len() - 1);
+        let tile_id = self.tiles[idx].id;
         let paused = self.tiles[idx].props().pause;
+        let allow_playback = self.media_playback_allowed_for_tile(tile_id);
         match cmd {
+            MediaCmd::Toggle | MediaCmd::Play | MediaCmd::Pause if !allow_playback => {}
             MediaCmd::Toggle => self.player_key(Some(idx), "space", ctx),
             MediaCmd::Play if paused => self.player_key(Some(idx), "space", ctx),
             MediaCmd::Pause if !paused => self.player_key(Some(idx), "space", ctx),
@@ -227,5 +236,46 @@ mod tests {
         assert_eq!(np_clip.artist, "xQc");
         assert_eq!(np_clip.cover, "https://cdn.example/xqc.png");
         assert!(!np_clip.playing);
+    }
+
+    #[test]
+    fn media_keys_when_hidden_do_not_pause_stopped_live_but_allow_audio_only() {
+        use super::super::chat_pause::test_support::test_app;
+        use super::super::modes::AUDIO_ONLY;
+        use super::super::tile::tests::new_for_test;
+
+        let mut app = test_app();
+        let live = new_for_test(1, "ibai");
+        app.tiles.push(live);
+        app.focused = 0;
+        app.park_players();
+        app.hidden = true;
+
+        let ctx = app.bridge.ctx.clone();
+        app.apply_media(MediaCmd::Toggle, &ctx);
+        app.apply_media(MediaCmd::Pause, &ctx);
+        assert!(
+            !app.tiles[0].props().pause,
+            "un directo detenido en la bandeja no debe quedar en pausa"
+        );
+        assert!(
+            !app.media_playback_allowed_for_tile(1),
+            "un directo detenido en bandeja no debe aceptar pausa/reproducir mientras está oculto"
+        );
+        app.unpark_players();
+        assert!(!app.tiles[0].props().pause);
+
+        // Si estaba en sólo audio y no detenido en la bandeja, sí puede alternar reproducción.
+        let mut audio_app = test_app();
+        let mut audio = new_for_test(2, "gaules");
+        audio.quality = AUDIO_ONLY.into();
+        audio_app.tiles.push(audio);
+        audio_app.focused = 0;
+        audio_app.park_players();
+        audio_app.hidden = true;
+        assert!(
+            audio_app.media_playback_allowed_for_tile(2),
+            "en modo escucha el directo sigue activo y debe aceptar teclas multimedia"
+        );
     }
 }

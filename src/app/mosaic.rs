@@ -379,7 +379,10 @@ impl App {
             return;
         };
         t.extra_audio = !t.extra_audio;
-        t.set_muted(!t.extra_audio);
+        let muted = !t.extra_audio;
+        let tile_id = t.id;
+        t.set_muted(muted);
+        self.swaps.set_tile_target_mute(tile_id, muted);
     }
 
     /// Calidad que corresponde al recuadro `idx` según su selección manual o su ancho físico.
@@ -442,40 +445,31 @@ impl App {
         let Some(t) = self.tiles.get(idx) else {
             return false;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
+        self.requality_for_size_with_snapshot(idx, snap)
+    }
+
+    pub(super) fn requality_for_size_with_snapshot(
+        &mut self,
+        idx: usize,
+        snap: super::player_swap::TileSwapSnapshot,
+    ) -> bool {
+        let Some(t) = self.tiles.get(idx) else {
+            return false;
+        };
         let Some(source @ Source::Live { .. }) = t.source.clone() else {
             return false;
         };
-        let current = t.battery_prev.clone().unwrap_or_else(|| t.quality.clone());
-        let single_view = self.tiles.len() <= 1 || self.solo_idx() == Some(idx);
-        let (want, px_w) = if single_view {
-            if current == modes::AUDIO_ONLY || t.quality == modes::AUDIO_ONLY {
-                return false;
-            }
-            let target = t
-                .manual_quality
-                .as_deref()
-                .unwrap_or(&self.cfg.preferred_quality);
-            if current == target {
-                return false;
-            }
-            (target.to_string(), None)
-        } else {
-            let Some(px_w) = t.video_px_w else {
-                return false;
-            };
-            let Some(want) = size_quality(
-                &current,
-                px_w,
-                &self.cfg.preferred_quality,
-                &self.cfg.secondary_quality,
-                t.manual_quality.as_deref(),
-            ) else {
-                return false;
-            };
-            (want, Some(px_w))
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        let current = t.battery_prev.clone().unwrap_or_else(|| playing.clone());
+        let Some((want, px_w)) = self.size_target(idx, &current, &playing) else {
+            return false;
         };
         let effective = self.effective_quality_for_battery(&want);
-        if effective == t.quality {
+        if effective == playing {
             if let Some(t_mut) = self.tiles.get_mut(idx) {
                 t_mut.battery_prev = (effective != want).then_some(want);
             }
@@ -484,38 +478,78 @@ impl App {
         let login = t.label();
         let keep_probe = !t.qualities.is_empty();
         if let Some(px_w) = px_w {
-            log::info!(
-                "calidad por tamaño para {login} ({px_w} px): {} -> {want}",
-                t.quality
-            );
+            log::info!("calidad por tamaño para {login} ({px_w} px): {playing} -> {want}");
         } else {
-            log::info!(
-                "calidad para {login} (directo único): {} -> {want}",
-                t.quality
-            );
+            log::info!("calidad para {login} (directo único): {playing} -> {want}");
         }
-        self.start_capped_inner(idx, source, want, None, keep_probe);
+        self.apply_quality_change(super::player_swap::QualityChangeArgs {
+            idx,
+            source,
+            quality: want,
+            start: None,
+            keep_probe,
+            snap,
+            battery_prev_override: None,
+        });
         true
     }
 
-    /// Fija una calidad manual concreta en el recuadro `idx` y la aplica respetando batería.
+    /// Calidad que le toca al recuadro `idx` por tamaño (o, a pantalla única, la manual o la
+    /// preferida) y el ancho en píxeles que la decide; `None` si no hay que cambiar nada.
+    fn size_target(
+        &self,
+        idx: usize,
+        current: &str,
+        playing: &str,
+    ) -> Option<(String, Option<i32>)> {
+        let t = self.tiles.get(idx)?;
+        if self.tiles.len() <= 1 || self.solo_idx() == Some(idx) {
+            if current == modes::AUDIO_ONLY || playing == modes::AUDIO_ONLY {
+                return None;
+            }
+            let target = t
+                .manual_quality
+                .as_deref()
+                .unwrap_or(&self.cfg.preferred_quality);
+            return (current != target).then(|| (target.to_string(), None));
+        }
+        let px_w = t.video_px_w?;
+        let want = size_quality(
+            current,
+            px_w,
+            &self.cfg.preferred_quality,
+            &self.cfg.secondary_quality,
+            t.manual_quality.as_deref(),
+        )?;
+        Some((want, Some(px_w)))
+    }
+
+    /// Fija una calidad manual concreta en el recuadro `idx`. Si con batería ya suena el tope,
+    /// la deja anotada para cuando se enchufe; si no, se aplica tal cual.
     pub(super) fn set_manual_quality(&mut self, idx: usize, quality: &str) {
         let effective = self.effective_quality_for_battery(quality);
-        let Some(t) = self.tiles.get_mut(idx) else {
+        let Some(t) = self.tiles.get(idx) else {
             return;
         };
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let playing = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        let t = &mut self.tiles[idx];
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = Some(quality.to_string());
-        let current = t.battery_prev.as_deref().unwrap_or(&t.quality);
+        let current = t.battery_prev.as_deref().unwrap_or(&playing);
         if current == quality {
             return;
         }
-        if effective == t.quality {
+        if effective == playing {
             t.battery_prev = (effective != quality).then(|| quality.to_string());
             return;
         }
         let login = t.label();
         log::info!("calidad manual fijada para {login}: {quality}");
-        self.set_quality(idx, quality);
+        t.battery_prev = None;
+        self.restart_with_quality_snapshot(idx, quality, snap, Some(None));
     }
 
     /// Limpia la calidad manual del recuadro `idx` («Automática») y aplica la regla por tamaño
@@ -524,42 +558,61 @@ impl App {
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
         t.manual_quality = None;
-        let is_live = matches!(t.source, Some(Source::Live { .. }));
-        if !is_live {
-            let Some(source) = t.source.clone() else {
-                return;
-            };
-            let label = t.label();
-            let current_q = t.quality.clone();
-            let start = match &source {
-                Source::Vod { .. } => t.props().time_pos,
-                _ => None,
-            };
-            let target = self.cfg.preferred_quality.clone();
-            let effective = self.effective_quality_for_battery(&target);
-            log::info!("calidad automática restaurada para {label} -> {target}");
-            if effective == current_q {
-                self.tiles[idx].battery_prev = (effective != target).then_some(target);
-                return;
-            }
-            self.start_capped_inner(idx, source, target, start, false);
+        if !matches!(t.source, Some(Source::Live { .. })) {
+            self.restore_preferred_quality(idx);
             return;
         }
-        let was_audio_only = t.quality == modes::AUDIO_ONLY;
-        let login = t.label();
+        let (tile_id, sounding) = (t.id, t.quality.clone());
+        let was_audio_only =
+            self.pending_swap_quality(tile_id).unwrap_or(sounding) == modes::AUDIO_ONLY;
+        let login = self.tiles[idx].label();
         log::info!("calidad automática restaurada para {login}");
         if was_audio_only {
             let target = self.role_quality_of(idx);
             if let Some(source @ Source::Live { .. }) = self.tiles[idx].source.clone() {
                 let keep_probe = !self.tiles[idx].qualities.is_empty();
-                self.start_capped_inner(idx, source, target, None, keep_probe);
+                self.apply_quality_change(super::player_swap::QualityChangeArgs {
+                    idx,
+                    source,
+                    quality: target,
+                    start: None,
+                    keep_probe,
+                    snap,
+                    battery_prev_override: None,
+                });
             } else {
                 self.set_quality(idx, &target);
             }
             return;
         }
-        self.requality_for_size(idx);
+        self.requality_for_size_with_snapshot(idx, snap);
+    }
+
+    /// «Automática» en una fuente no directa: vuelve a la calidad preferida respetando el tope
+    /// de batería (un VOD sigue desde donde iba).
+    fn restore_preferred_quality(&mut self, idx: usize) {
+        let Some(t) = self.tiles.get(idx) else {
+            return;
+        };
+        let Some(source) = t.source.clone() else {
+            return;
+        };
+        let label = t.label();
+        let current_q = t.quality.clone();
+        let start = match &source {
+            Source::Vod { .. } => t.props().time_pos,
+            _ => None,
+        };
+        let target = self.cfg.preferred_quality.clone();
+        let effective = self.effective_quality_for_battery(&target);
+        log::info!("calidad automática restaurada para {label} -> {target}");
+        if effective == current_q {
+            self.tiles[idx].battery_prev = (effective != target).then_some(target);
+            return;
+        }
+        self.start_capped_inner(idx, source, target, start, false);
     }
 
     /// Mosaico con el principal grande arriba (o todos del mismo tamaño); se recuerda.
@@ -599,6 +652,9 @@ impl App {
         let mut cutting = false;
         for t in &mut self.tiles {
             cutting |= t.update_cut(&overlays);
+        }
+        for swap in &mut self.swaps.active {
+            swap.update_cut(&overlays);
         }
         // Al cerrarse un menú, el recorte se quita en el fotograma siguiente.
         if cutting {
@@ -674,6 +730,7 @@ impl App {
             let ctx = ui.ctx().clone();
             self.video_gesture(i, g, &ctx);
         }
+        self.flush_pending_starts(area);
         if evaluate_mosaic_size && !snapshot.is_empty() {
             match self.size_debounce.observe_and_poll(
                 snapshot,
@@ -1705,5 +1762,50 @@ mod tests {
             vod_actions.contains(&TileAction::ManualQuality("best".into())),
             "un VOD debe seguir permitiendo elegir Mejor: {vod_actions:?}"
         );
+    }
+
+    #[test]
+    fn multichannel_startup_computes_quality_after_draw_tiles_without_reload() {
+        use super::super::chat_pause::test_support::test_app;
+        use super::super::tile::tests::new_for_test;
+
+        let mut app = test_app();
+        app.cfg.preferred_quality = "best".into();
+        app.cfg.secondary_quality = "480p".into();
+
+        // Simulamos un arranque con 2 canales diferido hasta la primera pasada de draw_tiles
+        // en una ventana estrecha (cada recuadro < 720 px) y verificamos que al dibujarse por
+        // primera vez ambos eligen `480p` sin recargar luego al evaluar por tamaño.
+        let mut t0 = new_for_test(1, "canal_a");
+        t0.pending_start = true;
+        t0.quality = "best".into();
+        t0.epoch = 0;
+        let mut t1 = new_for_test(2, "canal_b");
+        t1.pending_start = true;
+        t1.quality = "best".into();
+        t1.epoch = 0;
+        app.tiles.push(t0);
+        app.tiles.push(t1);
+
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.draw_tiles(ui, area);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !app.tiles[0].pending_start && !app.tiles[1].pending_start,
+            "draw_tiles debe lanzar los recuadros pendientes en la primera pasada"
+        );
+        assert_eq!(app.tiles[0].quality, "480p");
+        assert_eq!(app.tiles[1].quality, "480p");
+
+        // Una evaluación posterior por tamaño no debe provocar ninguna recarga.
+        app.apply_size_qualities();
+        assert_eq!(app.tiles[0].quality, "480p");
+        assert_eq!(app.tiles[1].quality, "480p");
+        assert_eq!(app.swaps.active.len(), 0);
+        assert_eq!(app.swaps.scheduler.queued_len(), 0);
     }
 }

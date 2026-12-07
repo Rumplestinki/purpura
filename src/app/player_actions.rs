@@ -150,6 +150,7 @@ impl App {
 
     pub(super) fn set_volume(&mut self, idx: usize, v: f64) {
         let Some(t) = self.tiles.get(idx) else { return };
+        let tile_id = t.id;
         if let Some(m) = t.mpv() {
             m.set("volume", v);
             m.set("mute", false);
@@ -171,6 +172,13 @@ impl App {
                 .collect();
             let open_refs: Vec<&str> = open.iter().map(String::as_str).collect();
             self.cfg.set_channel_volume(l, v, &open_refs);
+        }
+        if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+            swap.target_volume = Some(v);
+            swap.target_mute = Some(false);
+            if let Some(m) = &swap.mpv {
+                m.set("volume", v);
+            }
         }
         self.mark_dirty();
     }
@@ -201,16 +209,33 @@ impl App {
             _ => {}
         }
         let Some(t) = self.tiles.get(idx) else { return };
-        let Some(m) = t.mpv() else { return };
+        let tile_id = t.id;
+        let cur_props = t.props();
         match key {
-            "space" => m.command(json!(["cycle", "pause"])),
-            "m" => m.command(json!(["cycle", "mute"])),
-            "left" => self.seek_relative(idx, -10.0),
-            "right" => self.seek_relative(idx, 10.0),
-            "up" => self.change_volume(idx, 5.0),
-            "down" => self.change_volume(idx, -5.0),
-            "c" => self.save_clip(idx, None),
-            "l" => self.go_live(idx),
+            "space" => {
+                if let Some(m) = t.mpv() {
+                    m.command(json!(["cycle", "pause"]));
+                }
+                if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+                    let cur = swap.target_pause.unwrap_or(cur_props.pause);
+                    swap.target_pause = Some(!cur);
+                }
+            }
+            "m" => {
+                if let Some(m) = t.mpv() {
+                    m.command(json!(["cycle", "mute"]));
+                }
+                if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+                    let cur = swap.target_mute.unwrap_or(cur_props.mute);
+                    swap.target_mute = Some(!cur);
+                }
+            }
+            "left" if t.mpv().is_some() => self.seek_relative(idx, -10.0),
+            "right" if t.mpv().is_some() => self.seek_relative(idx, 10.0),
+            "up" if t.mpv().is_some() => self.change_volume(idx, 5.0),
+            "down" if t.mpv().is_some() => self.change_volume(idx, -5.0),
+            "c" if t.mpv().is_some() => self.save_clip(idx, None),
+            "l" if t.mpv().is_some() => self.go_live(idx),
             _ => {}
         }
     }
@@ -317,13 +342,23 @@ impl App {
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
+        let tile_id = t.id;
+        let host = t.host;
         let r = super::mosaic::pixel_rect(rect, ppp);
         if t.hidden || t.last_rect != Some(r) {
-            win::place(t.host, r);
+            win::place(host, r);
             t.last_rect = Some(r);
             t.hidden = false;
         }
         t.placed = true;
+        if let Some(swap) = self.swaps.active_for_tile_mut(tile_id)
+            && swap.host != 0
+            && (swap.host_hidden || swap.host_rect != Some(r))
+        {
+            win::place_behind(swap.host, host, r);
+            swap.host_rect = Some(r);
+            swap.host_hidden = false;
+        }
     }
 
     pub(super) fn end_placement(&mut self) {
@@ -331,6 +366,13 @@ impl App {
             if !t.placed && !t.hidden {
                 win::hide(t.host);
                 t.hidden = true;
+                if let Some(swap) = self.swaps.active_for_tile_mut(t.id)
+                    && swap.host != 0
+                    && !swap.host_hidden
+                {
+                    win::hide(swap.host);
+                    swap.host_hidden = true;
+                }
             }
         }
     }

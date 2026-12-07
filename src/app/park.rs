@@ -17,6 +17,16 @@ pub(super) struct Parked {
     paused: Vec<u64>,
 }
 
+impl Parked {
+    pub(super) fn is_stopped(&self, tile_id: u64) -> bool {
+        self.stopped.contains(&tile_id)
+    }
+
+    pub(super) fn is_paused(&self, tile_id: u64) -> bool {
+        self.paused.contains(&tile_id)
+    }
+}
+
 /// Lo que cuenta de un reproductor para decidir qué hacer con él al cerrar la ventana.
 #[derive(Debug, Clone, Copy)]
 struct ParkInput {
@@ -93,6 +103,9 @@ impl App {
     /// Al ocultar la ventana: detiene los directos y pausa los vídeos, salvo el reproductor con
     /// el sonido si el usuario lo puso en sólo audio. Devuelve qué le pasó a ese reproductor.
     pub(super) fn park_players(&mut self) -> ParkOutcome {
+        // Los cambios de calidad en curso se descartan sin restaurar la elección de antes: el
+        // recuadro ya guarda la nueva y, al volver, `unpark_players` arranca con ella.
+        self.swaps.clear_all();
         let mut parked = Parked::default();
         let mut outcome = ParkOutcome::Silent;
         let focused = self.focused;
@@ -107,7 +120,7 @@ impl App {
             match action {
                 ParkAction::Keep => {}
                 ParkAction::Stop => {
-                    t.stop_playback();
+                    t.park_stop();
                     parked.stopped.push(t.id);
                 }
                 ParkAction::Pause => {
@@ -131,8 +144,12 @@ impl App {
             if let Some(idx) = self.tile_index(id)
                 && let Some(source) = self.tiles[idx].source.clone()
             {
+                if let Ok(mut p) = self.tiles[idx].props.lock() {
+                    p.pause = false;
+                }
                 let quality = self.role_quality_of(idx);
                 self.start_capped(idx, source, quality, None);
+                self.tiles[idx].set_paused(false);
             }
         }
         for id in parked.paused {
@@ -236,5 +253,50 @@ mod tests {
         for hint in [paused, video, listening, silent] {
             assert!(hint.contains("clic derecho en su icono → Salir."), "{hint}");
         }
+    }
+
+    #[test]
+    fn park_closes_stopped_live_mpv_generation_and_ignores_late_closed_event() {
+        use super::super::chat_pause::test_support::test_app;
+        use super::super::tile::{PlayerEv, TileStatus, tests::new_for_test};
+        use crate::mpv::MpvEvent;
+
+        let mut app = test_app();
+        let mut live = new_for_test(1, "ibai");
+        live.quality = "1080p60".into();
+        live.mpv_gen = 3;
+        let mut audio = new_for_test(2, "gaules");
+        audio.quality = AUDIO_ONLY.into();
+        audio.mpv_gen = 5;
+        app.tiles.push(live);
+        app.tiles.push(audio);
+
+        // Caso 1: directo enfocado con vídeo -> al aparcar sube mpv_gen y pasa a Idle (sin error).
+        app.focused = 0;
+        let outcome = app.park_players();
+        assert_eq!(outcome, ParkOutcome::LiveStopped);
+        assert_eq!(app.tiles[0].status, TileStatus::Idle);
+        assert!(app.tiles[0].mpv_gen > 3, "mpv_gen debe subir al cerrar mpv");
+        // Un evento tardío Closed de la generación vieja se ignora (no marca Error).
+        app.handle_player(
+            1,
+            PlayerEv::Mpv {
+                mpv_gen: 3,
+                ev: MpvEvent::Closed,
+            },
+        );
+        assert_eq!(app.tiles[0].status, TileStatus::Idle);
+
+        // Caso 2: directo enfocado en sólo audio -> no se toca.
+        let mut app2 = test_app();
+        let mut audio2 = new_for_test(2, "gaules");
+        audio2.quality = AUDIO_ONLY.into();
+        audio2.mpv_gen = 5;
+        app2.tiles.push(audio2);
+        app2.focused = 0;
+        let outcome2 = app2.park_players();
+        assert_eq!(outcome2, ParkOutcome::Listening);
+        assert_eq!(app2.tiles[0].mpv_gen, 5);
+        assert_eq!(app2.tiles[0].status, TileStatus::Playing);
     }
 }

@@ -68,17 +68,24 @@ impl App {
         let solo = self.solo_idx().map(|i| self.tiles[i].id);
         let p = &mut self.power;
         let tiles_changed = p.video_off_tiles != self.tiles.len();
+        let mut swap_video = Vec::new();
         if want_off != p.video_off
             || solo != p.solo
             || ((want_off || solo.is_some()) && tiles_changed)
         {
             for t in &self.tiles {
-                t.set_video_enabled(tile_video_enabled(want_off, solo, t.id));
+                let on = tile_video_enabled(want_off, solo, t.id);
+                t.set_video_enabled(on);
+                swap_video.push((t.id, on));
             }
             p.video_off = want_off;
             p.solo = solo;
         }
         p.video_off_tiles = self.tiles.len();
+        // También el reproductor nuevo de un cambio en curso; si con eso ya está listo, conmuta.
+        for (tile_id, on) in swap_video {
+            self.set_swap_video_enabled(tile_id, on);
+        }
         self.battery_tick();
     }
 
@@ -122,20 +129,25 @@ impl App {
         if !matches!(t.source, Some(Source::Live { .. } | Source::Vod { .. })) {
             return false;
         }
-        let Some(lower) = battery_cap(&t.quality) else {
+        // Con un cambio pendiente, la calidad actual es la suya (la que suena es la vieja).
+        let prev = self
+            .pending_swap_quality(t.id)
+            .unwrap_or_else(|| t.quality.clone());
+        let Some(lower) = battery_cap(&prev) else {
             return false;
         };
-        let prev = t.quality.clone();
-        self.restart_with_quality(idx, &lower);
-        self.tiles[idx].battery_prev = Some(prev);
+        let snap = super::player_swap::TileSwapSnapshot::of(t);
+        self.tiles[idx].battery_prev = Some(prev.clone());
+        self.restart_with_quality_snapshot(idx, &lower, snap, Some(Some(prev)));
         true
     }
 
     fn restore_tile(&mut self, idx: usize) -> bool {
+        let snap = super::player_swap::TileSwapSnapshot::of(&self.tiles[idx]);
         let Some(prev) = self.tiles[idx].battery_prev.take() else {
             return false;
         };
-        self.restart_with_quality(idx, &prev);
+        self.restart_with_quality_snapshot(idx, &prev, snap, Some(None));
         true
     }
 

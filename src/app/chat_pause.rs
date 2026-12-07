@@ -591,6 +591,8 @@ pub(super) mod test_support {
             tiles: Vec::new(),
             focused: 0,
             next_tile_id: 1,
+            swaps: Default::default(),
+            next_swap_id: 1,
             fullscreen: false,
             pip: None,
             power: Default::default(),
