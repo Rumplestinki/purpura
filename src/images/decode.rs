@@ -56,10 +56,25 @@ fn check_webp_dimensions((w, h): (u32, u32)) -> anyhow::Result<()> {
     Ok(())
 }
 
+trait StreamFrame {
+    fn delay_ms(&self) -> u32;
+    fn add_delay(&mut self, extra_ms: u32);
+}
+
+impl StreamFrame for Frame {
+    fn delay_ms(&self) -> u32 {
+        self.delay_ms
+    }
+
+    fn add_delay(&mut self, extra_ms: u32) {
+        self.delay_ms = self.delay_ms.saturating_add(extra_ms);
+    }
+}
+
 /// Reduce una secuencia de fotogramas a como máximo `max_frames`, repartidos uniformemente y
 /// sumando al fotograma conservado el retardo de los fotogramas saltados para mantener intacta
 /// la duración total de la animación.
-fn subsample_frames(frames: Vec<Frame>, max_frames: usize) -> Vec<Frame> {
+fn subsample_frames<T: StreamFrame>(frames: Vec<T>, max_frames: usize) -> Vec<T> {
     let total = frames.len();
     if total <= max_frames {
         return frames;
@@ -79,7 +94,7 @@ fn subsample_frames(frames: Vec<Frame>, max_frames: usize) -> Vec<Frame> {
         };
         for _ in (start + 1)..end {
             if let Some(skipped) = iter.next() {
-                kept.delay_ms = kept.delay_ms.saturating_add(skipped.delay_ms);
+                kept.add_delay(skipped.delay_ms());
             }
         }
         out.push(kept);
@@ -87,34 +102,100 @@ fn subsample_frames(frames: Vec<Frame>, max_frames: usize) -> Vec<Frame> {
     out
 }
 
+/// Fusiona en su sitio pares contiguos `(0, 1), (2, 3), ...` sumando el retardo del segundo
+/// sobre el primero y liberando de inmediato los fotogramas descartados.
+fn compact_pairs<T: StreamFrame>(buf: &mut Vec<T>) {
+    let pairs = buf.len() / 2;
+    for i in 0..pairs {
+        let second_delay = buf[2 * i + 1].delay_ms();
+        buf.swap(i, 2 * i);
+        buf[i].add_delay(second_delay);
+    }
+    if buf.len() % 2 == 1 {
+        let last = buf.len() - 1;
+        buf.swap(pairs, last);
+    }
+    buf.truncate(buf.len().div_ceil(2));
+}
+
+/// Lee un iterador de fotogramas manteniendo en memoria como máximo `2 * max_frames` elementos
+/// mediante compactación progresiva por pares (doblando el paso) y una pasada final a `<= max_frames`.
+fn stream_subsample_frames<Raw, Out, E>(
+    mut iter: impl Iterator<Item = Result<Raw, E>>,
+    max_frames: usize,
+    max_raw_frames: usize,
+    raw_delay: impl Fn(&Raw) -> u32,
+    mut into_out: impl FnMut(Raw) -> Out,
+) -> Result<Vec<Out>, E>
+where
+    Out: StreamFrame,
+{
+    if max_frames == 0 || max_raw_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = max_frames.saturating_mul(2);
+    let mut buf: Vec<Out> = Vec::new();
+    let mut step = 1usize;
+    let mut skip = 0usize;
+
+    for _ in 0..max_raw_frames {
+        if buf.len() == cap {
+            compact_pairs(&mut buf);
+            step = step.saturating_mul(2);
+        }
+        let Some(raw) = iter.next() else {
+            break;
+        };
+        let raw = raw?;
+        if skip > 0 {
+            if let Some(last) = buf.last_mut() {
+                last.add_delay(raw_delay(&raw));
+            }
+            skip -= 1;
+        } else {
+            buf.push(into_out(raw));
+            skip = step - 1;
+        }
+    }
+
+    Ok(subsample_frames(buf, max_frames))
+}
+
+fn normalized_delay_ms(f: &image::Frame) -> u32 {
+    let (num, den) = f.delay().numer_denom_ms();
+    let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
+    if ms <= MIN_HEADER_DELAY_MS {
+        DEFAULT_FRAME_DELAY_MS
+    } else {
+        ms
+    }
+}
+
 fn decode_anim_frames(
     frames: image::Frames<'_>,
     max: (u32, u32),
     animated: bool,
 ) -> anyhow::Result<Vec<Frame>> {
-    let mut out = Vec::new();
-    let limit = if animated { MAX_RAW_ANIM_FRAMES } else { 1 };
-    for f in frames.take(limit) {
-        let f = f?;
-        let (num, den) = f.delay().numer_denom_ms();
-        let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
-        // Reducimos cada fotograma al vuelo antes de guardarlo para no retener
-        // cientos de fotogramas a resolución completa en memoria.
-        let image = fit(f.into_buffer(), max);
-        out.push(Frame {
-            delay_ms: if ms <= MIN_HEADER_DELAY_MS {
-                DEFAULT_FRAME_DELAY_MS
-            } else {
-                ms
-            },
-            image,
-        });
-    }
-    Ok(if animated {
-        subsample_frames(out, MAX_ANIM_FRAMES)
+    let (max_frames, max_raw) = if animated {
+        (MAX_ANIM_FRAMES, MAX_RAW_ANIM_FRAMES)
     } else {
-        out
-    })
+        (1, 1)
+    };
+    Ok(stream_subsample_frames(
+        frames,
+        max_frames,
+        max_raw,
+        normalized_delay_ms,
+        |f| {
+            let delay_ms = normalized_delay_ms(&f);
+            // Reducimos cada fotograma al vuelo antes de guardarlo para no retener
+            // fotogramas a resolución completa ni más de 2 * MAX_ANIM_FRAMES en memoria.
+            Frame {
+                image: fit(f.into_buffer(), max),
+                delay_ms,
+            }
+        },
+    )?)
 }
 
 fn static_frame(img: image::DynamicImage, max: (u32, u32)) -> Vec<Frame> {
@@ -339,5 +420,156 @@ mod tests {
                 "duración total alterada para {count} fotogramas"
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct LiveTracker {
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl LiveTracker {
+        fn new() -> Self {
+            Self {
+                live: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn spawn(&self, delay_ms: u32) -> TrackedFrame {
+            use std::sync::atomic::Ordering;
+            let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            TrackedFrame {
+                delay_ms,
+                live: std::sync::Arc::clone(&self.live),
+            }
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn live(&self) -> usize {
+            self.live.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct TrackedFrame {
+        delay_ms: u32,
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackedFrame {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StreamFrame for TrackedFrame {
+        fn delay_ms(&self) -> u32 {
+            self.delay_ms
+        }
+
+        fn add_delay(&mut self, extra_ms: u32) {
+            self.delay_ms = self.delay_ms.saturating_add(extra_ms);
+        }
+    }
+
+    #[test]
+    fn stream_subsample_never_retains_more_than_2x_max_frames() {
+        for count in [181usize, 500, 2048] {
+            let tracker = LiveTracker::new();
+            let iter = (0..count).map(|i| Ok::<_, ()>(tracker.spawn(20 + (i as u32 % 7) * 10)));
+            let out = stream_subsample_frames(
+                iter,
+                MAX_ANIM_FRAMES,
+                MAX_RAW_ANIM_FRAMES,
+                |f| f.delay_ms,
+                |f| f,
+            )
+            .expect("sin error");
+            assert!(
+                tracker.peak() <= 2 * MAX_ANIM_FRAMES,
+                "pico de fotogramas retenidos ({}) supera {} para {count} entradas",
+                tracker.peak(),
+                2 * MAX_ANIM_FRAMES
+            );
+            assert!(out.len() <= MAX_ANIM_FRAMES);
+            drop(out);
+            assert_eq!(tracker.live(), 0);
+        }
+    }
+
+    #[test]
+    fn stream_subsample_preserves_total_delay_across_counts_and_variable_delays() {
+        for count in [1usize, 45, 90, 91, 180, 181, 500, 2048] {
+            let delays: Vec<u32> = (0..count)
+                .map(|i| match i % 5 {
+                    0 => 20,
+                    1 => 30,
+                    2 => 100,
+                    3 => 40,
+                    _ => 70,
+                })
+                .collect();
+            let expected_total: u32 = delays.iter().sum();
+            let tracker = LiveTracker::new();
+            let iter = delays.iter().map(|&d| Ok::<_, ()>(tracker.spawn(d)));
+            let out = stream_subsample_frames(
+                iter,
+                MAX_ANIM_FRAMES,
+                MAX_RAW_ANIM_FRAMES,
+                |f| f.delay_ms,
+                |f| f,
+            )
+            .expect("sin error");
+            if count <= MAX_ANIM_FRAMES {
+                let got_delays: Vec<u32> = out.iter().map(|f| f.delay_ms).collect();
+                assert_eq!(got_delays, delays);
+            } else {
+                assert!(out.len() <= MAX_ANIM_FRAMES);
+            }
+            let got_total: u32 = out.iter().map(|f| f.delay_ms).sum();
+            assert_eq!(
+                got_total, expected_total,
+                "duración total alterada para {count} fotogramas"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_subsample_stops_reading_at_max_raw_frames() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tracker = LiveTracker::new();
+        let tracker_ref = tracker.clone();
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let reads_ref = std::sync::Arc::clone(&reads);
+        let iter = (0..2500usize).map(move |i| {
+            reads_ref.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(tracker_ref.spawn(20 + (i as u32 % 4) * 15))
+        });
+        let expected_total: u32 = (0..MAX_RAW_ANIM_FRAMES)
+            .map(|i| 20 + (i as u32 % 4) * 15)
+            .sum();
+
+        let out = stream_subsample_frames(
+            iter,
+            MAX_ANIM_FRAMES,
+            MAX_RAW_ANIM_FRAMES,
+            |f| f.delay_ms,
+            |f| f,
+        )
+        .expect("sin error");
+
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            MAX_RAW_ANIM_FRAMES,
+            "debe dejar de leer al llegar a MAX_RAW_ANIM_FRAMES"
+        );
+        assert!(out.len() <= MAX_ANIM_FRAMES);
+        assert!(tracker.peak() <= 2 * MAX_ANIM_FRAMES);
+        assert_eq!(out.iter().map(|f| f.delay_ms).sum::<u32>(), expected_total);
     }
 }
