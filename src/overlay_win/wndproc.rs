@@ -173,8 +173,9 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
         }
         WM_CAPTURECHANGED => {
             if let Ok(mut inner) = rc.try_borrow_mut() {
-                inner.dragging = None;
+                inner.on_capture_changed();
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_SHOWWINDOW => {

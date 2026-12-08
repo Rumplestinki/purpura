@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use super::layout::{OverlayLayout, format_clock, seek_target};
 use super::model::{ControlHit, FadeDir, OverlayAction, OverlayViewState, TimelineState};
 use super::render::{D2dSurface, RenderError};
-use super::{GO_LIVE_MARGIN_SECS, TRACK_PAD_X, VOL_PAD_X};
+use super::{DRAG_RASTER_MS, GO_LIVE_MARGIN_SECS, TRACK_PAD_X, VOL_PAD_X};
 use crate::win::{PixelRect, RawHwnd};
 
 const RENDER_WARN_COOLDOWN: Duration = Duration::from_secs(30);
@@ -35,12 +35,15 @@ pub(super) struct OverlayInner {
     pub(super) leave_timer_on: bool,
     pub(super) tooltip_timer_on: bool,
     pub(super) timeline_timer_on: bool,
+    pub(super) timeline_timer_ms: u32,
     pub(super) tooltip_visible: bool,
     pub(super) tracking_overlay: bool,
     pub(super) hovered: Option<ControlHit>,
     pub(super) hover_x: f32,
     pub(super) dragging: Option<ControlHit>,
     pub(super) last_vol_send: Instant,
+    pub(super) vol_drag_pending_send: bool,
+    pub(super) last_drag_raster: Option<Instant>,
     pub(super) dirty_raster: bool,
     pub(super) on_action: SharedActionSink,
     pub(super) sampler: Option<SharedTimelineSampler>,
@@ -170,12 +173,24 @@ impl OverlayInner {
                 &self.state,
                 self.timeline.live,
             );
+            self.start_timeline_timer();
         }
         if self.alpha > 0 {
             let alpha = self.alpha;
             self.rerender_and_push_alpha(alpha);
         } else {
             self.dirty_raster = true;
+        }
+    }
+
+    pub(super) fn rerender_drag_throttled(&mut self) {
+        self.dirty_raster = true;
+        let ready = self
+            .last_drag_raster
+            .is_none_or(|t| t.elapsed().as_millis() >= DRAG_RASTER_MS);
+        if ready {
+            self.last_drag_raster = Some(Instant::now());
+            self.rerender_and_push_alpha(255);
         }
     }
 

@@ -148,20 +148,16 @@ impl D2dSurface {
             match hit {
                 ControlHit::PlayPause => {
                     if state.paused {
-                        let _ = self.draw_play_icon(r, s, fg);
+                        self.draw_play_icon(r, fg);
                     } else {
                         self.draw_pause_icon(r, s, fg);
                     }
                 }
-                ControlHit::SkipBack => {
-                    let _ = self.draw_skip_icon(r, s, -1.0, fg);
-                }
-                ControlHit::SkipFwd => {
-                    let _ = self.draw_skip_icon(r, s, 1.0, fg);
-                }
+                ControlHit::SkipBack => self.draw_skip_icon(r, false, fg),
+                ControlHit::SkipFwd => self.draw_skip_icon(r, true, fg),
                 ControlHit::Mute => {
                     let muted = state.muted || state.volume <= 0.0;
-                    let _ = self.draw_speaker_icon(r, s, muted, fg);
+                    self.draw_speaker_icon(r, s, muted, fg);
                 }
                 ControlHit::VolumeSlider => {
                     let vol_active = hovered == Some(ControlHit::VolumeSlider)
@@ -189,12 +185,8 @@ impl D2dSurface {
                 }
                 ControlHit::Clip => self.draw_clip_icon(r, s, fg),
                 ControlHit::Pip => self.draw_pip_icon(r, s, fg),
-                ControlHit::Listen => {
-                    let _ = self.draw_headphones_icon(r, s, fg);
-                }
-                ControlHit::Chat => {
-                    let _ = self.draw_chat_icon(r, s, fg);
-                }
+                ControlHit::Listen => self.draw_headphones_icon(r, s, fg),
+                ControlHit::Chat => self.draw_chat_icon(r, s, fg),
                 ControlHit::Theater => self.draw_theater_icon(r, s, fg),
                 ControlHit::MoreMenu => self.draw_more_icon(r, s, fg),
                 ControlHit::Fullscreen => self.draw_fullscreen_icon(r, s, state.fullscreen, fg),

@@ -63,11 +63,11 @@ impl OverlayInner {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.ensure_z_order();
-        self.start_timeline_timer();
         if self.state.reduce_animations {
             self.stop_fade_timer();
             self.fade_dir = FadeDir::None;
             self.push_alpha(255);
+            self.start_timeline_timer();
         } else if self.alpha < 255 && self.fade_dir != FadeDir::In {
             self.fade_dir = FadeDir::In;
             self.fade_from = self.alpha.max(1);
@@ -75,7 +75,10 @@ impl OverlayInner {
             if self.alpha == 0 {
                 self.push_alpha(1);
             }
+            self.start_timeline_timer();
             Self::set_timer(self.hwnd, &mut self.fade_timer_on, TIMER_FADE, FADE_TICK_MS);
+        } else {
+            self.start_timeline_timer();
         }
     }
 
@@ -103,6 +106,7 @@ impl OverlayInner {
         self.stop_all_timers();
         self.tooltip_visible = false;
         self.hovered = None;
+        self.dirty_raster = true;
         self.push_alpha(0);
         // SAFETY: `self.hwnd` es nuestra ventana hija viva.
         unsafe {
@@ -112,6 +116,8 @@ impl OverlayInner {
 
     pub(super) fn suspend_now(&mut self) {
         if self.dragging.take().is_some() {
+            self.last_drag_raster = None;
+            self.vol_drag_pending_send = false;
             // SAFETY: liberamos captura del ratón si estuviera activa.
             unsafe {
                 let _ = ReleaseCapture();

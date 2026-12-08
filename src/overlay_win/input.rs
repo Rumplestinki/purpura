@@ -4,10 +4,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 
-use super::GO_LIVE_MARGIN_SECS;
 use super::layout::seek_target;
 use super::model::{ControlHit, OverlayAction};
 use super::state::OverlayInner;
+use super::{GO_LIVE_MARGIN_SECS, VOL_DRAG_SEND_MS};
 
 impl OverlayInner {
     pub(super) fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -34,16 +34,18 @@ impl OverlayInner {
                 ControlHit::SeekBar => {
                     let frac = self.seek_frac_at(x);
                     self.apply_seek_preview(frac);
-                    self.rerender_and_push_alpha(255);
+                    self.rerender_drag_throttled();
                 }
                 ControlHit::VolumeSlider => {
                     let vol = self.volume_at(x);
                     if (vol - self.state.volume).abs() >= 0.5 || self.state.muted {
                         self.state.volume = vol;
                         self.state.muted = false;
-                        self.rerender_and_push_alpha(255);
-                        if self.last_vol_send.elapsed().as_millis() >= 40 {
+                        self.vol_drag_pending_send = true;
+                        self.rerender_drag_throttled();
+                        if self.last_vol_send.elapsed().as_millis() >= VOL_DRAG_SEND_MS {
                             self.last_vol_send = Instant::now();
+                            self.vol_drag_pending_send = false;
                             self.queue_action(OverlayAction::SetVolume(vol));
                         }
                     }
@@ -107,6 +109,7 @@ impl OverlayInner {
                 }
                 let frac = self.seek_frac_at(x);
                 self.apply_seek_preview(frac);
+                self.last_drag_raster = Some(Instant::now());
                 self.rerender_and_push_alpha(255);
             }
             Some(ControlHit::VolumeSlider) => {
@@ -121,6 +124,8 @@ impl OverlayInner {
                 self.state.volume = vol;
                 self.state.muted = false;
                 self.last_vol_send = Instant::now();
+                self.vol_drag_pending_send = false;
+                self.last_drag_raster = Some(Instant::now());
                 self.rerender_and_push_alpha(255);
                 self.queue_action(OverlayAction::SetVolume(vol));
             }
@@ -146,6 +151,7 @@ impl OverlayInner {
         let Some(drag) = self.dragging.take() else {
             return;
         };
+        self.last_drag_raster = None;
         // SAFETY: liberamos la captura iniciada en `on_lbutton_down`.
         unsafe {
             let _ = ReleaseCapture();
@@ -153,6 +159,7 @@ impl OverlayInner {
         match drag {
             ControlHit::SeekBar if self.timeline.hi > self.timeline.lo => {
                 let frac = self.seek_frac_at(x);
+                self.apply_seek_preview(frac);
                 let t_at = self.timeline.lo
                     + f64::from(frac.clamp(0.0, 1.0)) * (self.timeline.hi - self.timeline.lo);
                 if self.timeline.live && t_at >= self.timeline.hi - GO_LIVE_MARGIN_SECS {
@@ -168,14 +175,33 @@ impl OverlayInner {
                 let vol = self.volume_at(x);
                 self.state.volume = vol;
                 self.state.muted = false;
+                self.vol_drag_pending_send = false;
                 self.queue_action(OverlayAction::SetVolume(vol));
             }
             _ => {}
         }
         if self.alpha > 0 {
             self.rerender_and_push_alpha(self.alpha);
+        } else {
+            self.dirty_raster = true;
         }
         self.start_autohide_timer();
+    }
+
+    pub(super) fn on_capture_changed(&mut self) {
+        if let Some(drag) = self.dragging.take() {
+            self.last_drag_raster = None;
+            if drag == ControlHit::VolumeSlider && self.vol_drag_pending_send {
+                self.vol_drag_pending_send = false;
+                self.queue_action(OverlayAction::SetVolume(self.state.volume));
+            }
+            self.dirty_raster = true;
+            if self.alpha > 0 {
+                let alpha = self.alpha;
+                self.rerender_and_push_alpha(alpha);
+            }
+            self.start_autohide_timer();
+        }
     }
 
     pub(super) fn on_dblclick(&mut self, x: f32, y: f32) {
@@ -195,9 +221,8 @@ impl OverlayInner {
     }
 
     pub(super) fn on_wheel(&mut self, delta: i32) {
-        let total = self.wheel_rest + delta;
-        self.wheel_rest = total % 120;
-        let steps = total / 120;
+        let (steps, rest) = crate::win::wheel_steps(self.wheel_rest, delta);
+        self.wheel_rest = rest;
         if steps != 0 {
             self.queue_action(OverlayAction::VolumeWheel(steps));
         }

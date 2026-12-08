@@ -73,7 +73,7 @@ const WHEEL_NOTCH: i32 = 120;
 
 /// Suma el giro de rueda al resto pendiente y devuelve (pasos completos, nuevo resto). Las
 /// ruedas de alta resolución y los touchpads mandan fracciones de muesca.
-fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
+pub fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
     let total = rest + delta;
     (total / WHEEL_NOTCH, total % WHEEL_NOTCH)
 }

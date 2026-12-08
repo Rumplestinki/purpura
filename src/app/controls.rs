@@ -52,21 +52,21 @@ const LIVE_EDGE_MARGIN_SECS: f64 = 6.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Timeline {
     /// Extremo izquierdo visible de la barra (segundos).
-    pub lo: f64,
+    pub(super) lo: f64,
     /// Extremo derecho visible de la barra (segundos).
-    pub hi: f64,
+    pub(super) hi: f64,
     /// Inicio del tramo realmente disponible en el búfer (en VOD/clips coincide con `lo`).
-    pub buf_lo: f64,
+    pub(super) buf_lo: f64,
     /// Posición real del reproductor (segundos).
-    pub pos: f64,
+    pub(super) pos: f64,
     /// Fracción [0, 1] donde empieza el tramo disponible del búfer (0.0 en VOD/clips).
-    pub buf_start_frac: f32,
+    pub(super) buf_start_frac: f32,
     /// Fracción [0, 1] del tirador y del tramo reproducido (1.0 en el borde del directo).
-    pub pos_frac: f32,
+    pub(super) pos_frac: f32,
     /// Indica si la reproducción va al día con el borde del directo.
-    pub at_live: bool,
+    pub(super) at_live: bool,
     /// `true` en directos; `false` en VOD y clips.
-    pub live: bool,
+    pub(super) live: bool,
 }
 
 /// Acción al pulsar sobre la línea de tiempo.

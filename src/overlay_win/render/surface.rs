@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 use super::brushes::{CachedBrushes, CachedFormats};
+use super::icons::CachedIcons;
 use crate::overlay_win::layout::OverlayLayout;
 use crate::overlay_win::model::{ControlHit, OverlayViewState, TimelineState};
 
@@ -81,6 +82,7 @@ pub(in crate::overlay_win) struct D2dSurface {
     pub(super) dc_target: ID2D1DCRenderTarget,
     pub(super) brushes: CachedBrushes,
     pub(super) formats: CachedFormats,
+    pub(super) icons: CachedIcons,
     mem_dc: MemDcGuard,
     pub(in crate::overlay_win) bitmap: Option<HBITMAP>,
     pub(super) old_obj: Option<HGDIOBJ>,
@@ -112,12 +114,14 @@ impl D2dSurface {
         let mem_dc = MemDcGuard::create()?;
         let brushes = CachedBrushes::new(&dc_target, initial_state)?;
         let formats = CachedFormats::new(&dwrite_factory, 1.0)?;
+        let icons = CachedIcons::new(&d2d_factory, 1.0)?;
         Ok(Self {
             d2d_factory,
             dwrite_factory,
             dc_target,
             brushes,
             formats,
+            icons,
             mem_dc,
             bitmap: None,
             old_obj: None,
@@ -193,10 +197,13 @@ impl D2dSurface {
         }
     }
 
-    pub(super) fn ensure_formats(&mut self, ppp: f32) -> anyhow::Result<()> {
+    pub(super) fn ensure_scale_resources(&mut self, ppp: f32) -> anyhow::Result<()> {
         let want = (ppp.max(0.5) * 1000.0).round() as i32;
         if self.formats.ppp_milli != want {
             self.formats = CachedFormats::new(&self.dwrite_factory, ppp)?;
+        }
+        if self.icons.ppp_milli != want {
+            self.icons = CachedIcons::new(&self.d2d_factory, ppp)?;
         }
         Ok(())
     }
@@ -231,7 +238,7 @@ impl D2dSurface {
     ) -> Result<(), RenderError> {
         self.ensure_size(layout.w, layout.h)
             .map_err(RenderError::Other)?;
-        self.ensure_formats(layout.ppp)
+        self.ensure_scale_resources(layout.ppp)
             .map_err(RenderError::Other)?;
         self.brushes.sync_theme(state);
 

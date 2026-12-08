@@ -4,8 +4,9 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, KillTim
 use super::model::{ControlHit, FadeDir};
 use super::state::OverlayInner;
 use super::{
-    AUTOHIDE_MS, FADE_IN_MS, FADE_OUT_MS, LEAVE_HIDE_MS, TIMELINE_TICK_MS, TIMER_AUTOHIDE,
-    TIMER_FADE, TIMER_LEAVE, TIMER_TIMELINE, TIMER_TOOLTIP, TOOLTIP_DELAY_MS,
+    AUTOHIDE_MS, FADE_IN_MS, FADE_OUT_MS, LEAVE_HIDE_MS, TIMELINE_PAUSED_LIVE_TICK_MS,
+    TIMELINE_TICK_MS, TIMER_AUTOHIDE, TIMER_FADE, TIMER_LEAVE, TIMER_TIMELINE, TIMER_TOOLTIP,
+    TOOLTIP_DELAY_MS,
 };
 
 impl OverlayInner {
@@ -83,18 +84,27 @@ impl OverlayInner {
             self.stop_timeline_timer();
             return;
         }
-        if !self.timeline_timer_on && self.alpha > 0 && self.fade_dir != FadeDir::Out {
-            Self::set_timer(
-                self.hwnd,
-                &mut self.timeline_timer_on,
-                TIMER_TIMELINE,
-                TIMELINE_TICK_MS,
-            );
+        if self.alpha > 0 && self.fade_dir != FadeDir::Out {
+            let want_ms = if self.state.paused {
+                TIMELINE_PAUSED_LIVE_TICK_MS
+            } else {
+                TIMELINE_TICK_MS
+            };
+            if !self.timeline_timer_on || self.timeline_timer_ms != want_ms {
+                Self::set_timer(
+                    self.hwnd,
+                    &mut self.timeline_timer_on,
+                    TIMER_TIMELINE,
+                    want_ms,
+                );
+                self.timeline_timer_ms = want_ms;
+            }
         }
     }
 
     pub(super) fn stop_timeline_timer(&mut self) {
         Self::kill_timer(self.hwnd, &mut self.timeline_timer_on, TIMER_TIMELINE);
+        self.timeline_timer_ms = 0;
     }
 
     pub(super) fn stop_all_timers(&mut self) {

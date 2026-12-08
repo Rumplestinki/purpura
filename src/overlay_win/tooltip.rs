@@ -109,7 +109,7 @@ impl OverlayInner {
                     "Pantalla completa (F)".to_string()
                 }
             }
-            ControlHit::SeekBar => unreachable!(),
+            ControlHit::SeekBar => return None,
         };
         Some((text, cx))
     }

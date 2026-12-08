@@ -57,6 +57,9 @@ const AUTOHIDE_MS: u32 = 3000;
 const LEAVE_HIDE_MS: u32 = 80;
 const TOOLTIP_DELAY_MS: u32 = 400;
 const TIMELINE_TICK_MS: u32 = 333;
+const TIMELINE_PAUSED_LIVE_TICK_MS: u32 = 1000;
+const VOL_DRAG_SEND_MS: u128 = 100;
+const DRAG_RASTER_MS: u128 = 16;
 
 /// Altura lógica de la capa (franja de controles abajo + degradado + hueco superior para tooltips).
 pub const OVERLAY_LOGICAL_H: f32 = 100.0;
@@ -195,12 +198,15 @@ impl OverlayWindow {
             leave_timer_on: false,
             tooltip_timer_on: false,
             timeline_timer_on: false,
+            timeline_timer_ms: 0,
             tooltip_visible: false,
             tracking_overlay: false,
             hovered: None,
             hover_x: 0.0,
             dragging: None,
             last_vol_send: Instant::now(),
+            vol_drag_pending_send: false,
+            last_drag_raster: None,
             dirty_raster: true,
             on_action: Rc::from(on_action),
             sampler: sampler.map(Rc::from),
@@ -356,7 +362,11 @@ impl OverlayWindow {
             if is_paused {
                 inner.stop_autohide_timer();
                 inner.stop_leave_timer();
-                if !inner.timeline.live {
+                if inner.timeline.live {
+                    if !was_paused && inner.alpha > 0 {
+                        inner.start_timeline_timer();
+                    }
+                } else {
                     inner.stop_timeline_timer();
                 }
                 if !was_paused && inner.alpha < 255 {
@@ -413,13 +423,6 @@ impl OverlayWindow {
         let Ok(mut inner) = self.inner.try_borrow_mut() else {
             return;
         };
-        if inner.alpha == 0 {
-            if !inner.last_cut.2.is_empty() {
-                crate::win::cut_holes(raw(self.hwnd), 0, 0, &[]);
-                inner.last_cut = (0, 0, Vec::new());
-            }
-            return;
-        }
         let vr = inner.client_rect;
         let holes = crate::win::holes_in(vr, overlays_in_main);
         let want = if holes.is_empty() {

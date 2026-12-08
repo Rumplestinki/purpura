@@ -1,44 +1,201 @@
-use windows::Foundation::Numerics::Vector2;
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN,
+    D2D_RECT_F, D2D1_FIGURE_BEGIN, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
 };
-use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Factory, ID2D1GeometrySink, ID2D1PathGeometry,
+    ID2D1SolidColorBrush,
+};
 
 use super::surface::D2dSurface;
 
+fn pt(x: f32, y: f32) -> Vector2 {
+    Vector2 { x, y }
+}
+
+fn translation(tx: f32, ty: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        m31: tx,
+        m32: ty,
+    }
+}
+
+fn rounded(left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+unsafe fn add_polyline(
+    sink: &ID2D1GeometrySink,
+    pts: &[Vector2],
+    begin: D2D1_FIGURE_BEGIN,
+    end: D2D1_FIGURE_END,
+) {
+    if let Some((&first, rest)) = pts.split_first() {
+        // SAFETY: `sink` está abierto y pertenece a la geometría en construcción.
+        unsafe {
+            sink.BeginFigure(first, begin);
+            for &p in rest {
+                sink.AddLine(p);
+            }
+            sink.EndFigure(end);
+        }
+    }
+}
+
+fn build_path(
+    factory: &ID2D1Factory,
+    fill: impl FnOnce(&ID2D1GeometrySink),
+) -> anyhow::Result<ID2D1PathGeometry> {
+    // SAFETY: `factory` es una factoría Direct2D válida; la geometría se cierra antes de devolverla.
+    unsafe {
+        let geom = factory.CreatePathGeometry()?;
+        let sink = geom.Open()?;
+        fill(&sink);
+        sink.Close()?;
+        Ok(geom)
+    }
+}
+
+pub(super) struct CachedIcons {
+    pub(super) ppp_milli: i32,
+    play: ID2D1PathGeometry,
+    skip_back: ID2D1PathGeometry,
+    skip_fwd: ID2D1PathGeometry,
+    speaker: ID2D1PathGeometry,
+    headphones: ID2D1PathGeometry,
+    chat: ID2D1PathGeometry,
+}
+
+impl CachedIcons {
+    pub(super) fn new(factory: &ID2D1Factory, ppp: f32) -> anyhow::Result<Self> {
+        let s = ppp.max(0.5);
+        let play = {
+            let dx = 5.5 * s;
+            let dy = 6.5 * s;
+            build_path(factory, |sink| unsafe {
+                add_polyline(
+                    sink,
+                    &[pt(-dx * 0.7, -dy), pt(dx, 0.0), pt(-dx * 0.7, dy)],
+                    D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_FIGURE_END_CLOSED,
+                );
+            })?
+        };
+
+        let make_skip = |dir: f32| -> anyhow::Result<ID2D1PathGeometry> {
+            let tw = 5.2 * s * dir;
+            let th = 4.6 * s;
+            build_path(factory, |sink| unsafe {
+                for offset in [-3.2 * s * dir, 2.2 * s * dir] {
+                    let x0 = offset - tw * 0.5;
+                    let x1 = offset + tw * 0.5;
+                    add_polyline(
+                        sink,
+                        &[pt(x0, -th), pt(x1, 0.0), pt(x0, th)],
+                        D2D1_FIGURE_BEGIN_FILLED,
+                        D2D1_FIGURE_END_CLOSED,
+                    );
+                }
+            })
+        };
+
+        let speaker = build_path(factory, |sink| unsafe {
+            add_polyline(
+                sink,
+                &[
+                    pt(-5.5 * s, -2.6 * s),
+                    pt(-2.4 * s, -2.6 * s),
+                    pt(1.5 * s, -6.0 * s),
+                    pt(1.5 * s, 6.0 * s),
+                    pt(-2.4 * s, 2.6 * s),
+                    pt(-5.5 * s, 2.6 * s),
+                ],
+                D2D1_FIGURE_BEGIN_FILLED,
+                D2D1_FIGURE_END_CLOSED,
+            );
+        })?;
+
+        let headphones = build_path(factory, |sink| unsafe {
+            add_polyline(
+                sink,
+                &[
+                    pt(-5.5 * s, 0.5 * s),
+                    pt(-5.5 * s, -3.2 * s),
+                    pt(-2.6 * s, -5.6 * s),
+                    pt(2.6 * s, -5.6 * s),
+                    pt(5.5 * s, -3.2 * s),
+                    pt(5.5 * s, 0.5 * s),
+                ],
+                D2D1_FIGURE_BEGIN_HOLLOW,
+                D2D1_FIGURE_END_OPEN,
+            );
+        })?;
+
+        let chat = build_path(factory, |sink| unsafe {
+            add_polyline(
+                sink,
+                &[
+                    pt(-6.5 * s, -4.8 * s),
+                    pt(6.5 * s, -4.8 * s),
+                    pt(6.5 * s, 3.4 * s),
+                    pt(0.8 * s, 3.4 * s),
+                    pt(-3.2 * s, 6.4 * s),
+                    pt(-3.2 * s, 3.4 * s),
+                    pt(-6.5 * s, 3.4 * s),
+                ],
+                D2D1_FIGURE_BEGIN_FILLED,
+                D2D1_FIGURE_END_CLOSED,
+            );
+        })?;
+
+        Ok(Self {
+            ppp_milli: (s * 1000.0).round() as i32,
+            play,
+            skip_back: make_skip(-1.0)?,
+            skip_fwd: make_skip(1.0)?,
+            speaker,
+            headphones,
+            chat,
+        })
+    }
+}
+
 impl D2dSurface {
-    pub(super) unsafe fn draw_play_icon(
-        &self,
-        r: D2D_RECT_F,
-        s: f32,
-        brush: &ID2D1SolidColorBrush,
-    ) -> anyhow::Result<()> {
+    unsafe fn with_translation(&self, tx: f32, ty: f32, draw: impl FnOnce()) {
+        // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
+        unsafe {
+            self.dc_target.SetTransform(&translation(tx, ty));
+        }
+        draw();
+        // SAFETY: restauramos la transformación identidad tras dibujar el icono.
+        unsafe {
+            self.dc_target.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    pub(super) unsafe fn draw_play_icon(&self, r: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5;
-        let dx = 5.5 * s;
-        let dy = 6.5 * s;
-        // SAFETY: construcción y rellenado de geometría Direct2D dentro de `BeginDraw`.
+        // SAFETY: geometría cacheada en `self.icons` dentro de `BeginDraw`/`EndDraw`.
         unsafe {
-            let geom = self.d2d_factory.CreatePathGeometry()?;
-            let sink = geom.Open()?;
-            sink.BeginFigure(
-                Vector2 {
-                    x: cx - dx * 0.7,
-                    y: cy - dy,
-                },
-                D2D1_FIGURE_BEGIN_FILLED,
-            );
-            sink.AddLine(Vector2 { x: cx + dx, y: cy });
-            sink.AddLine(Vector2 {
-                x: cx - dx * 0.7,
-                y: cy + dy,
+            self.with_translation(cx, cy, || {
+                self.dc_target.FillGeometry(&self.icons.play, brush, None);
             });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            self.dc_target.FillGeometry(&geom, brush, None);
         }
-        Ok(())
     }
 
     pub(super) unsafe fn draw_pause_icon(
@@ -55,29 +212,11 @@ impl D2dSurface {
         // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
             self.dc_target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - gap - w,
-                        top: cy - h,
-                        right: cx - gap,
-                        bottom: cy + h,
-                    },
-                    radiusX: 1.0 * s,
-                    radiusY: 1.0 * s,
-                },
+                &rounded(cx - gap - w, cy - h, cx - gap, cy + h, 1.0 * s),
                 brush,
             );
             self.dc_target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx + gap,
-                        top: cy - h,
-                        right: cx + gap + w,
-                        bottom: cy + h,
-                    },
-                    radiusX: 1.0 * s,
-                    radiusY: 1.0 * s,
-                },
+                &rounded(cx + gap, cy - h, cx + gap + w, cy + h, 1.0 * s),
                 brush,
             );
         }
@@ -86,30 +225,22 @@ impl D2dSurface {
     pub(super) unsafe fn draw_skip_icon(
         &self,
         r: D2D_RECT_F,
-        s: f32,
-        dir: f32,
+        forward: bool,
         brush: &ID2D1SolidColorBrush,
-    ) -> anyhow::Result<()> {
+    ) {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5;
-        let tw = 5.2 * s * dir;
-        let th = 4.6 * s;
-        // SAFETY: geometría Direct2D cerrada dentro de `BeginDraw`.
+        let geom = if forward {
+            &self.icons.skip_fwd
+        } else {
+            &self.icons.skip_back
+        };
+        // SAFETY: geometría cacheada en `self.icons` dentro de `BeginDraw`/`EndDraw`.
         unsafe {
-            let geom = self.d2d_factory.CreatePathGeometry()?;
-            let sink = geom.Open()?;
-            for offset in [-3.2 * s * dir, 2.2 * s * dir] {
-                let x0 = cx + offset - tw * 0.5;
-                let x1 = cx + offset + tw * 0.5;
-                sink.BeginFigure(Vector2 { x: x0, y: cy - th }, D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(Vector2 { x: x1, y: cy });
-                sink.AddLine(Vector2 { x: x0, y: cy + th });
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            }
-            sink.Close()?;
-            self.dc_target.FillGeometry(&geom, brush, None);
+            self.with_translation(cx, cy, || {
+                self.dc_target.FillGeometry(geom, brush, None);
+            });
         }
-        Ok(())
     }
 
     pub(super) unsafe fn draw_speaker_icon(
@@ -118,70 +249,30 @@ impl D2dSurface {
         s: f32,
         muted: bool,
         brush: &ID2D1SolidColorBrush,
-    ) -> anyhow::Result<()> {
+    ) {
         let cx = (r.left + r.right) * 0.5 - 1.5 * s;
         let cy = (r.top + r.bottom) * 0.5;
-        // SAFETY: geometría Direct2D dentro de `BeginDraw`.
+        // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
-            let geom = self.d2d_factory.CreatePathGeometry()?;
-            let sink = geom.Open()?;
-            sink.BeginFigure(
-                Vector2 {
-                    x: cx - 5.5 * s,
-                    y: cy - 2.6 * s,
-                },
-                D2D1_FIGURE_BEGIN_FILLED,
-            );
-            sink.AddLine(Vector2 {
-                x: cx - 2.4 * s,
-                y: cy - 2.6 * s,
+            self.with_translation(cx, cy, || {
+                self.dc_target
+                    .FillGeometry(&self.icons.speaker, brush, None);
             });
-            sink.AddLine(Vector2 {
-                x: cx + 1.5 * s,
-                y: cy - 6.0 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx + 1.5 * s,
-                y: cy + 6.0 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx - 2.4 * s,
-                y: cy + 2.6 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx - 5.5 * s,
-                y: cy + 2.6 * s,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            self.dc_target.FillGeometry(&geom, brush, None);
 
             let stroke = 1.6 * s;
             if muted {
                 let x0 = cx + 3.8 * s;
                 let x1 = cx + 8.2 * s;
                 self.dc_target.DrawLine(
-                    Vector2 {
-                        x: x0,
-                        y: cy - 2.4 * s,
-                    },
-                    Vector2 {
-                        x: x1,
-                        y: cy + 2.4 * s,
-                    },
+                    pt(x0, cy - 2.4 * s),
+                    pt(x1, cy + 2.4 * s),
                     brush,
                     stroke,
                     None,
                 );
                 self.dc_target.DrawLine(
-                    Vector2 {
-                        x: x0,
-                        y: cy + 2.4 * s,
-                    },
-                    Vector2 {
-                        x: x1,
-                        y: cy - 2.4 * s,
-                    },
+                    pt(x0, cy + 2.4 * s),
+                    pt(x1, cy - 2.4 * s),
                     brush,
                     stroke,
                     None,
@@ -189,27 +280,15 @@ impl D2dSurface {
             } else {
                 for (dx, dy) in [(4.0 * s, 2.8 * s), (6.6 * s, 5.0 * s)] {
                     self.dc_target.DrawLine(
-                        Vector2 {
-                            x: cx + dx - 0.6 * s,
-                            y: cy - dy,
-                        },
-                        Vector2 {
-                            x: cx + dx + 0.7 * s,
-                            y: cy,
-                        },
+                        pt(cx + dx - 0.6 * s, cy - dy),
+                        pt(cx + dx + 0.7 * s, cy),
                         brush,
                         stroke,
                         None,
                     );
                     self.dc_target.DrawLine(
-                        Vector2 {
-                            x: cx + dx + 0.7 * s,
-                            y: cy,
-                        },
-                        Vector2 {
-                            x: cx + dx - 0.6 * s,
-                            y: cy + dy,
-                        },
+                        pt(cx + dx + 0.7 * s, cy),
+                        pt(cx + dx - 0.6 * s, cy + dy),
                         brush,
                         stroke,
                         None,
@@ -217,7 +296,6 @@ impl D2dSurface {
                 }
             }
         }
-        Ok(())
     }
 
     pub(super) unsafe fn draw_clip_icon(
@@ -228,43 +306,28 @@ impl D2dSurface {
     ) {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5;
-        let box_r = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: cx - 6.5 * s,
-                top: cy - 5.0 * s,
-                right: cx + 6.5 * s,
-                bottom: cy + 5.5 * s,
-            },
-            radiusX: 1.5 * s,
-            radiusY: 1.5 * s,
-        };
+        let box_r = rounded(
+            cx - 6.5 * s,
+            cy - 5.0 * s,
+            cx + 6.5 * s,
+            cy + 5.5 * s,
+            1.5 * s,
+        );
         // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
             self.dc_target
                 .DrawRoundedRectangle(&box_r, brush, 1.5 * s, None);
             self.dc_target.DrawLine(
-                Vector2 {
-                    x: cx - 6.5 * s,
-                    y: cy - 1.4 * s,
-                },
-                Vector2 {
-                    x: cx + 6.5 * s,
-                    y: cy - 1.4 * s,
-                },
+                pt(cx - 6.5 * s, cy - 1.4 * s),
+                pt(cx + 6.5 * s, cy - 1.4 * s),
                 brush,
                 1.3 * s,
                 None,
             );
             for dx in [-3.2 * s, 0.4 * s, 3.6 * s] {
                 self.dc_target.DrawLine(
-                    Vector2 {
-                        x: cx + dx,
-                        y: cy - 5.0 * s,
-                    },
-                    Vector2 {
-                        x: cx + dx - 1.6 * s,
-                        y: cy - 1.4 * s,
-                    },
+                    pt(cx + dx, cy - 5.0 * s),
+                    pt(cx + dx - 1.6 * s, cy - 1.4 * s),
                     brush,
                     1.3 * s,
                     None,
@@ -279,31 +342,19 @@ impl D2dSurface {
         // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
             self.dc_target.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 7.0 * s,
-                        top: cy - 5.2 * s,
-                        right: cx + 7.0 * s,
-                        bottom: cy + 5.2 * s,
-                    },
-                    radiusX: 1.5 * s,
-                    radiusY: 1.5 * s,
-                },
+                &rounded(
+                    cx - 7.0 * s,
+                    cy - 5.2 * s,
+                    cx + 7.0 * s,
+                    cy + 5.2 * s,
+                    1.5 * s,
+                ),
                 brush,
                 1.5 * s,
                 None,
             );
             self.dc_target.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx + 0.5 * s,
-                        top: cy,
-                        right: cx + 5.2 * s,
-                        bottom: cy + 3.6 * s,
-                    },
-                    radiusX: 0.8 * s,
-                    radiusY: 0.8 * s,
-                },
+                &rounded(cx + 0.5 * s, cy, cx + 5.2 * s, cy + 3.6 * s, 0.8 * s),
                 brush,
             );
         }
@@ -314,62 +365,30 @@ impl D2dSurface {
         r: D2D_RECT_F,
         s: f32,
         brush: &ID2D1SolidColorBrush,
-    ) -> anyhow::Result<()> {
+    ) {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5;
-        // SAFETY: geometría Direct2D dentro de `BeginDraw`.
+        // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
-            let geom = self.d2d_factory.CreatePathGeometry()?;
-            let sink = geom.Open()?;
-            sink.BeginFigure(
-                Vector2 {
-                    x: cx - 5.5 * s,
-                    y: cy + 0.5 * s,
-                },
-                D2D1_FIGURE_BEGIN_HOLLOW,
-            );
-            sink.AddLine(Vector2 {
-                x: cx - 5.5 * s,
-                y: cy - 3.2 * s,
+            self.with_translation(cx, cy, || {
+                self.dc_target
+                    .DrawGeometry(&self.icons.headphones, brush, 1.6 * s, None);
             });
-            sink.AddLine(Vector2 {
-                x: cx - 2.6 * s,
-                y: cy - 5.6 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx + 2.6 * s,
-                y: cy - 5.6 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx + 5.5 * s,
-                y: cy - 3.2 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx + 5.5 * s,
-                y: cy + 0.5 * s,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            sink.Close()?;
-            self.dc_target.DrawGeometry(&geom, brush, 1.6 * s, None);
 
             for sign in [-1.0f32, 1.0f32] {
                 let x = cx + sign * 5.2 * s;
                 self.dc_target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: x - 1.6 * s,
-                            top: cy - 0.5 * s,
-                            right: x + 1.6 * s,
-                            bottom: cy + 5.2 * s,
-                        },
-                        radiusX: 1.2 * s,
-                        radiusY: 1.2 * s,
-                    },
+                    &rounded(
+                        x - 1.6 * s,
+                        cy - 0.5 * s,
+                        x + 1.6 * s,
+                        cy + 5.2 * s,
+                        1.2 * s,
+                    ),
                     brush,
                 );
             }
         }
-        Ok(())
     }
 
     pub(super) unsafe fn draw_chat_icon(
@@ -377,49 +396,16 @@ impl D2dSurface {
         r: D2D_RECT_F,
         s: f32,
         brush: &ID2D1SolidColorBrush,
-    ) -> anyhow::Result<()> {
+    ) {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5 - 0.5 * s;
-        // SAFETY: geometría Direct2D dentro de `BeginDraw`.
+        // SAFETY: geometría cacheada en `self.icons` dentro de `BeginDraw`/`EndDraw`.
         unsafe {
-            let geom = self.d2d_factory.CreatePathGeometry()?;
-            let sink = geom.Open()?;
-            sink.BeginFigure(
-                Vector2 {
-                    x: cx - 6.5 * s,
-                    y: cy - 4.8 * s,
-                },
-                D2D1_FIGURE_BEGIN_FILLED,
-            );
-            sink.AddLine(Vector2 {
-                x: cx + 6.5 * s,
-                y: cy - 4.8 * s,
+            self.with_translation(cx, cy, || {
+                self.dc_target
+                    .DrawGeometry(&self.icons.chat, brush, 1.5 * s, None);
             });
-            sink.AddLine(Vector2 {
-                x: cx + 6.5 * s,
-                y: cy + 3.4 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx + 0.8 * s,
-                y: cy + 3.4 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx - 3.2 * s,
-                y: cy + 6.4 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx - 3.2 * s,
-                y: cy + 3.4 * s,
-            });
-            sink.AddLine(Vector2 {
-                x: cx - 6.5 * s,
-                y: cy + 3.4 * s,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            self.dc_target.DrawGeometry(&geom, brush, 1.5 * s, None);
         }
-        Ok(())
     }
 
     pub(super) unsafe fn draw_theater_icon(
@@ -433,16 +419,13 @@ impl D2dSurface {
         // SAFETY: `dc_target` está dentro de `BeginDraw`/`EndDraw`.
         unsafe {
             self.dc_target.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - 7.5 * s,
-                        top: cy - 4.6 * s,
-                        right: cx + 7.5 * s,
-                        bottom: cy + 4.6 * s,
-                    },
-                    radiusX: 1.6 * s,
-                    radiusY: 1.6 * s,
-                },
+                &rounded(
+                    cx - 7.5 * s,
+                    cy - 4.6 * s,
+                    cx + 7.5 * s,
+                    cy + 4.6 * s,
+                    1.6 * s,
+                ),
                 brush,
                 1.6 * s,
                 None,
@@ -464,7 +447,7 @@ impl D2dSurface {
             for dx in [-4.5 * s, 0.0, 4.5 * s] {
                 self.dc_target.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2 { x: cx + dx, y: cy },
+                        point: pt(cx + dx, cy),
                         radiusX: dot_r,
                         radiusY: dot_r,
                     },
@@ -493,26 +476,10 @@ impl D2dSurface {
             for (sx, sy) in corners {
                 let x = cx + sx * e;
                 let y = cy + sy * e;
-                self.dc_target.DrawLine(
-                    Vector2 { x, y },
-                    Vector2 {
-                        x: x - sx * dir * arm,
-                        y,
-                    },
-                    brush,
-                    t,
-                    None,
-                );
-                self.dc_target.DrawLine(
-                    Vector2 { x, y },
-                    Vector2 {
-                        x,
-                        y: y - sy * dir * arm,
-                    },
-                    brush,
-                    t,
-                    None,
-                );
+                self.dc_target
+                    .DrawLine(pt(x, y), pt(x - sx * dir * arm, y), brush, t, None);
+                self.dc_target
+                    .DrawLine(pt(x, y), pt(x, y - sy * dir * arm), brush, t, None);
             }
         }
     }
