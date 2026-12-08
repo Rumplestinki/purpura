@@ -137,8 +137,8 @@ mismo color. Mientras ves un directo la barra lateral queda en avatares para dar
 al vídeo, y el vídeo se ajusta a su proporción sin bandas negras arriba y abajo.
 
 **Vídeos grabados:** velocidad 1× → 1,25× → 1,5× → 1,75× → 2× (clic derecho vuelve a 1×),
-sin columna de chat vacía, y fila **«Continuar viendo»** en Siguiendo con lo que te quedó a
-medias (clic derecho para quitarlo).
+sin columna de chat vacía, y fila **«Continuar viendo»** en Inicio y Siguiendo con lo que te
+quedó a medias (clic derecho para quitarlo).
 
 **Chat:**
 
@@ -171,6 +171,15 @@ medias (clic derecho para quitarlo).
 
 **Lo nuevo:**
 
+- **Inicio y Siguiendo:** pulsa `◆ Purpura` para abrir **Inicio** con directos destacados,
+  recomendaciones según tus categorías seguidas, «Continuar viendo» y categorías populares.
+  **Siguiendo** añade a tus canales en directo y «Continuar viendo» tres secciones nuevas:
+  **vídeos recientes**, **canales en directo que podrían gustarte** (o populares en tu idioma)
+  y **próximos directos** de los próximos 7 días.
+- **Controles sobre el vídeo:** la barra del reproductor se superpone sobre la parte inferior
+  del vídeo al mover el ratón y se oculta sola tras unos segundos sin actividad (se mantiene
+  visible al pausar, arrastrar o abrir un menú). Si la ventana es estrecha y no caben todos
+  los botones, los demás pasan al menú **«⋯»** con su atajo.
 - **Retroceder el directo** hasta 30 min (caché en disco, no en RAM) y volver al directo con `L`.
 - **Clips locales al instante** con `C`: guarda los últimos N segundos en `Videos\Purpura`.
 - **Momentos destacados:** detecta picos del chat (risas, jugadas) y te deja volver a ese
