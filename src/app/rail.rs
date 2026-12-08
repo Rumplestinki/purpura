@@ -239,6 +239,9 @@ impl App {
     ) -> egui::Response {
         let (rect, r) =
             ui.allocate_exact_size(egui::vec2(RAIL_W, RAIL_AVATAR + 8.0), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return r;
+        }
         let face =
             egui::Rect::from_center_size(rect.center(), egui::vec2(RAIL_AVATAR, RAIL_AVATAR));
         if r.hovered() || selected {

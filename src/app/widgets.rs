@@ -75,7 +75,18 @@ pub fn avatar(
     name: &str,
     size: f32,
 ) -> egui::Response {
-    avatar_with(ui, images, url, name, size, true)
+    avatar_with(ui, images, url, name, size, true, ImgKind::Avatar)
+}
+
+/// Como [`avatar`], pero con resolución mayor para cabeceras y fichas de avatar único.
+pub fn avatar_large(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    url: &str,
+    name: &str,
+    size: f32,
+) -> egui::Response {
+    avatar_with(ui, images, url, name, size, true, ImgKind::AvatarLarge)
 }
 
 /// Como [`avatar`], pero la imagen aparece sin fundido (cabeceras del mosaico: ninguna
@@ -87,7 +98,7 @@ pub fn avatar_no_fade(
     name: &str,
     size: f32,
 ) -> egui::Response {
-    avatar_with(ui, images, url, name, size, false)
+    avatar_with(ui, images, url, name, size, false, ImgKind::Avatar)
 }
 
 fn avatar_with(
@@ -97,10 +108,11 @@ fn avatar_with(
     name: &str,
     size: f32,
     fade: bool,
+    kind: ImgKind,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_avatar_with(ui, images, rect, url, name, fade);
+        paint_avatar_with(ui, images, rect, url, name, fade, kind);
     }
     resp
 }
@@ -113,7 +125,7 @@ pub fn paint_avatar(
     url: &str,
     name: &str,
 ) {
-    paint_avatar_with(ui, images, rect, url, name, true);
+    paint_avatar_with(ui, images, rect, url, name, true, ImgKind::Avatar);
 }
 
 fn paint_avatar_with(
@@ -123,13 +135,12 @@ fn paint_avatar_with(
     url: &str,
     name: &str,
     fade: bool,
+    kind: ImgKind,
 ) {
-    // `get` antes de mirar la visibilidad: como hasta ahora, la barra lateral pide (y mantiene
-    // en caché) también los avatares fuera de la vista; sólo se salta el fundido y el pintado.
-    let tex = images.get(url, ImgKind::Avatar).map(|(tex, _)| tex);
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let tex = images.get(url, kind).map(|(tex, _)| tex);
     let size = rect.width();
     let radius = CornerRadius::same((size / 2.0) as u8);
     let initial = |p: &egui::Painter| {

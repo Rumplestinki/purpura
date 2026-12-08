@@ -45,7 +45,7 @@ fn video_thumbnail_url(v: &helix::Video) -> String {
     if v.thumbnail_url.is_empty() || v.thumbnail_url.contains("404_processing") {
         String::new()
     } else {
-        v.thumbnail(440, 248)
+        v.thumbnail(384, 216)
     }
 }
 

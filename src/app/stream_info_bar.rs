@@ -574,7 +574,7 @@ fn avatar_block(
     d: &InfoData,
     action: &mut Option<InfoAction>,
 ) {
-    let r = widgets::avatar(ui, images, &d.avatar, &d.login, AVATAR)
+    let r = widgets::avatar_large(ui, images, &d.avatar, &d.login, AVATAR)
         .on_hover_text("Ver canal, vídeos y clips");
     if r.clicked() {
         *action = Some(InfoAction::Channel);
