@@ -5,7 +5,7 @@ mod widgets;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-pub(super) use surface::D2dSurface;
+pub(super) use surface::{D2dSurface, RenderError};
 
 fn color_f(rgb: [u8; 3], a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {

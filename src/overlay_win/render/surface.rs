@@ -22,6 +22,58 @@ use super::brushes::{CachedBrushes, CachedFormats};
 use crate::overlay_win::layout::OverlayLayout;
 use crate::overlay_win::model::{ControlHit, OverlayViewState, TimelineState};
 
+const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
+
+pub(in crate::overlay_win) enum RenderError {
+    Recreate(windows::core::Error),
+    Other(anyhow::Error),
+}
+
+struct MemDcGuard(HDC);
+
+impl MemDcGuard {
+    fn create() -> anyhow::Result<Self> {
+        // SAFETY: DC de memoria compatible con la pantalla, liberado en `Drop`.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        anyhow::ensure!(!dc.is_invalid(), "CreateCompatibleDC falló");
+        Ok(Self(dc))
+    }
+
+    fn dc(&self) -> HDC {
+        self.0
+    }
+}
+
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` es un DC compatible sin DIB seleccionado (se suelta antes en `D2dSurface::drop`).
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct BitmapGuard(HBITMAP);
+
+impl BitmapGuard {
+    fn take(mut self) -> HBITMAP {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` es un HBITMAP propio no seleccionado en ningún DC.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
 /// Superficie DIB 32bpp premultiplicada + Direct2D/DirectWrite con recursos en caché.
 pub(in crate::overlay_win) struct D2dSurface {
     pub(super) d2d_factory: ID2D1Factory,
@@ -29,7 +81,7 @@ pub(in crate::overlay_win) struct D2dSurface {
     pub(super) dc_target: ID2D1DCRenderTarget,
     pub(super) brushes: CachedBrushes,
     pub(super) formats: CachedFormats,
-    pub(in crate::overlay_win) mem_dc: HDC,
+    mem_dc: MemDcGuard,
     pub(in crate::overlay_win) bitmap: Option<HBITMAP>,
     pub(super) old_obj: Option<HGDIOBJ>,
     pub(in crate::overlay_win) w: i32,
@@ -57,9 +109,7 @@ impl D2dSurface {
         };
         // SAFETY: `props` configura BGRA8 premultiplicado para `UpdateLayeredWindow`.
         let dc_target = unsafe { d2d_factory.CreateDCRenderTarget(&props)? };
-        // SAFETY: DC de memoria compatible con la pantalla, liberado en `Drop`.
-        let mem_dc = unsafe { CreateCompatibleDC(None) };
-        anyhow::ensure!(!mem_dc.is_invalid(), "CreateCompatibleDC falló");
+        let mem_dc = MemDcGuard::create()?;
         let brushes = CachedBrushes::new(&dc_target, initial_state)?;
         let formats = CachedFormats::new(&dwrite_factory, 1.0)?;
         Ok(Self {
@@ -74,6 +124,10 @@ impl D2dSurface {
             w: 0,
             h: 0,
         })
+    }
+
+    pub(in crate::overlay_win) fn mem_dc_handle(&self) -> HDC {
+        self.mem_dc.dc()
     }
 
     pub(super) fn ensure_size(&mut self, w: i32, h: i32) -> anyhow::Result<()> {
@@ -97,19 +151,27 @@ impl D2dSurface {
         };
         let mut raw_bits: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `bmi` describe un DIB top-down de 32 bits compatible con `self.mem_dc`.
-        let bmp = unsafe {
+        let bmp = BitmapGuard(unsafe {
             CreateDIBSection(
-                Some(self.mem_dc),
+                Some(self.mem_dc.dc()),
                 &bmi,
                 DIB_RGB_COLORS,
                 &mut raw_bits,
                 None,
                 0,
             )?
-        };
+        });
+        anyhow::ensure!(
+            !bmp.0.is_invalid(),
+            "CreateDIBSection devolvió un bitmap nulo"
+        );
         // SAFETY: seleccionamos el DIB recién creado en nuestro DC y guardamos el anterior.
-        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(bmp.0)) };
-        self.bitmap = Some(bmp);
+        let old = unsafe { SelectObject(self.mem_dc.dc(), HGDIOBJ(bmp.0.0)) };
+        anyhow::ensure!(
+            !old.is_invalid() && old.0 as isize != -1,
+            "SelectObject falló al seleccionar el DIB"
+        );
+        self.bitmap = Some(bmp.take());
         self.old_obj = Some(old);
         self.w = w;
         self.h = h;
@@ -120,7 +182,7 @@ impl D2dSurface {
         if let Some(old) = self.old_obj.take() {
             // SAFETY: restauramos el objeto previo antes de borrar el DIB.
             unsafe {
-                SelectObject(self.mem_dc, old);
+                SelectObject(self.mem_dc.dc(), old);
             }
         }
         if let Some(bmp) = self.bitmap.take() {
@@ -166,9 +228,11 @@ impl D2dSurface {
         hovered: Option<ControlHit>,
         dragging: Option<ControlHit>,
         tooltip: Option<(&str, f32)>,
-    ) -> anyhow::Result<()> {
-        self.ensure_size(layout.w, layout.h)?;
-        self.ensure_formats(layout.ppp)?;
+    ) -> Result<(), RenderError> {
+        self.ensure_size(layout.w, layout.h)
+            .map_err(RenderError::Other)?;
+        self.ensure_formats(layout.ppp)
+            .map_err(RenderError::Other)?;
         self.brushes.sync_theme(state);
 
         let rc = RECT {
@@ -181,7 +245,9 @@ impl D2dSurface {
         // SAFETY: `self.mem_dc` tiene un DIB válido de `layout.w × layout.h` durante todo el
         // bloque `BeginDraw` .. `EndDraw`, y todos los pinceles/formatos pertenecen a `dc_target`.
         unsafe {
-            self.dc_target.BindDC(self.mem_dc, &rc)?;
+            self.dc_target
+                .BindDC(self.mem_dc.dc(), &rc)
+                .map_err(RenderError::Recreate)?;
             self.dc_target.BeginDraw();
             self.dc_target.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -256,7 +322,13 @@ impl D2dSurface {
                 self.draw_tooltip(layout, tip_text, anchor_cx);
             }
 
-            self.dc_target.EndDraw(None, None)?;
+            if let Err(e) = self.dc_target.EndDraw(None, None) {
+                return if e.code().0 == D2DERR_RECREATE_TARGET {
+                    Err(RenderError::Recreate(e))
+                } else {
+                    Err(RenderError::Other(e.into()))
+                };
+            }
         }
         Ok(())
     }
@@ -264,12 +336,7 @@ impl D2dSurface {
 
 impl Drop for D2dSurface {
     fn drop(&mut self) {
+        // Liberamos el DIB antes de que `MemDcGuard` destruya `mem_dc`.
         self.release_bitmap();
-        if !self.mem_dc.is_invalid() {
-            // SAFETY: `mem_dc` es nuestro DC compatible y ya no tiene el DIB seleccionado.
-            unsafe {
-                let _ = DeleteDC(self.mem_dc);
-            }
-        }
     }
 }

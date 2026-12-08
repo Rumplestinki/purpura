@@ -5,29 +5,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, DefWindowProcW, HCURSOR, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE,
     RegisterClassExW, SetCursor, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WM_SETCURSOR, WM_SHOWWINDOW, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::PCWSTR;
 
 use super::model::ControlHit;
-use super::state::{HOST_TO_OVERLAY, OVERLAY_REGISTRY, raw};
+use super::state::{HOST_TO_OVERLAY, OVERLAY_REGISTRY, flush_effects, raw};
 use super::{HTCLIENT, HTTRANSPARENT, OVERLAY_CLASS, WM_MOUSELEAVE};
 use crate::win::{HostHover, RawHwnd};
 
 /// Notificación directa desde `win::host_wndproc` cuando el ratón se mueve sobre el vídeo o sale.
 pub fn on_host_hover(host: RawHwnd, ev: HostHover) {
-    let ov_raw = HOST_TO_OVERLAY.with(|map| map.borrow().get(&host).copied());
+    let ov_raw = HOST_TO_OVERLAY
+        .try_with(|map| map.try_borrow().ok().and_then(|m| m.get(&host).copied()))
+        .ok()
+        .flatten();
     let Some(ov_raw) = ov_raw else {
         return;
     };
-    let rc = OVERLAY_REGISTRY.with(|reg| reg.borrow().get(&ov_raw).cloned());
-    if let Some(rc) = rc
-        && let Ok(mut inner) = rc.try_borrow_mut()
-    {
-        match ev {
-            HostHover::Move => inner.on_video_activity(),
-            HostHover::Leave => inner.on_host_leave(),
+    let rc = OVERLAY_REGISTRY
+        .try_with(|reg| reg.try_borrow().ok().and_then(|r| r.get(&ov_raw).cloned()))
+        .ok()
+        .flatten();
+    if let Some(rc) = rc {
+        if let Ok(mut inner) = rc.try_borrow_mut() {
+            match ev {
+                HostHover::Move => inner.on_video_activity(),
+                HostHover::Leave => inner.on_host_leave(),
+            }
         }
+        flush_effects(&rc);
     }
 }
 
@@ -55,7 +62,10 @@ pub(super) fn register_class() -> anyhow::Result<()> {
 }
 
 extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let rc = OVERLAY_REGISTRY.with(|reg| reg.borrow().get(&raw(h)).cloned());
+    let rc = OVERLAY_REGISTRY
+        .try_with(|reg| reg.try_borrow().ok().and_then(|r| r.get(&raw(h)).cloned()))
+        .ok()
+        .flatten();
     let Some(rc) = rc else {
         // SAFETY: reenviamos al procedimiento por defecto si la ventana ya se desregistró.
         return unsafe { DefWindowProcW(h, msg, wparam, lparam) };
@@ -107,12 +117,14 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_mouse_move(x, y);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_overlay_leave();
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -121,6 +133,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_lbutton_down(x, y);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -129,6 +142,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_lbutton_up(x, y);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -137,6 +151,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_dblclick(x, y);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -145,6 +160,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_right_click(x, y);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -152,6 +168,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_wheel(delta);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -160,10 +177,21 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             }
             LRESULT(0)
         }
+        WM_SHOWWINDOW => {
+            if wparam.0 == 0
+                && let Ok(mut inner) = rc.try_borrow_mut()
+            {
+                inner.suspend_now();
+            }
+            flush_effects(&rc);
+            // SAFETY: reenviamos `WM_SHOWWINDOW` al procedimiento por defecto.
+            unsafe { DefWindowProcW(h, msg, wparam, lparam) }
+        }
         WM_TIMER => {
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_timer(wparam.0);
             }
+            flush_effects(&rc);
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -171,7 +199,9 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 inner.stop_all_timers();
             }
             OVERLAY_REGISTRY.with(|reg| {
-                reg.borrow_mut().remove(&raw(h));
+                if let Ok(mut r) = reg.try_borrow_mut() {
+                    r.remove(&raw(h));
+                }
             });
             // SAFETY: reenviamos `WM_NCDESTROY` tras limpiar nuestro registro.
             unsafe { DefWindowProcW(h, msg, wparam, lparam) }

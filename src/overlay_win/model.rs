@@ -40,6 +40,8 @@ pub enum OverlayAction {
     VideoClick,
     VideoDoubleClick,
     VideoRightClick,
+    /// La capa nativa falló de forma irrecuperable y debe volverse a la barra integrada.
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -140,6 +140,34 @@ pub fn on_host_hover(sink: impl Fn(RawHwnd, HostHover) + Send + Sync + 'static) 
     let _ = HOVER_SINK.set(Box::new(sink));
 }
 
+/// Comprueba si el cursor cambió de coordenadas de pantalla desde el último movimiento procesado.
+///
+/// Sirve para ignorar los `WM_MOUSEMOVE` que Windows sintetiza con la misma posición tras
+/// `ShowWindow(SW_HIDE)` o `SetWindowPos` y evitar bucles mostrar/ocultar en reposo.
+pub fn cursor_moved() -> bool {
+    use std::cell::Cell;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    thread_local! {
+        static LAST_CURSOR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    }
+    let mut pt = POINT::default();
+    // SAFETY: `pt` apunta a memoria válida en pila.
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return true;
+    }
+    let pos = (pt.x, pt.y);
+    LAST_CURSOR.with(|last| {
+        if last.get() == Some(pos) {
+            false
+        } else {
+            last.set(Some(pos));
+            true
+        }
+    })
+}
+
 extern "system" fn host_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use std::sync::atomic::{AtomicI32, Ordering};
     // Fracción de muesca pendiente (sólo se usa en el hilo de la interfaz).
@@ -160,7 +188,9 @@ extern "system" fn host_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let _ = TrackMouseEvent(&mut tme);
                 }
             }
-            if let Some(sink) = HOVER_SINK.get() {
+            if cursor_moved()
+                && let Some(sink) = HOVER_SINK.get()
+            {
                 sink(raw, HostHover::Move);
             }
             return LRESULT(0);
@@ -169,6 +199,7 @@ extern "system" fn host_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             TRACKED_HOSTS.with(|s| {
                 s.borrow_mut().remove(&raw);
             });
+            let _ = cursor_moved();
             if let Some(sink) = HOVER_SINK.get() {
                 sink(raw, HostHover::Leave);
             }

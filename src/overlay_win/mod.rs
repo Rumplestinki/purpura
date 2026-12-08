@@ -30,7 +30,7 @@ use windows::core::{PCWSTR, w};
 use layout::OverlayLayout;
 use model::FadeDir;
 use render::D2dSurface;
-use state::{HOST_TO_OVERLAY, OVERLAY_REGISTRY, OverlayInner, hwnd_from_raw, raw};
+use state::{HOST_TO_OVERLAY, OVERLAY_REGISTRY, OverlayInner, flush_effects, hwnd_from_raw, raw};
 use wndproc::register_class;
 
 pub use model::{
@@ -77,6 +77,25 @@ const VOL_PAD_X: f32 = 4.0;
 const CACHE_START_MARGIN_SECS: f64 = 0.5;
 const GO_LIVE_MARGIN_SECS: f64 = 1.5;
 
+struct HwndGuard(HWND);
+
+impl HwndGuard {
+    fn take(mut self) -> HWND {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` es una ventana hija creada en este hilo y aún no transferida.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
 pub struct OverlayWindow {
     hwnd: HWND,
     host_hwnd: HWND,
@@ -97,7 +116,7 @@ impl OverlayWindow {
         let module = unsafe { GetModuleHandleW(PCWSTR::null())? };
         let style = WS_CHILD | WS_CLIPSIBLINGS;
         // SAFETY: clase registrada; `main_hwnd` es la ventana principal viva de este hilo.
-        let hwnd = match unsafe {
+        let hwnd_guard = match unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED,
                 OVERLAY_CLASS,
@@ -113,7 +132,7 @@ impl OverlayWindow {
                 None,
             )
         } {
-            Ok(h) => h,
+            Ok(h) => HwndGuard(h),
             Err(e) => {
                 log::debug!(
                     "CreateWindowExW(WS_CHILD|WS_EX_LAYERED) directo falló ({e:#}); aplicando GWL_EXSTYLE"
@@ -135,6 +154,7 @@ impl OverlayWindow {
                         None,
                     )?
                 };
+                let guard = HwndGuard(h);
                 // SAFETY: `h` es una ventana hija recién creada de este hilo.
                 unsafe {
                     SetWindowLongPtrW(h, GWL_EXSTYLE, WS_EX_LAYERED.0 as isize);
@@ -144,13 +164,14 @@ impl OverlayWindow {
                         "no se pudo activar WS_EX_LAYERED en la ventana de controles"
                     );
                 }
-                h
+                guard
             }
         };
 
         let initial_state = OverlayViewState::default();
         let surface = D2dSurface::new(&initial_state)?;
         let layout = OverlayLayout::compute(320, 100, 1.0, &initial_state, true);
+        let hwnd = hwnd_guard.take();
         let inner = Rc::new(RefCell::new(OverlayInner {
             hwnd,
             main_hwnd,
@@ -181,10 +202,15 @@ impl OverlayWindow {
             dragging: None,
             last_vol_send: Instant::now(),
             dirty_raster: true,
-            on_action,
-            sampler,
+            on_action: Rc::from(on_action),
+            sampler: sampler.map(Rc::from),
             wheel_rest: 0,
             last_cut: (0, 0, Vec::new()),
+            pending_actions: Vec::new(),
+            pending_focus_main: false,
+            pending_sample: false,
+            failed: false,
+            last_render_warn: None,
         }));
         OVERLAY_REGISTRY.with(|reg| {
             reg.borrow_mut().insert(raw(hwnd), Rc::clone(&inner));
@@ -207,13 +233,20 @@ impl OverlayWindow {
         raw(self.host_hwnd)
     }
 
+    pub fn is_failed(&self) -> bool {
+        self.inner.try_borrow().is_ok_and(|inner| inner.failed)
+    }
+
     pub fn is_visible(&self) -> bool {
-        let inner = self.inner.borrow();
-        inner.alpha > 0 || inner.fade_dir == FadeDir::In
+        self.inner
+            .try_borrow()
+            .is_ok_and(|inner| inner.alpha > 0 || inner.fade_dir == FadeDir::In)
     }
 
     pub fn set_timeline_sampler(&self, sampler: Option<TimelineSampler>) {
-        self.inner.borrow_mut().sampler = sampler;
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.sampler = sampler.map(Rc::from);
+        }
     }
 
     pub fn rebind_host(&mut self, new_host_raw: crate::win::RawHwnd) {
@@ -222,16 +255,18 @@ impl OverlayWindow {
             return;
         }
         HOST_TO_OVERLAY.with(|map| {
-            let mut m = map.borrow_mut();
-            m.remove(&old_raw);
-            if new_host_raw != 0 {
-                m.insert(new_host_raw, raw(self.hwnd));
+            if let Ok(mut m) = map.try_borrow_mut() {
+                m.remove(&old_raw);
+                if new_host_raw != 0 {
+                    m.insert(new_host_raw, raw(self.hwnd));
+                }
             }
         });
         self.host_hwnd = hwnd_from_raw(new_host_raw);
-        let mut inner = self.inner.borrow_mut();
-        inner.host_hwnd = self.host_hwnd;
-        inner.ensure_z_order();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.host_hwnd = self.host_hwnd;
+            inner.ensure_z_order();
+        }
     }
 
     pub fn sync(
@@ -241,113 +276,125 @@ impl OverlayWindow {
         state: &OverlayViewState,
         timeline: Option<&TimelineState>,
     ) {
-        let mut inner = self.inner.borrow_mut();
-        let pos_changed = inner.client_rect != rect;
-        let size_changed = inner.client_rect.w != rect.w
-            || inner.client_rect.h != rect.h
-            || (inner.layout.ppp - ppp.max(0.5)).abs() > 0.005
-            || inner.state.show_quality_label != state.show_quality_label
-            || inner.state.show_skip != state.show_skip
-            || inner.state.show_volume != state.show_volume
-            || inner.state.show_clip != state.show_clip
-            || inner.state.show_speed != state.show_speed
-            || inner.state.show_pip != state.show_pip
-            || inner.state.show_listen != state.show_listen
-            || inner.state.show_chat != state.show_chat
-            || inner.state.show_theater != state.show_theater
-            || inner.state.show_more != state.show_more
-            || inner.state.has_speed != state.has_speed
-            || inner.state.buffering != state.buffering;
-
-        let was_paused = inner.state.paused;
-        let was_popup_open = inner.state.popup_open();
-        let mut state_changed = &inner.state != state;
-        let mut timeline_changed = false;
-        let mut live_changed = false;
-
-        if let Some(tl) = timeline
-            && inner.dragging != Some(ControlHit::SeekBar)
-            && &inner.timeline != tl
         {
-            live_changed = inner.timeline.live != tl.live;
-            timeline_changed = true;
-            inner.timeline = tl.clone();
-        }
-
-        // Durante el arrastre de volumen local, conservamos la posición visual recién pintada.
-        let preserved_volume = (inner.dragging == Some(ControlHit::VolumeSlider))
-            .then_some((inner.state.volume, inner.state.muted));
-
-        if state_changed {
-            inner.state = state.clone();
-            if let Some((v, m)) = preserved_volume {
-                inner.state.volume = v;
-                inner.state.muted = m;
-                state_changed = &inner.state != state;
-            }
-        }
-
-        inner.client_rect = rect;
-        if size_changed || live_changed {
-            inner.layout =
-                OverlayLayout::compute(rect.w, rect.h, ppp, &inner.state, inner.timeline.live);
-        }
-        if pos_changed {
-            inner.ensure_z_order();
-        }
-
-        let is_paused = inner.state.paused;
-        let is_popup_open = inner.state.popup_open();
-
-        if is_popup_open {
-            inner.stop_autohide_timer();
-            inner.stop_leave_timer();
-            inner.stop_tooltip_timer();
-            inner.tooltip_visible = false;
-            if inner.alpha < 255 {
-                inner.dirty_raster |= size_changed || state_changed || timeline_changed;
-                inner.show_animated();
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if inner.failed {
                 return;
             }
-        }
-        if is_paused {
-            inner.stop_autohide_timer();
-            inner.stop_leave_timer();
-            if !inner.timeline.live {
-                inner.stop_timeline_timer();
-            }
-            if !was_paused && inner.alpha < 255 {
-                inner.dirty_raster |= size_changed || state_changed || timeline_changed;
-                inner.show_animated();
-                return;
-            }
-        } else {
-            if was_paused && inner.alpha > 0 {
-                inner.start_timeline_timer();
-            }
-            if ((was_paused && !is_popup_open) || (was_popup_open && !is_popup_open))
-                && inner.alpha > 0
+            let pos_changed = inner.client_rect != rect;
+            let size_changed = inner.client_rect.w != rect.w
+                || inner.client_rect.h != rect.h
+                || (inner.layout.ppp - ppp.max(0.5)).abs() > 0.005
+                || inner.state.show_quality_label != state.show_quality_label
+                || inner.state.show_skip != state.show_skip
+                || inner.state.show_volume != state.show_volume
+                || inner.state.show_clip != state.show_clip
+                || inner.state.show_speed != state.show_speed
+                || inner.state.show_pip != state.show_pip
+                || inner.state.show_listen != state.show_listen
+                || inner.state.show_chat != state.show_chat
+                || inner.state.show_theater != state.show_theater
+                || inner.state.show_more != state.show_more
+                || inner.state.has_speed != state.has_speed
+                || inner.state.buffering != state.buffering;
+
+            let was_paused = inner.state.paused;
+            let was_popup_open = inner.state.popup_open();
+            let mut state_changed = &inner.state != state;
+            let mut timeline_changed = false;
+            let mut live_changed = false;
+
+            if let Some(tl) = timeline
+                && inner.dragging != Some(ControlHit::SeekBar)
+                && &inner.timeline != tl
             {
-                if inner.is_cursor_inside_video_or_overlay() {
-                    inner.start_autohide_timer();
+                live_changed = inner.timeline.live != tl.live;
+                timeline_changed = true;
+                inner.timeline = tl.clone();
+            }
+
+            // Durante el arrastre de volumen local, conservamos la posición visual recién pintada.
+            let preserved_volume = (inner.dragging == Some(ControlHit::VolumeSlider))
+                .then_some((inner.state.volume, inner.state.muted));
+
+            if state_changed {
+                inner.state = state.clone();
+                if let Some((v, m)) = preserved_volume {
+                    inner.state.volume = v;
+                    inner.state.muted = m;
+                    state_changed = &inner.state != state;
+                }
+            }
+
+            inner.client_rect = rect;
+            if size_changed || live_changed {
+                inner.layout =
+                    OverlayLayout::compute(rect.w, rect.h, ppp, &inner.state, inner.timeline.live);
+            }
+            if pos_changed {
+                inner.ensure_z_order();
+            }
+
+            let is_paused = inner.state.paused;
+            let is_popup_open = inner.state.popup_open();
+
+            if is_popup_open {
+                inner.stop_autohide_timer();
+                inner.stop_leave_timer();
+                inner.stop_tooltip_timer();
+                inner.tooltip_visible = false;
+                if inner.alpha < 255 {
+                    inner.dirty_raster |= size_changed || state_changed || timeline_changed;
+                    inner.show_animated();
+                    drop(inner);
+                    flush_effects(&self.inner);
+                    return;
+                }
+            }
+            if is_paused {
+                inner.stop_autohide_timer();
+                inner.stop_leave_timer();
+                if !inner.timeline.live {
+                    inner.stop_timeline_timer();
+                }
+                if !was_paused && inner.alpha < 255 {
+                    inner.dirty_raster |= size_changed || state_changed || timeline_changed;
+                    inner.show_animated();
+                    drop(inner);
+                    flush_effects(&self.inner);
+                    return;
+                }
+            } else {
+                if was_paused && inner.alpha > 0 {
+                    inner.start_timeline_timer();
+                }
+                if ((was_paused && !is_popup_open) || (was_popup_open && !is_popup_open))
+                    && inner.alpha > 0
+                {
+                    if inner.is_cursor_inside_video_or_overlay() {
+                        inner.start_autohide_timer();
+                    } else {
+                        inner.start_leave_timer();
+                    }
+                }
+            }
+
+            if size_changed || state_changed || timeline_changed {
+                if inner.alpha > 0 {
+                    let alpha = inner.alpha;
+                    inner.rerender_and_push_alpha(alpha);
                 } else {
-                    inner.start_leave_timer();
+                    inner.dirty_raster = true;
                 }
             }
         }
-
-        if size_changed || state_changed || timeline_changed {
-            if inner.alpha > 0 {
-                let alpha = inner.alpha;
-                inner.rerender_and_push_alpha(alpha);
-            } else {
-                inner.dirty_raster = true;
-            }
-        }
+        flush_effects(&self.inner);
     }
 
     pub fn button_rect_in_main(&self, hit: ControlHit) -> Option<crate::win::PixelRect> {
-        let inner = self.inner.borrow();
+        let inner = self.inner.try_borrow().ok()?;
         let r = inner.layout.rect_of(hit)?;
         let x = inner.client_rect.x + r.left.round() as i32;
         let y = inner.client_rect.y + r.top.round() as i32;
@@ -357,11 +404,15 @@ impl OverlayWindow {
     }
 
     pub fn suspend(&self) {
-        self.inner.borrow_mut().suspend_now();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.suspend_now();
+        }
     }
 
     pub fn update_cut(&self, overlays_in_main: &[crate::win::PixelRect]) {
-        let mut inner = self.inner.borrow_mut();
+        let Ok(mut inner) = self.inner.try_borrow_mut() else {
+            return;
+        };
         if inner.alpha == 0 {
             if !inner.last_cut.2.is_empty() {
                 crate::win::cut_holes(raw(self.hwnd), 0, 0, &[]);
@@ -385,18 +436,20 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        {
-            let mut inner = self.inner.borrow_mut();
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.stop_all_timers();
         }
-        HOST_TO_OVERLAY.with(|map| {
-            let mut m = map.borrow_mut();
-            if m.get(&raw(self.host_hwnd)).copied() == Some(raw(self.hwnd)) {
+        let _ = HOST_TO_OVERLAY.try_with(|map| {
+            if let Ok(mut m) = map.try_borrow_mut()
+                && m.get(&raw(self.host_hwnd)).copied() == Some(raw(self.hwnd))
+            {
                 m.remove(&raw(self.host_hwnd));
             }
         });
-        OVERLAY_REGISTRY.with(|reg| {
-            reg.borrow_mut().remove(&raw(self.hwnd));
+        let _ = OVERLAY_REGISTRY.try_with(|reg| {
+            if let Ok(mut r) = reg.try_borrow_mut() {
+                r.remove(&raw(self.hwnd));
+            }
         });
         // SAFETY: `self.hwnd` es nuestra ventana hija viva; tras esto no se vuelve a usar.
         unsafe {

@@ -1,24 +1,28 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 
-use super::layout::{format_clock, seek_target};
-use super::model::{
-    ActionSink, ControlHit, FadeDir, OverlayViewState, TimelineSampler, TimelineState,
-};
-use super::render::D2dSurface;
+use super::layout::{OverlayLayout, format_clock, seek_target};
+use super::model::{ControlHit, FadeDir, OverlayAction, OverlayViewState, TimelineState};
+use super::render::{D2dSurface, RenderError};
 use super::{GO_LIVE_MARGIN_SECS, TRACK_PAD_X, VOL_PAD_X};
 use crate::win::{PixelRect, RawHwnd};
+
+const RENDER_WARN_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(super) type SharedActionSink = Rc<dyn Fn(OverlayAction)>;
+pub(super) type SharedTimelineSampler = Rc<dyn Fn() -> Option<TimelineState>>;
 
 pub(super) struct OverlayInner {
     pub(super) hwnd: HWND,
     pub(super) main_hwnd: HWND,
     pub(super) host_hwnd: HWND,
     pub(super) surface: D2dSurface,
-    pub(super) layout: super::layout::OverlayLayout,
+    pub(super) layout: OverlayLayout,
     pub(super) state: OverlayViewState,
     pub(super) timeline: TimelineState,
     pub(super) client_rect: PixelRect,
@@ -38,10 +42,15 @@ pub(super) struct OverlayInner {
     pub(super) dragging: Option<ControlHit>,
     pub(super) last_vol_send: Instant,
     pub(super) dirty_raster: bool,
-    pub(super) on_action: ActionSink,
-    pub(super) sampler: Option<TimelineSampler>,
+    pub(super) on_action: SharedActionSink,
+    pub(super) sampler: Option<SharedTimelineSampler>,
     pub(super) wheel_rest: i32,
     pub(super) last_cut: (i32, i32, Vec<PixelRect>),
+    pub(super) pending_actions: Vec<OverlayAction>,
+    pub(super) pending_focus_main: bool,
+    pub(super) pending_sample: bool,
+    pub(super) failed: bool,
+    pub(super) last_render_warn: Option<Instant>,
 }
 
 thread_local! {
@@ -59,15 +68,124 @@ pub(super) fn hwnd_from_raw(raw: RawHwnd) -> HWND {
     HWND(raw as *mut core::ffi::c_void)
 }
 
+pub(super) fn flush_effects(rc: &Rc<RefCell<OverlayInner>>) {
+    let sampler = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        if inner.pending_sample {
+            inner.pending_sample = false;
+            inner.sampler.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(sampler) = sampler {
+        let sampled = sampler();
+        if let Ok(mut inner) = rc.try_borrow_mut()
+            && let Some(tl) = sampled
+        {
+            inner.apply_sampled_timeline(tl);
+        }
+    }
+
+    let (focus, sink, actions) = {
+        let Ok(mut inner) = rc.try_borrow_mut() else {
+            return;
+        };
+        inner.take_post_effects()
+    };
+    if let Some(main) = focus {
+        // SAFETY: `main` es la ventana principal de este hilo.
+        unsafe {
+            if GetFocus() != main {
+                let _ = SetFocus(Some(main));
+            }
+        }
+    }
+    if let Some(sink) = sink {
+        for act in actions {
+            sink(act);
+        }
+    }
+}
+
 impl OverlayInner {
     pub(super) fn keep_visible(&self) -> bool {
         self.state.paused || self.state.popup_open() || self.dragging.is_some()
     }
 
+    pub(super) fn queue_action(&mut self, action: OverlayAction) {
+        self.pending_actions.push(action);
+    }
+
+    pub(super) fn request_focus_main(&mut self) {
+        self.pending_focus_main = true;
+    }
+
+    fn take_post_effects(
+        &mut self,
+    ) -> (Option<HWND>, Option<SharedActionSink>, Vec<OverlayAction>) {
+        let focus = self.pending_focus_main.then_some(self.main_hwnd);
+        self.pending_focus_main = false;
+        let actions = std::mem::take(&mut self.pending_actions);
+        let sink = (!actions.is_empty()).then(|| Rc::clone(&self.on_action));
+        (focus, sink, actions)
+    }
+
+    fn should_log_render_warn(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_render_warn
+            .is_some_and(|t| now.duration_since(t) < RENDER_WARN_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_render_warn = Some(now);
+        true
+    }
+
+    fn mark_failed(&mut self, msg: String) {
+        if self.failed {
+            return;
+        }
+        log::warn!("{msg}");
+        self.failed = true;
+        self.pending_sample = false;
+        self.suspend_now();
+        self.queue_action(OverlayAction::Unavailable);
+    }
+
+    pub(super) fn apply_sampled_timeline(&mut self, tl: TimelineState) {
+        if self.failed || self.dragging == Some(ControlHit::SeekBar) || tl == self.timeline {
+            return;
+        }
+        let live_changed = self.timeline.live != tl.live;
+        self.timeline = tl;
+        if live_changed {
+            self.layout = OverlayLayout::compute(
+                self.client_rect.w,
+                self.client_rect.h,
+                self.layout.ppp,
+                &self.state,
+                self.timeline.live,
+            );
+        }
+        if self.alpha > 0 {
+            let alpha = self.alpha;
+            self.rerender_and_push_alpha(alpha);
+        } else {
+            self.dirty_raster = true;
+        }
+    }
+
     pub(super) fn rerender_and_push_alpha(&mut self, alpha: u8) {
+        if self.failed {
+            return;
+        }
         let tip = self.active_tooltip();
         let tip_ref = tip.as_ref().map(|(s, x)| (s.as_str(), *x));
-        if let Err(e) = self.surface.render(
+        match self.surface.render(
             &self.layout,
             &self.state,
             &self.timeline,
@@ -75,11 +193,52 @@ impl OverlayInner {
             self.dragging,
             tip_ref,
         ) {
-            log::warn!("error dibujando capa de controles: {e:#}");
-            return;
+            Ok(()) => {
+                self.dirty_raster = false;
+                self.push_alpha(alpha);
+            }
+            Err(RenderError::Recreate(err)) => {
+                if self.should_log_render_warn() {
+                    log::warn!("superficie D2D perdida ({err}); intentando recrear");
+                }
+                let mut fresh = match D2dSurface::new(&self.state) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.mark_failed(format!(
+                            "no se pudo recrear la capa de controles (se usará la barra integrada): {e:#}"
+                        ));
+                        return;
+                    }
+                };
+                if let Err(e) = fresh.render(
+                    &self.layout,
+                    &self.state,
+                    &self.timeline,
+                    self.hovered,
+                    self.dragging,
+                    tip_ref,
+                ) {
+                    let msg = match e {
+                        RenderError::Recreate(err2) => format!(
+                            "la capa de controles siguió fallando tras recrear D2D ({err2}); se usará la barra integrada"
+                        ),
+                        RenderError::Other(err2) => format!(
+                            "error irrecuperable tras recrear la capa de controles (se usará la barra integrada): {err2:#}"
+                        ),
+                    };
+                    self.mark_failed(msg);
+                    return;
+                }
+                self.surface = fresh;
+                self.dirty_raster = false;
+                self.push_alpha(alpha);
+            }
+            Err(RenderError::Other(err)) => {
+                if self.should_log_render_warn() {
+                    log::warn!("error dibujando capa de controles: {err:#}");
+                }
+            }
         }
-        self.dirty_raster = false;
-        self.push_alpha(alpha);
     }
 
     pub(super) fn seek_frac_at(&self, x: f32) -> f32 {

@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 
 use super::GO_LIVE_MARGIN_SECS;
@@ -24,6 +24,9 @@ impl OverlayInner {
             }
             self.tracking_overlay = true;
         }
+        if self.dragging.is_none() && !crate::win::cursor_moved() {
+            return;
+        }
         self.on_video_activity();
 
         if let Some(drag) = self.dragging {
@@ -41,7 +44,7 @@ impl OverlayInner {
                         self.rerender_and_push_alpha(255);
                         if self.last_vol_send.elapsed().as_millis() >= 40 {
                             self.last_vol_send = Instant::now();
-                            (self.on_action)(OverlayAction::SetVolume(vol));
+                            self.queue_action(OverlayAction::SetVolume(vol));
                         }
                     }
                 }
@@ -76,6 +79,7 @@ impl OverlayInner {
 
     pub(super) fn on_overlay_leave(&mut self) {
         self.tracking_overlay = false;
+        let _ = crate::win::cursor_moved();
         self.stop_tooltip_timer();
         let need_redraw = self.hovered.take().is_some() || self.tooltip_visible;
         self.tooltip_visible = false;
@@ -89,13 +93,8 @@ impl OverlayInner {
 
     pub(super) fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.on_video_activity();
-        // Devolver el foco del teclado a la ventana principal para conservar los atajos.
-        // SAFETY: `self.main_hwnd` es la ventana principal de este hilo.
-        unsafe {
-            if GetFocus() != self.main_hwnd {
-                let _ = SetFocus(Some(self.main_hwnd));
-            }
-        }
+        // Devolver el foco del teclado a la ventana principal tras soltar el préstamo.
+        self.request_focus_main();
         let hit = self.layout.hit_test(x, y);
         match hit {
             Some(ControlHit::SeekBar) if self.timeline.hi > self.timeline.lo => {
@@ -123,23 +122,23 @@ impl OverlayInner {
                 self.state.muted = false;
                 self.last_vol_send = Instant::now();
                 self.rerender_and_push_alpha(255);
-                (self.on_action)(OverlayAction::SetVolume(vol));
+                self.queue_action(OverlayAction::SetVolume(vol));
             }
-            Some(ControlHit::PlayPause) => (self.on_action)(OverlayAction::TogglePlay),
-            Some(ControlHit::SkipBack) => (self.on_action)(OverlayAction::Skip(-10.0)),
-            Some(ControlHit::SkipFwd) => (self.on_action)(OverlayAction::Skip(10.0)),
-            Some(ControlHit::Mute) => (self.on_action)(OverlayAction::ToggleMute),
-            Some(ControlHit::LiveBadge) => (self.on_action)(OverlayAction::GoLive),
-            Some(ControlHit::QualityMenu) => (self.on_action)(OverlayAction::ToggleQualityMenu),
-            Some(ControlHit::MoreMenu) => (self.on_action)(OverlayAction::ToggleMoreMenu),
-            Some(ControlHit::Speed) => (self.on_action)(OverlayAction::NextSpeed),
-            Some(ControlHit::Clip) => (self.on_action)(OverlayAction::SaveClip),
-            Some(ControlHit::Pip) => (self.on_action)(OverlayAction::TogglePip),
-            Some(ControlHit::Listen) => (self.on_action)(OverlayAction::ToggleListen),
-            Some(ControlHit::Chat) => (self.on_action)(OverlayAction::ToggleChat),
-            Some(ControlHit::Theater) => (self.on_action)(OverlayAction::ToggleTheater),
-            Some(ControlHit::Fullscreen) => (self.on_action)(OverlayAction::ToggleFullscreen),
-            Some(ControlHit::SeekBar) | None => (self.on_action)(OverlayAction::VideoClick),
+            Some(ControlHit::PlayPause) => self.queue_action(OverlayAction::TogglePlay),
+            Some(ControlHit::SkipBack) => self.queue_action(OverlayAction::Skip(-10.0)),
+            Some(ControlHit::SkipFwd) => self.queue_action(OverlayAction::Skip(10.0)),
+            Some(ControlHit::Mute) => self.queue_action(OverlayAction::ToggleMute),
+            Some(ControlHit::LiveBadge) => self.queue_action(OverlayAction::GoLive),
+            Some(ControlHit::QualityMenu) => self.queue_action(OverlayAction::ToggleQualityMenu),
+            Some(ControlHit::MoreMenu) => self.queue_action(OverlayAction::ToggleMoreMenu),
+            Some(ControlHit::Speed) => self.queue_action(OverlayAction::NextSpeed),
+            Some(ControlHit::Clip) => self.queue_action(OverlayAction::SaveClip),
+            Some(ControlHit::Pip) => self.queue_action(OverlayAction::TogglePip),
+            Some(ControlHit::Listen) => self.queue_action(OverlayAction::ToggleListen),
+            Some(ControlHit::Chat) => self.queue_action(OverlayAction::ToggleChat),
+            Some(ControlHit::Theater) => self.queue_action(OverlayAction::ToggleTheater),
+            Some(ControlHit::Fullscreen) => self.queue_action(OverlayAction::ToggleFullscreen),
+            Some(ControlHit::SeekBar) | None => self.queue_action(OverlayAction::VideoClick),
         }
     }
 
@@ -157,9 +156,9 @@ impl OverlayInner {
                 let t_at = self.timeline.lo
                     + f64::from(frac.clamp(0.0, 1.0)) * (self.timeline.hi - self.timeline.lo);
                 if self.timeline.live && t_at >= self.timeline.hi - GO_LIVE_MARGIN_SECS {
-                    (self.on_action)(OverlayAction::GoLive);
+                    self.queue_action(OverlayAction::GoLive);
                 } else {
-                    (self.on_action)(OverlayAction::SeekAbsolute(seek_target(
+                    self.queue_action(OverlayAction::SeekAbsolute(seek_target(
                         &self.timeline,
                         frac,
                     )));
@@ -169,7 +168,7 @@ impl OverlayInner {
                 let vol = self.volume_at(x);
                 self.state.volume = vol;
                 self.state.muted = false;
-                (self.on_action)(OverlayAction::SetVolume(vol));
+                self.queue_action(OverlayAction::SetVolume(vol));
             }
             _ => {}
         }
@@ -181,14 +180,16 @@ impl OverlayInner {
 
     pub(super) fn on_dblclick(&mut self, x: f32, y: f32) {
         if self.layout.hit_test(x, y).is_none() {
-            (self.on_action)(OverlayAction::VideoDoubleClick);
+            self.queue_action(OverlayAction::VideoDoubleClick);
+        } else {
+            self.on_lbutton_down(x, y);
         }
     }
 
     pub(super) fn on_right_click(&mut self, x: f32, y: f32) {
         match self.layout.hit_test(x, y) {
-            Some(ControlHit::Speed) => (self.on_action)(OverlayAction::ResetSpeed),
-            None => (self.on_action)(OverlayAction::VideoRightClick),
+            Some(ControlHit::Speed) => self.queue_action(OverlayAction::ResetSpeed),
+            None => self.queue_action(OverlayAction::VideoRightClick),
             _ => {}
         }
     }
@@ -198,7 +199,7 @@ impl OverlayInner {
         self.wheel_rest = total % 120;
         let steps = total / 120;
         if steps != 0 {
-            (self.on_action)(OverlayAction::VolumeWheel(steps));
+            self.queue_action(OverlayAction::VolumeWheel(steps));
         }
     }
 }

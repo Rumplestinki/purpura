@@ -1,7 +1,6 @@
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, KillTimer, SetTimer};
 
-use super::layout::OverlayLayout;
 use super::model::{ControlHit, FadeDir};
 use super::state::OverlayInner;
 use super::{
@@ -133,6 +132,14 @@ impl OverlayInner {
                 }
             }
             TIMER_TIMELINE => {
+                // SAFETY: `self.main_hwnd` es la ventana principal viva de este hilo.
+                let main_hidden = unsafe {
+                    IsIconic(self.main_hwnd).as_bool() || !IsWindowVisible(self.main_hwnd).as_bool()
+                };
+                if main_hidden {
+                    self.suspend_now();
+                    return;
+                }
                 if self.alpha == 0
                     || self.fade_dir == FadeDir::Out
                     || (self.state.paused && !self.timeline.live)
@@ -143,22 +150,8 @@ impl OverlayInner {
                 if self.dragging == Some(ControlHit::SeekBar) {
                     return;
                 }
-                if let Some(sampler) = &self.sampler
-                    && let Some(tl) = sampler()
-                    && tl != self.timeline
-                {
-                    let live_changed = self.timeline.live != tl.live;
-                    self.timeline = tl;
-                    if live_changed {
-                        self.layout = OverlayLayout::compute(
-                            self.client_rect.w,
-                            self.client_rect.h,
-                            self.layout.ppp,
-                            &self.state,
-                            self.timeline.live,
-                        );
-                    }
-                    self.rerender_and_push_alpha(self.alpha);
+                if self.sampler.is_some() {
+                    self.pending_sample = true;
                 }
             }
             TIMER_FADE => {

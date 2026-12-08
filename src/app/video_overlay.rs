@@ -26,12 +26,14 @@ use crate::win::{PixelRect, RawHwnd, VideoMouse};
 struct VideoOverlayController {
     win: Option<OverlayWindow>,
     last_tile_id: u64,
+    last_props: Option<Arc<Mutex<Props>>>,
     last_live_cfg: Option<(bool, u32)>,
     last_rect: Option<PixelRect>,
     last_ppp_milli: i32,
     last_state: Option<OverlayViewState>,
     active: bool,
     drawn_this_frame: bool,
+    failed: bool,
 }
 
 impl VideoOverlayController {
@@ -41,8 +43,19 @@ impl VideoOverlayController {
         {
             w.suspend();
         }
+        if self.win.as_ref().is_some_and(OverlayWindow::is_failed) {
+            self.failed = true;
+            self.win = None;
+        }
         self.active = false;
         self.drawn_this_frame = false;
+    }
+
+    fn mark_failed(&mut self) {
+        self.failed = true;
+        self.active = false;
+        self.drawn_this_frame = false;
+        self.win = None;
     }
 }
 
@@ -104,9 +117,20 @@ fn px_to_egui_rect(r: PixelRect, ppp: f32) -> egui::Rect {
 }
 
 impl App {
+    fn is_overlay_failed(&self, main_hwnd: RawHwnd) -> bool {
+        CONTROLLERS.with(|map| {
+            map.borrow()
+                .get(&main_hwnd)
+                .is_some_and(|c| c.failed || c.win.as_ref().is_some_and(OverlayWindow::is_failed))
+        })
+    }
+
     /// ¿Debe sustituirse la barra fija de `egui` por la capa superpuesta sobre el vídeo?
     pub(super) fn overlay_controls_active(&self, focused: usize) -> bool {
-        self.main_hwnd.is_some()
+        let Some(main_hwnd) = self.main_hwnd else {
+            return false;
+        };
+        !self.is_overlay_failed(main_hwnd)
             && !self.hidden
             && self.pip.is_none()
             && (self.page == Page::Watch || self.fullscreen)
@@ -299,6 +323,9 @@ impl App {
 
         let bridge = self.bridge.clone();
         let anchors = with_controller(main_hwnd, |ctrl| {
+            if ctrl.failed {
+                return None;
+            }
             if ctrl.win.is_none() {
                 let sampler = make_sampler(Arc::clone(&props_arc), live, rewind_minutes);
                 match OverlayWindow::create(
@@ -310,24 +337,43 @@ impl App {
                     Ok(ov) => {
                         ctrl.win = Some(ov);
                         ctrl.last_tile_id = tile_id;
+                        ctrl.last_props = Some(Arc::clone(&props_arc));
                         ctrl.last_live_cfg = Some((live, rewind_minutes));
                     }
                     Err(e) => {
-                        log::warn!("no se pudo crear la capa de controles sobre el vídeo: {e:#}");
+                        log::warn!(
+                            "no se pudo crear la capa de controles sobre el vídeo (se usará la barra integrada): {e:#}"
+                        );
+                        ctrl.mark_failed();
+                        ctx.request_repaint();
                         return None;
                     }
                 }
             }
 
             let ov = ctrl.win.as_mut()?;
+            if ov.is_failed() {
+                ctrl.mark_failed();
+                ctx.request_repaint();
+                return None;
+            }
             if ov.bound_host() != host {
                 ov.rebind_host(host);
             }
             let tile_changed = ctrl.last_tile_id != tile_id;
+            let props_changed = ctrl
+                .last_props
+                .as_ref()
+                .is_none_or(|prev| !Arc::ptr_eq(prev, &props_arc));
             let live_cfg_changed = ctrl.last_live_cfg != Some((live, rewind_minutes));
-            if tile_changed || live_cfg_changed {
-                ov.set_timeline_sampler(Some(make_sampler(props_arc, live, rewind_minutes)));
+            if tile_changed || props_changed || live_cfg_changed {
+                ov.set_timeline_sampler(Some(make_sampler(
+                    Arc::clone(&props_arc),
+                    live,
+                    rewind_minutes,
+                )));
                 ctrl.last_tile_id = tile_id;
+                ctrl.last_props = Some(props_arc);
                 ctrl.last_live_cfg = Some((live, rewind_minutes));
             }
 
@@ -337,12 +383,17 @@ impl App {
 
             // Sólo empujamos cambios cuando varía el rectángulo, el estado o al entrar en foco;
             // mientras está visible, la propia capa refresca la línea de tiempo a ~3 Hz sin egui.
-            let need_timeline = tile_changed || live_cfg_changed || !ctrl.active;
+            let need_timeline = tile_changed || props_changed || live_cfg_changed || !ctrl.active;
             if rect_changed || state_changed || need_timeline {
                 let timeline_now = (need_timeline || ov.is_visible()).then(|| {
                     timeline_to_state(controls::compute_timeline(&props, live, rewind_minutes))
                 });
                 ov.sync(ov_px, ppp, &state, timeline_now.as_ref());
+                if ov.is_failed() {
+                    ctrl.mark_failed();
+                    ctx.request_repaint();
+                    return None;
+                }
                 ctrl.last_rect = Some(ov_px);
                 ctrl.last_ppp_milli = ppp_milli;
                 ctrl.last_state = Some(state);
@@ -459,6 +510,15 @@ impl App {
             OverlayAction::SetVolume(vol) => {
                 self.set_volume(idx, vol);
             }
+            OverlayAction::Unavailable => {
+                if let Some(main_hwnd) = self.main_hwnd {
+                    with_controller(main_hwnd, |ctrl| {
+                        ctrl.suspend();
+                        ctrl.mark_failed();
+                    });
+                }
+                ctx.request_repaint();
+            }
             other => {
                 egui::Popup::close_all(&ctx);
                 match other {
@@ -486,7 +546,8 @@ impl App {
                     | OverlayAction::VideoDoubleClick
                     | OverlayAction::VideoRightClick
                     | OverlayAction::VolumeWheel(_)
-                    | OverlayAction::SetVolume(_) => {}
+                    | OverlayAction::SetVolume(_)
+                    | OverlayAction::Unavailable => {}
                 }
             }
         }

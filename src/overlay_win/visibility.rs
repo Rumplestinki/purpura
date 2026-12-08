@@ -46,16 +46,17 @@ impl OverlayInner {
     }
 
     pub(super) fn show_animated(&mut self) {
-        if self.alpha == 0
-            && let Some(sampler) = &self.sampler
-            && let Some(tl) = sampler()
-            && tl != self.timeline
-        {
-            self.timeline = tl;
-            self.dirty_raster = true;
+        if self.failed {
+            return;
+        }
+        if self.alpha == 0 && self.sampler.is_some() {
+            self.pending_sample = true;
         }
         if self.dirty_raster {
             self.rerender_and_push_alpha(self.alpha.max(1));
+            if self.failed {
+                return;
+            }
         }
         // SAFETY: `self.hwnd` es una ventana hija válida; `SW_SHOWNOACTIVATE` no roba el foco.
         unsafe {
@@ -164,15 +165,15 @@ impl OverlayInner {
             x: self.client_rect.x,
             y: self.client_rect.y,
         };
-        // SAFETY: `self.hwnd` tiene `WS_EX_LAYERED` y `self.surface.mem_dc` contiene un DIB de
-        // 32 bits BGRA premultiplicado de dimensiones exactas `sz`.
+        // SAFETY: `self.hwnd` tiene `WS_EX_LAYERED` y `self.surface.mem_dc_handle()` contiene un
+        // DIB de 32 bits BGRA premultiplicado de dimensiones exactas `sz`.
         unsafe {
             let _ = UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&dst_pt),
                 Some(&sz),
-                Some(self.surface.mem_dc),
+                Some(self.surface.mem_dc_handle()),
                 Some(&src_pt),
                 COLORREF(0),
                 Some(&blend),
