@@ -37,10 +37,10 @@ const FAILED_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// desbordamientos en `checked_shl`.
 const MAX_BACKOFF_SHIFT: u32 = 5;
 
-/// Presupuesto máximo de memoria RGBA estimada en texturas cargadas (96 MiB =
+/// Presupuesto máximo de memoria RGBA estimada en texturas cargadas (48 MiB =
 /// `ancho * alto * 4 * fotogramas`). Acota la RAM/VRAM en sesiones largas expulsando las
 /// entradas menos recientes sin tocar nunca las usadas en el pintado actual.
-const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_TEXTURE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Porcentaje objetivo del presupuesto al que baja la expulsión LRU (85 %) tras superar
 /// `MAX_TEXTURE_BYTES`; evita ordenar y expulsar de una en una en cada fotograma al operar
@@ -57,10 +57,10 @@ const MAX_UPLOADS_PER_FRAME: usize = 16;
 /// frecuente para limpiar miniaturas efímeras de 60 s sin recorrer el mapa en cada fotograma.
 const EVICT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Tiempo de inactividad tras el cual se liberan de RAM imágenes persistentes (10 min):
+/// Tiempo de inactividad tras el cual se liberan de RAM imágenes persistentes (3 min):
 /// mantiene emotes y avatares del directo actual sin retener indefinidamente los de canales
 /// ya cerrados.
-const PERSISTENT_IDLE_TTL: Duration = Duration::from_secs(600);
+const PERSISTENT_IDLE_TTL: Duration = Duration::from_secs(180);
 
 /// Tiempo de inactividad tras el cual se liberan miniaturas efímeras de directos (60 s):
 /// cambian con frecuencia, así que conviene soltarlas pronto al salir de pantalla.
@@ -70,11 +70,12 @@ const EPHEMERAL_IDLE_TTL: Duration = Duration::from_secs(60);
 /// pantalla con emotes y miniaturas sin saturar conexiones ni ancho de banda con los CDN.
 const MAX_CONCURRENT_FETCHES: usize = 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImgKind {
     Emote,
     Badge,
     Avatar,
+    AvatarLarge,
     Thumbnail,
     BoxArt,
 }
@@ -84,15 +85,17 @@ impl ImgKind {
         match self {
             ImgKind::Emote => (128, 64),
             ImgKind::Badge => (36, 36),
-            ImgKind::Avatar => (96, 96),
-            ImgKind::Thumbnail => (440, 248),
+            ImgKind::Avatar => (64, 64),
+            ImgKind::AvatarLarge => (96, 96),
+            ImgKind::Thumbnail => (384, 216),
             ImgKind::BoxArt => (188, 250),
         }
     }
 
-    /// Las miniaturas de directos cambian: no se guardan en disco ni se conservan mucho.
+    /// Las miniaturas de directos y carátulas cambian o sólo se ven al navegar: no se guardan
+    /// en disco ni se conservan mucho en RAM.
     fn persistent(self) -> bool {
-        !matches!(self, ImgKind::Thumbnail)
+        !matches!(self, ImgKind::Thumbnail | ImgKind::BoxArt)
     }
 
     /// Tiempo máximo sin uso antes de liberar la textura de RAM según su tipo.
@@ -152,6 +155,50 @@ impl Entry {
     }
 }
 
+/// Clave compuesta `(url, kind)` con vista prestada `CacheKeyView` (`Borrow<dyn CacheKeyView>`)
+/// para consultar por `(&str, ImgKind)` en cada fotograma sin reservar un `String`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CacheKey {
+    url: String,
+    kind: ImgKind,
+}
+
+trait CacheKeyView {
+    fn parts(&self) -> (&str, ImgKind);
+}
+
+impl CacheKeyView for CacheKey {
+    fn parts(&self) -> (&str, ImgKind) {
+        (&self.url, self.kind)
+    }
+}
+
+impl CacheKeyView for (&str, ImgKind) {
+    fn parts(&self) -> (&str, ImgKind) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn CacheKeyView + 'a> for CacheKey {
+    fn borrow(&self) -> &(dyn CacheKeyView + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn CacheKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn CacheKeyView + '_ {}
+
+impl std::hash::Hash for dyn CacheKeyView + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
 struct Loaded {
     frames: Vec<(egui::TextureHandle, u32)>,
     total_ms: u32,
@@ -174,7 +221,7 @@ type PendingUpload = ImageItem<Decoded>;
 struct EvictCandidate {
     last_used: Instant,
     last_paint_seq: u64,
-    key: String,
+    key: CacheKey,
 }
 
 #[derive(Debug, PartialEq)]
@@ -197,7 +244,7 @@ pub struct ImageCache {
     tx: Sender<FetchedImage>,
     rx: Receiver<FetchedImage>,
     pending: VecDeque<PendingUpload>,
-    entries: HashMap<String, Entry>,
+    entries: HashMap<CacheKey, Entry>,
     texture_bytes: usize,
     limit: Arc<tokio::sync::Semaphore>,
     pub animate: bool,
@@ -241,12 +288,12 @@ impl ImageCache {
         }
     }
 
-    fn insert_entry(&mut self, url: String, entry: Entry) {
+    fn insert_entry(&mut self, url: String, kind: ImgKind, entry: Entry) {
         let added = match &entry {
             Entry::Ready(l) => l.bytes,
             Entry::Loading { .. } | Entry::Failed { .. } => 0,
         };
-        if let Some(Entry::Ready(old)) = self.entries.insert(url, entry) {
+        if let Some(Entry::Ready(old)) = self.entries.insert(CacheKey { url, kind }, entry) {
             debug_assert!(
                 self.texture_bytes >= old.bytes,
                 "deriva en texture_bytes: {} < {}",
@@ -258,7 +305,7 @@ impl ImageCache {
         self.texture_bytes = self.texture_bytes.saturating_add(added);
     }
 
-    fn remove_entry(&mut self, key: &str) {
+    fn remove_entry(&mut self, key: &CacheKey) {
         if let Some(Entry::Ready(old)) = self.entries.remove(key) {
             debug_assert!(
                 self.texture_bytes >= old.bytes,
@@ -270,14 +317,15 @@ impl ImageCache {
         }
     }
 
-    fn record_failure(&mut self, url: String, now: Instant) {
-        let prev = match self.entries.get(&url) {
+    fn record_failure(&mut self, url: String, kind: ImgKind, now: Instant) {
+        let prev = match self.entries.get(&(url.as_str(), kind) as &dyn CacheKeyView) {
             Some(Entry::Loading { prev_attempts }) => *prev_attempts,
             Some(Entry::Failed { attempts, .. }) => *attempts,
             _ => 0,
         };
         self.insert_entry(
             url,
+            kind,
             Entry::Failed {
                 at: now,
                 attempts: prev.saturating_add(1),
@@ -294,6 +342,13 @@ impl ImageCache {
     /// presupuesto LRU. Devuelve `true` si quedan texturas en cola para el siguiente fotograma.
     fn poll_at(&mut self, now: Instant) -> bool {
         while let Ok(FetchedImage { url, kind, payload }) = self.rx.try_recv() {
+            if matches!(kind, ImgKind::Thumbnail | ImgKind::BoxArt)
+                && !self
+                    .entries
+                    .contains_key(&(url.as_str(), kind) as &dyn CacheKeyView)
+            {
+                continue;
+            }
             match payload {
                 Ok(decoded) => self.pending.push_back(PendingUpload {
                     url,
@@ -302,7 +357,7 @@ impl ImageCache {
                 }),
                 Err(err) => {
                     log::debug!("imagen {url}: {err}");
-                    self.record_failure(url, now);
+                    self.record_failure(url, kind, now);
                 }
             }
         }
@@ -355,14 +410,17 @@ impl ImageCache {
                 [w as usize, h as usize],
                 f.image.as_raw(),
             );
-            let tex =
-                self.ctx
-                    .load_texture(format!("{url}#{i}"), color, egui::TextureOptions::LINEAR);
+            let tex = self.ctx.load_texture(
+                format!("{url}#{kind:?}#{i}"),
+                color,
+                egui::TextureOptions::LINEAR,
+            );
             frames.push((tex, f.delay_ms));
         }
         let total_ms = frames.iter().map(|(_, d)| *d).sum();
         self.insert_entry(
             url,
+            kind,
             Entry::Ready(Loaded {
                 frames,
                 total_ms,
@@ -420,7 +478,8 @@ impl ImageCache {
         }
     }
 
-    /// Libera miniaturas que no se han usado en un rato, imágenes tras 10 min y fallos inactivos.
+    /// Libera miniaturas y carátulas que no se han usado en 60 s, imágenes persistentes
+    /// tras 3 min y fallos inactivos.
     fn evict_at(&mut self, now: Instant) {
         self.last_evict = now;
         let current_paint = self.paint_seq;
@@ -448,8 +507,8 @@ impl ImageCache {
         self.texture_bytes = self.texture_bytes.saturating_sub(removed_bytes);
     }
 
-    fn lookup_or_mark_loading(&mut self, url: &str, now: Instant) -> Lookup {
-        match self.entries.get_mut(url) {
+    fn lookup_or_mark_loading(&mut self, url: &str, kind: ImgKind, now: Instant) -> Lookup {
+        match self.entries.get_mut(&(url, kind) as &dyn CacheKeyView) {
             Some(Entry::Ready(l)) => {
                 l.last_used = now;
                 l.last_paint_seq = self.paint_seq;
@@ -475,11 +534,11 @@ impl ImageCache {
             Some(entry @ Entry::Failed { .. }) if !entry.can_retry(now) => Lookup::Pending,
             Some(Entry::Failed { attempts, .. }) => {
                 let prev_attempts = *attempts;
-                self.insert_entry(url.to_string(), Entry::Loading { prev_attempts });
+                self.insert_entry(url.to_string(), kind, Entry::Loading { prev_attempts });
                 Lookup::StartFetch
             }
             None => {
-                self.insert_entry(url.to_string(), Entry::Loading { prev_attempts: 0 });
+                self.insert_entry(url.to_string(), kind, Entry::Loading { prev_attempts: 0 });
                 Lookup::StartFetch
             }
         }
@@ -491,7 +550,7 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        match self.lookup_or_mark_loading(url, Instant::now()) {
+        match self.lookup_or_mark_loading(url, kind, Instant::now()) {
             Lookup::Hit(id, size) => Some((id, size)),
             Lookup::Pending => None,
             Lookup::StartFetch => {
@@ -518,6 +577,69 @@ impl ImageCache {
                 None
             }
         }
+    }
+
+    /// Libera de la caché únicamente las miniaturas de directos y carátulas de categorías,
+    /// conservando avatares, emotes e insignias.
+    pub(crate) fn evict_thumbnails_and_box_art(&mut self) {
+        self.pending
+            .retain(|item| !matches!(item.kind, ImgKind::Thumbnail | ImgKind::BoxArt));
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|key, entry| {
+            if !matches!(key.kind, ImgKind::Thumbnail | ImgKind::BoxArt) {
+                return true;
+            }
+            match entry {
+                Entry::Ready(loaded) => {
+                    removed_bytes = removed_bytes.saturating_add(loaded.bytes);
+                    false
+                }
+                Entry::Loading { .. } => false,
+                Entry::Failed { .. } => true,
+            }
+        });
+        debug_assert!(
+            self.texture_bytes >= removed_bytes,
+            "deriva en texture_bytes: {} < {}",
+            self.texture_bytes,
+            removed_bytes
+        );
+        self.texture_bytes = self.texture_bytes.saturating_sub(removed_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_image(&mut self, url: &str, kind: ImgKind, w: u32, h: u32) {
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            &vec![255u8; frame_rgba_bytes(w, h)],
+        );
+        let tex = self.ctx.load_texture(
+            format!("{url}#{kind:?}#test"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        let bytes = frame_rgba_bytes(w, h);
+        self.insert_entry(
+            url.to_string(),
+            kind,
+            Entry::Ready(Loaded {
+                frames: vec![(tex, 0)],
+                total_ms: 0,
+                size: egui::vec2(w as f32, h as f32),
+                bytes,
+                last_used: Instant::now(),
+                last_paint_seq: self.paint_seq,
+                kind,
+            }),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_test_image(&self, url: &str, kind: ImgKind) -> bool {
+        matches!(
+            self.entries.get(&(url, kind) as &dyn CacheKeyView),
+            Some(Entry::Ready(l)) if l.kind == kind
+        )
     }
 
     pub fn loaded_count(&self) -> usize {
@@ -572,13 +694,23 @@ mod tests {
             .expect("enviar respuesta al canal");
     }
 
+    fn has_entry(cache: &ImageCache, url: &str, kind: ImgKind) -> bool {
+        cache
+            .entries
+            .contains_key(&(url, kind) as &dyn CacheKeyView)
+    }
+
     #[test]
     fn poll_caps_uploads_per_frame_and_queues_without_refetching() {
         let t0 = Instant::now();
         let (_rt, mut cache) = test_cache(t0);
         for i in 0..20 {
             let url = format!("https://cdn.example/{i}.png");
-            cache.insert_entry(url.clone(), Entry::Loading { prev_attempts: 0 });
+            cache.insert_entry(
+                url.clone(),
+                ImgKind::Emote,
+                Entry::Loading { prev_attempts: 0 },
+            );
             send_fetched(&cache, url, ImgKind::Emote, Ok(decoded_solid(4, 4, 1)));
         }
         let more = cache.poll_at(t0);
@@ -590,7 +722,7 @@ mod tests {
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
         // Las pendientes siguen en Loading: no se relanza descarga mientras esperan.
         assert_eq!(
-            cache.lookup_or_mark_loading("https://cdn.example/19.png", t0),
+            cache.lookup_or_mark_loading("https://cdn.example/19.png", ImgKind::Emote, t0),
             Lookup::Pending
         );
 
@@ -607,12 +739,20 @@ mod tests {
         // Dos animaciones de 10 fotogramas: la primera cabe (10 <= 16), la segunda espera (20 > 16).
         for name in ["a", "b"] {
             let url = format!("https://cdn.example/{name}.gif");
-            cache.insert_entry(url.clone(), Entry::Loading { prev_attempts: 0 });
+            cache.insert_entry(
+                url.clone(),
+                ImgKind::Emote,
+                Entry::Loading { prev_attempts: 0 },
+            );
             send_fetched(&cache, url, ImgKind::Emote, Ok(decoded_solid(8, 8, 10)));
         }
         // Una animación de 24 fotogramas (> 16) no debe bloquearse jamás cuando es la primera.
         let big = "https://cdn.example/big.gif".to_string();
-        cache.insert_entry(big.clone(), Entry::Loading { prev_attempts: 0 });
+        cache.insert_entry(
+            big.clone(),
+            ImgKind::Emote,
+            Entry::Loading { prev_attempts: 0 },
+        );
         send_fetched(&cache, big, ImgKind::Emote, Ok(decoded_solid(8, 8, 24)));
 
         assert!(cache.poll_at(t0));
@@ -658,39 +798,67 @@ mod tests {
 
         // En el pintado actual tocamos A; B queda como la más antigua fuera del pintado actual.
         assert!(matches!(
-            cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(3)),
+            cache.lookup_or_mark_loading(
+                "https://cdn.example/a.png",
+                ImgKind::Emote,
+                t0 + Duration::from_secs(3)
+            ),
             Lookup::Hit(_, _)
         ));
         // Presupuesto 3*one (objetivo 85 % = 2.55*one): al expulsar B (2*one) baja a 2*one <= 2.55*one.
         cache.max_texture_bytes = 3 * one;
         cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(3));
-        assert!(cache.entries.contains_key("https://cdn.example/a.png"));
-        assert!(!cache.entries.contains_key("https://cdn.example/b.png"));
-        assert!(cache.entries.contains_key("https://cdn.example/c.png"));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/a.png",
+            ImgKind::Emote
+        ));
+        assert!(!has_entry(
+            &cache,
+            "https://cdn.example/b.png",
+            ImgKind::Emote
+        ));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/c.png",
+            ImgKind::Emote
+        ));
         assert_eq!(cache.texture_bytes, 2 * one);
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // Aunque el presupuesto sea inferior al tamaño de A, si A se usa en el pintado actual
         // NO puede ser expulsada (sí se expulsa C que no se usó en este pintado).
         assert!(matches!(
-            cache.lookup_or_mark_loading("https://cdn.example/a.png", t0 + Duration::from_secs(4)),
+            cache.lookup_or_mark_loading(
+                "https://cdn.example/a.png",
+                ImgKind::Emote,
+                t0 + Duration::from_secs(4)
+            ),
             Lookup::Hit(_, _)
         ));
         cache.max_texture_bytes = 1;
         cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(4));
         assert!(
-            cache.entries.contains_key("https://cdn.example/a.png"),
+            has_entry(&cache, "https://cdn.example/a.png", ImgKind::Emote),
             "no se debe expulsar una entrada usada en el pintado actual"
         );
-        assert!(!cache.entries.contains_key("https://cdn.example/c.png"));
+        assert!(!has_entry(
+            &cache,
+            "https://cdn.example/c.png",
+            ImgKind::Emote
+        ));
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // En el siguiente pintado sin usar A, ahora sí se expulsa para respetar el presupuesto.
         cache.enforce_budget();
         cache.poll_at(t0 + Duration::from_secs(5));
-        assert!(!cache.entries.contains_key("https://cdn.example/a.png"));
+        assert!(!has_entry(
+            &cache,
+            "https://cdn.example/a.png",
+            ImgKind::Emote
+        ));
         assert_eq!(cache.texture_bytes, 0);
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
@@ -742,7 +910,7 @@ mod tests {
 
         // Protegemos h0 (la más antigua) en el pintado actual y añadimos h10 para superar el límite.
         assert!(matches!(
-            cache.lookup_or_mark_loading("https://cdn.example/h0.png", now),
+            cache.lookup_or_mark_loading("https://cdn.example/h0.png", ImgKind::Emote, now),
             Lookup::Hit(_, _)
         ));
         send_fetched(
@@ -760,14 +928,16 @@ mod tests {
             "al superar el presupuesto la histéresis debe bajar al 85 % (8 entradas)"
         );
         assert!(
-            cache.entries.contains_key("https://cdn.example/h0.png"),
+            has_entry(&cache, "https://cdn.example/h0.png", ImgKind::Emote),
             "h0 usada en el pintado actual no debe expulsarse"
         );
         for evicted in ["h1", "h2", "h3"] {
             assert!(
-                !cache
-                    .entries
-                    .contains_key(&format!("https://cdn.example/{evicted}.png")),
+                !has_entry(
+                    &cache,
+                    &format!("https://cdn.example/{evicted}.png"),
+                    ImgKind::Emote
+                ),
                 "{evicted} debía expulsarse por ser de las más antiguas"
             );
         }
@@ -787,40 +957,42 @@ mod tests {
 
         let before = t0 + FAILED_RETRY - Duration::from_secs(1);
         assert_eq!(
-            cache.lookup_or_mark_loading(url_retry, before),
+            cache.lookup_or_mark_loading(url_retry, ImgKind::Emote, before),
             Lookup::Pending,
             "no debe reintentar antes de FAILED_RETRY"
         );
         cache.evict_at(before);
-        assert!(cache.entries.contains_key(url_evict));
+        assert!(has_entry(&cache, url_evict, ImgKind::Emote));
 
         let after = t0 + FAILED_RETRY;
         assert_eq!(
-            cache.lookup_or_mark_loading(url_retry, after),
+            cache.lookup_or_mark_loading(url_retry, ImgKind::Emote, after),
             Lookup::StartFetch,
             "debe permitir reintentar tras FAILED_RETRY"
         );
         assert!(matches!(
-            cache.entries.get(url_retry),
+            cache
+                .entries
+                .get(&(url_retry, ImgKind::Emote) as &dyn CacheKeyView),
             Some(Entry::Loading { prev_attempts: 1 })
         ));
 
         // A los 60 s evict_at conserva url_evict para no perder attempts si vuelve a pedirse.
         cache.evict_at(after);
         assert!(
-            cache.entries.contains_key(url_evict),
+            has_entry(&cache, url_evict, ImgKind::Emote),
             "evict no debe purgar Entry::Failed al vencer FAILED_RETRY"
         );
 
         // Pasado retry_delay(1) + FAILED_RETRY_MAX de inactividad, evict_at sí lo purga.
         cache.evict_at(t0 + FAILED_RETRY + FAILED_RETRY_MAX - Duration::from_secs(1));
         assert!(
-            cache.entries.contains_key(url_evict),
+            has_entry(&cache, url_evict, ImgKind::Emote),
             "evict no debe purgar Entry::Failed antes de retry_delay + FAILED_RETRY_MAX"
         );
         cache.evict_at(t0 + FAILED_RETRY + FAILED_RETRY_MAX);
         assert!(
-            !cache.entries.contains_key(url_evict),
+            !has_entry(&cache, url_evict, ImgKind::Emote),
             "evict debe limpiar Entry::Failed inactivos tras retry_delay + FAILED_RETRY_MAX"
         );
     }
@@ -833,7 +1005,10 @@ mod tests {
 
         // Secuencia esperada tras cada fallo consecutivo: 60, 120, 240, 480, 960, 1800, 1800 s.
         let expected_secs = [60u64, 120, 240, 480, 960, 1800, 1800];
-        assert_eq!(cache.lookup_or_mark_loading(url, now), Lookup::StartFetch);
+        assert_eq!(
+            cache.lookup_or_mark_loading(url, ImgKind::Emote, now),
+            Lookup::StartFetch
+        );
 
         for wait_secs in expected_secs {
             send_fetched(&cache, url, ImgKind::Emote, Err("404".into()));
@@ -845,7 +1020,7 @@ mod tests {
             cache.poll_at(just_before);
             cache.evict_at(just_before);
             assert_eq!(
-                cache.lookup_or_mark_loading(url, just_before),
+                cache.lookup_or_mark_loading(url, ImgKind::Emote, just_before),
                 Lookup::Pending,
                 "no debe reintentar antes de {wait_secs} s"
             );
@@ -856,11 +1031,11 @@ mod tests {
             cache.poll_at(now);
             cache.evict_at(now);
             assert!(
-                cache.entries.contains_key(url),
+                has_entry(&cache, url, ImgKind::Emote),
                 "evict no debe purgar el fallo justo al cumplirse {wait_secs} s"
             );
             assert_eq!(
-                cache.lookup_or_mark_loading(url, now),
+                cache.lookup_or_mark_loading(url, ImgKind::Emote, now),
                 Lookup::StartFetch,
                 "debe reintentar al cumplirse {wait_secs} s"
             );
@@ -873,18 +1048,18 @@ mod tests {
         let stale_at = now + FAILED_RETRY_MAX + FAILED_RETRY_MAX;
         cache.evict_at(stale_at - Duration::from_secs(1));
         assert!(
-            cache.entries.contains_key(url),
+            has_entry(&cache, url, ImgKind::Emote),
             "no debe purgarse antes de retry_delay + FAILED_RETRY_MAX"
         );
         cache.evict_at(stale_at);
         assert!(
-            !cache.entries.contains_key(url),
+            !has_entry(&cache, url, ImgKind::Emote),
             "debe purgarse tras retry_delay + FAILED_RETRY_MAX de inactividad"
         );
     }
 
     #[test]
-    fn evict_preserves_ten_minute_persistent_and_sixty_second_ephemeral_ttls() {
+    fn evict_preserves_persistent_and_sixty_second_ephemeral_ttls() {
         let t0 = Instant::now();
         let (_rt, mut cache) = test_cache(t0);
         send_fetched(
@@ -893,6 +1068,7 @@ mod tests {
             ImgKind::Emote,
             Ok(decoded_solid(8, 8, 1)),
         );
+        cache.lookup_or_mark_loading("https://cdn.example/thumb.jpg", ImgKind::Thumbnail, t0);
         send_fetched(
             &cache,
             "https://cdn.example/thumb.jpg",
@@ -904,22 +1080,238 @@ mod tests {
 
         // A los 59 s siguen ambas.
         cache.evict_at(t0 + Duration::from_secs(59));
-        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
-        assert!(cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/emote.png",
+            ImgKind::Emote
+        ));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/thumb.jpg",
+            ImgKind::Thumbnail
+        ));
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
         // A los 60 s caduca la miniatura efímera pero sigue el emote persistente.
         cache.evict_at(t0 + EPHEMERAL_IDLE_TTL);
-        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
-        assert!(!cache.entries.contains_key("https://cdn.example/thumb.jpg"));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/emote.png",
+            ImgKind::Emote
+        ));
+        assert!(!has_entry(
+            &cache,
+            "https://cdn.example/thumb.jpg",
+            ImgKind::Thumbnail
+        ));
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
 
-        // A los 599 s sigue el emote; a los 600 s (10 min) caduca.
+        // Hasta antes de PERSISTENT_IDLE_TTL (180 s) sigue el emote; al cumplirlo caduca.
         cache.evict_at(t0 + PERSISTENT_IDLE_TTL - Duration::from_secs(1));
-        assert!(cache.entries.contains_key("https://cdn.example/emote.png"));
+        assert!(has_entry(
+            &cache,
+            "https://cdn.example/emote.png",
+            ImgKind::Emote
+        ));
         cache.evict_at(t0 + PERSISTENT_IDLE_TTL);
-        assert!(!cache.entries.contains_key("https://cdn.example/emote.png"));
+        assert!(!has_entry(
+            &cache,
+            "https://cdn.example/emote.png",
+            ImgKind::Emote
+        ));
         assert_eq!(cache.texture_bytes, 0);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+    }
+
+    #[test]
+    fn evict_thumbnails_and_box_art_frees_only_thumbs_and_box_art_and_keeps_others() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        let items = [
+            (
+                "https://cdn.example/thumb.jpg",
+                ImgKind::Thumbnail,
+                384,
+                216,
+            ),
+            ("https://cdn.example/box.jpg", ImgKind::BoxArt, 188, 250),
+            ("https://cdn.example/av.png", ImgKind::Avatar, 64, 64),
+            ("https://cdn.example/avl.png", ImgKind::AvatarLarge, 96, 96),
+            ("https://cdn.example/emote.png", ImgKind::Emote, 32, 32),
+            ("https://cdn.example/badge.png", ImgKind::Badge, 18, 18),
+        ];
+        for (url, kind, w, h) in items {
+            cache.lookup_or_mark_loading(url, kind, t0);
+            send_fetched(&cache, url, kind, Ok(decoded_solid(w, h, 1)));
+        }
+        cache.poll_at(t0);
+        assert_eq!(cache.loaded_count(), 6);
+
+        let kept_bytes = frame_rgba_bytes(64, 64)
+            + frame_rgba_bytes(96, 96)
+            + frame_rgba_bytes(32, 32)
+            + frame_rgba_bytes(18, 18);
+
+        cache.evict_thumbnails_and_box_art();
+
+        assert_eq!(cache.loaded_count(), 4);
+        assert_eq!(cache.texture_bytes, kept_bytes);
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
+        assert!(!cache.contains_test_image("https://cdn.example/thumb.jpg", ImgKind::Thumbnail));
+        assert!(!cache.contains_test_image("https://cdn.example/box.jpg", ImgKind::BoxArt));
+        assert!(cache.contains_test_image("https://cdn.example/av.png", ImgKind::Avatar));
+        assert!(cache.contains_test_image("https://cdn.example/avl.png", ImgKind::AvatarLarge));
+        assert!(cache.contains_test_image("https://cdn.example/emote.png", ImgKind::Emote));
+        assert!(cache.contains_test_image("https://cdn.example/badge.png", ImgKind::Badge));
+    }
+
+    #[test]
+    fn same_url_avatar_and_avatar_large_do_not_collide_in_cache() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        let url = "https://cdn.example/user.png";
+
+        send_fetched(&cache, url, ImgKind::Avatar, Ok(decoded_solid(64, 64, 1)));
+        cache.poll_at(t0);
+        let small = cache.get(url, ImgKind::Avatar);
+        assert_eq!(small.map(|(_, s)| s), Some(egui::vec2(64.0, 64.0)));
+
+        // Pedir la misma URL como AvatarLarge NO debe devolver la textura de 64x64.
+        let large_before = cache.get(url, ImgKind::AvatarLarge);
+        assert!(
+            large_before.is_none(),
+            "AvatarLarge no debe recibir la versión 64x64 de Avatar"
+        );
+
+        send_fetched(
+            &cache,
+            url,
+            ImgKind::AvatarLarge,
+            Ok(decoded_solid(96, 96, 1)),
+        );
+        cache.poll_at(t0 + Duration::from_millis(16));
+
+        assert_eq!(
+            cache.get(url, ImgKind::Avatar).map(|(_, s)| s),
+            Some(egui::vec2(64.0, 64.0))
+        );
+        assert_eq!(
+            cache.get(url, ImgKind::AvatarLarge).map(|(_, s)| s),
+            Some(egui::vec2(96.0, 96.0))
+        );
+    }
+
+    #[test]
+    fn box_art_is_ephemeral_and_persistent_ttl_is_180s() {
+        assert!(!ImgKind::BoxArt.persistent());
+        assert!(!ImgKind::Thumbnail.persistent());
+        assert!(ImgKind::Avatar.persistent());
+        assert!(ImgKind::AvatarLarge.persistent());
+        assert!(ImgKind::Emote.persistent());
+        assert!(ImgKind::Badge.persistent());
+
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+        cache.lookup_or_mark_loading("https://cdn.example/box.jpg", ImgKind::BoxArt, t0);
+        send_fetched(
+            &cache,
+            "https://cdn.example/box.jpg",
+            ImgKind::BoxArt,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            "https://cdn.example/avl.png",
+            ImgKind::AvatarLarge,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        cache.poll_at(t0);
+
+        cache.evict_at(t0 + Duration::from_secs(60));
+        assert!(!cache.contains_test_image("https://cdn.example/box.jpg", ImgKind::BoxArt));
+        assert!(cache.contains_test_image("https://cdn.example/avl.png", ImgKind::AvatarLarge));
+
+        cache.evict_at(t0 + Duration::from_secs(179));
+        assert!(cache.contains_test_image("https://cdn.example/avl.png", ImgKind::AvatarLarge));
+
+        cache.evict_at(t0 + Duration::from_secs(180));
+        assert!(!cache.contains_test_image("https://cdn.example/avl.png", ImgKind::AvatarLarge));
+        assert_eq!(cache.texture_bytes, 0);
+    }
+
+    #[test]
+    fn poll_discards_in_flight_thumbnail_and_box_art_after_eviction() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+
+        let thumb_kept = "https://cdn.example/thumb-kept.jpg";
+        let thumb_evicted = "https://cdn.example/thumb-evicted.jpg";
+        let box_evicted = "https://cdn.example/box-evicted.jpg";
+        let emote_url = "https://cdn.example/emote.png";
+
+        // Flujo normal: entrada Loading sigue presente cuando llega la respuesta.
+        assert_eq!(
+            cache.lookup_or_mark_loading(thumb_kept, ImgKind::Thumbnail, t0),
+            Lookup::StartFetch
+        );
+        send_fetched(
+            &cache,
+            thumb_kept,
+            ImgKind::Thumbnail,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        cache.poll_at(t0);
+        assert!(cache.contains_test_image(thumb_kept, ImgKind::Thumbnail));
+
+        // Descargas en marcha antes de purgar al entrar a Watch.
+        assert_eq!(
+            cache.lookup_or_mark_loading(thumb_evicted, ImgKind::Thumbnail, t0),
+            Lookup::StartFetch
+        );
+        assert_eq!(
+            cache.lookup_or_mark_loading(box_evicted, ImgKind::BoxArt, t0),
+            Lookup::StartFetch
+        );
+        assert_eq!(
+            cache.lookup_or_mark_loading(emote_url, ImgKind::Emote, t0),
+            Lookup::StartFetch
+        );
+
+        cache.evict_thumbnails_and_box_art();
+
+        // Llegan tarde las respuestas de las descargas que ya estaban en vuelo.
+        send_fetched(
+            &cache,
+            thumb_evicted,
+            ImgKind::Thumbnail,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            box_evicted,
+            ImgKind::BoxArt,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            emote_url,
+            ImgKind::Emote,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        cache.poll_at(t0 + Duration::from_millis(16));
+
+        assert!(
+            !has_entry(&cache, thumb_evicted, ImgKind::Thumbnail),
+            "miniatura llegada tras purgar no debe reinsertarse en caché"
+        );
+        assert!(
+            !has_entry(&cache, box_evicted, ImgKind::BoxArt),
+            "carátula llegada tras purgar no debe reinsertarse en caché"
+        );
+        assert!(
+            cache.contains_test_image(emote_url, ImgKind::Emote),
+            "los emotes sí deben completarse normalmente tras la purga"
+        );
         assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 }

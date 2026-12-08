@@ -325,8 +325,8 @@ impl App {
             let (e, pos) = &items[i];
             let thumb = e
                 .thumbnail_url
-                .replace("%{width}", "440")
-                .replace("%{height}", "248");
+                .replace("%{width}", "384")
+                .replace("%{height}", "216");
             let total = helix::parse_duration(&e.duration);
             let left = total
                 .map(|t| format!("quedan {}", widgets::clock((t - pos).max(0.0))))
@@ -712,7 +712,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let av = widgets::avatar(
+                            let av = widgets::avatar_large(
                                 ui,
                                 &mut self.images,
                                 &data.user.profile_image_url,
@@ -803,7 +803,7 @@ impl App {
                 }
                 widgets::grid(ui, 260.0, data.videos.len(), |ui, i, w| {
                     let v = &data.videos[i];
-                    let thumb = v.thumbnail(440, 248);
+                    let thumb = v.thumbnail(384, 216);
                     let date = v.created_at.get(..10).unwrap_or("").to_string();
                     let line1 = format!("{} · 👁 {}", date, helix::compact_number(v.view_count));
                     let position = self.cfg.vod_positions.get(&v.id).copied();
@@ -890,7 +890,7 @@ pub(super) fn stream_card_click(
     let thumb = if s.thumbnail_url.is_empty() || s.thumbnail_url.contains("404_processing") {
         String::new()
     } else {
-        s.thumbnail(440, 248)
+        s.thumbnail(384, 216)
     };
     let viewers = helix::compact_number(s.viewer_count);
     let up = helix::uptime(&s.started_at);
