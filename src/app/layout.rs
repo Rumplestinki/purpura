@@ -262,8 +262,10 @@ impl ControlSet {
     }
 }
 
-/// Alto de la franja de información bajo el vídeo: nombre, título y categoría con etiquetas.
-pub const INFO_H: f32 = 80.0;
+/// Alto de la franja de información bajo el vídeo: 8 de margen arriba y abajo y 80 dentro,
+/// donde caben las tres filas de la izquierda (nombre y categoría de 28, título y 2 de
+/// separación entre filas: 78) y las dos de botones de la derecha (28 + 6 + 28).
+pub const INFO_H: f32 = 96.0;
 /// Barra de controles: línea de tiempo (arriba) y fila de botones.
 pub const CONTROLS_H: f32 = 50.0;
 /// Hueco bajo el vídeo por debajo del cual no se recoloca nada (redondeos de la proporción).
@@ -271,13 +273,63 @@ const MIN_SPARE_H: f32 = 2.0;
 
 /// Alto que sobra bajo un vídeo de proporción `aspect` (ancho/alto) en una zona de
 /// `width`×`room`: en vez de franjas negras, la información se pone justo debajo del vídeo
-/// y ese hueco queda al final (o lo ocupa «Acerca de»).
+/// y ese hueco lo ocupa «Acerca de».
 pub fn spare_below_video(width: f32, room: f32, aspect: f32) -> f32 {
     if !(aspect.is_finite() && aspect > 0.1) || width <= 0.0 {
         return 0.0;
     }
     let spare = room - width / aspect;
     if spare >= MIN_SPARE_H { spare } else { 0.0 }
+}
+
+/// Altos, de arriba abajo, de la página del reproductor: vídeo, barra fija de controles,
+/// franja de información y «Acerca de». Suman siempre el alto de la zona: bajo la franja
+/// nunca queda un hueco vacío.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WatchSplit {
+    pub video: f32,
+    pub controls: f32,
+    pub info: f32,
+    pub about: f32,
+}
+
+/// Qué va bajo el vídeo en la página del reproductor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WatchParts {
+    /// Modo cine: sin franja de información ni «Acerca de».
+    pub theater: bool,
+    /// Barra de controles de egui bajo el vídeo (sin la capa sobre el vídeo).
+    pub fixed_controls: bool,
+    /// Alto de «Acerca de» si está abierto y cabe ([`about_height_for`]).
+    pub about: Option<f32>,
+    /// Proporción (ancho/alto) del vídeo cuando hay uno solo; `None` en el mosaico.
+    pub aspect: Option<f32>,
+}
+
+impl WatchSplit {
+    /// Reparte el alto `height` de una zona de ancho `width`. Si el vídeo es más estrecho
+    /// que la zona, lo que sobra debajo lo aprovecha «Acerca de» si está abierto; si no, se
+    /// queda en la zona del vídeo.
+    pub fn compute(width: f32, height: f32, parts: WatchParts) -> Self {
+        let info = if parts.theater { 0.0 } else { INFO_H };
+        let controls = if parts.fixed_controls {
+            CONTROLS_H
+        } else {
+            0.0
+        };
+        let about = parts.about.filter(|_| !parts.theater).unwrap_or(0.0);
+        let room = height - info - controls - about;
+        let spare = match parts.aspect {
+            Some(aspect) if about > 0.0 => spare_below_video(width, room, aspect),
+            _ => 0.0,
+        };
+        Self {
+            video: room - spare,
+            controls,
+            info,
+            about: about + spare,
+        }
+    }
 }
 /// Límites de la sección «Acerca de» y vídeo mínimo que debe quedar encima.
 const ABOUT_MIN_H: f32 = 150.0;
@@ -484,6 +536,97 @@ mod tests {
         assert_eq!(spare_below_video(900.0, 507.0, 16.0 / 9.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, 0.0), 0.0);
         assert_eq!(spare_below_video(900.0, 700.0, f32::NAN), 0.0);
+    }
+
+    fn parts(fixed_controls: bool, about: Option<f32>, aspect: Option<f32>) -> WatchParts {
+        WatchParts {
+            theater: false,
+            fixed_controls,
+            about,
+            aspect,
+        }
+    }
+
+    /// El reparto de una zona de `w`×`h` suma el total, la franja conserva su alto, el vídeo
+    /// sigue siendo usable y «Acerca de» sólo ocupa sitio si está abierto.
+    fn assert_full_split(w: f32, h: f32, fixed: bool, open: bool, aspect: Option<f32>) {
+        let about = about_height_for(h, fixed).filter(|_| open);
+        let s = WatchSplit::compute(w, h, parts(fixed, about, aspect));
+        let case = format!("{w}×{h}, barra {fixed}, «Acerca de» {open}, {aspect:?}");
+        let total = s.video + s.controls + s.info + s.about;
+        assert!((total - h).abs() < 0.01, "{case}: {s:?}");
+        assert_eq!(s.info, INFO_H, "{case}");
+        assert!(s.video >= MIN_VIDEO_H_WITH_ABOUT, "{case}: {s:?}");
+        match about {
+            None => assert_eq!(s.about, 0.0, "{case}"),
+            Some(a) => assert!(s.about >= a, "{case}: {s:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_keeps_its_height_and_nothing_is_left_empty_below_it() {
+        // 1600×900 con la capa sobre el vídeo y «Acerca de» cerrado: lo que sobra bajo el
+        // vídeo (antes, unos 68 px vacíos bajo la franja) es de la zona del vídeo.
+        let s = WatchSplit::compute(1178.0, 810.0, parts(false, None, Some(16.0 / 9.0)));
+        let expected = WatchSplit {
+            video: 714.0,
+            controls: 0.0,
+            info: INFO_H,
+            about: 0.0,
+        };
+        assert_eq!(s, expected);
+        // Zonas de 1280×720, 1600×900, 1920×1080 y maximizada; con y sin la capa, con y sin
+        // «Acerca de», con un vídeo (16:9 y 4:3) y en el mosaico.
+        let zones = [
+            (684.0, 631.0),
+            (1178.0, 810.0),
+            (1324.0, 991.0),
+            (1640.0, 1342.0),
+        ];
+        for (w, h) in zones {
+            for fixed in [false, true] {
+                for open in [false, true] {
+                    for aspect in [Some(16.0 / 9.0), Some(4.0 / 3.0), None] {
+                        assert_full_split(w, h, fixed, open, aspect);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_about_takes_the_room_left_below_a_narrow_video() {
+        let about = about_height_for(810.0, false);
+        assert_eq!(about, Some(292.0));
+        let s = WatchSplit::compute(700.0, 810.0, parts(false, about, Some(16.0 / 9.0)));
+        // El vídeo se queda con su alto justo (700 / 16 × 9) y «Acerca de» con el resto.
+        assert!((s.video - 393.75).abs() < 0.01, "{s:?}");
+        assert!((s.about - (810.0 - INFO_H - 393.75)).abs() < 0.01, "{s:?}");
+        // En el mosaico no se recoloca nada.
+        let mosaic = WatchSplit::compute(700.0, 810.0, parts(false, about, None));
+        assert_eq!(mosaic.about, 292.0);
+    }
+
+    #[test]
+    fn theater_mode_gives_the_strip_and_about_room_to_the_video() {
+        let theater = WatchParts {
+            theater: true,
+            ..parts(false, Some(292.0), Some(16.0 / 9.0))
+        };
+        let s = WatchSplit::compute(1178.0, 810.0, theater);
+        let expected = WatchSplit {
+            video: 810.0,
+            controls: 0.0,
+            info: 0.0,
+            about: 0.0,
+        };
+        assert_eq!(s, expected);
+        let bar = WatchParts {
+            fixed_controls: true,
+            ..theater
+        };
+        let s = WatchSplit::compute(1178.0, 810.0, bar);
+        assert_eq!((s.video, s.controls), (810.0 - CONTROLS_H, CONTROLS_H));
     }
 
     #[test]
