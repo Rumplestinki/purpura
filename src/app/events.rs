@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::following_extra::FollowingExtraEvent;
 use super::home::HomeEvent;
 use super::install_ui::InstallEvent;
 use super::updates::UpdateEvent;
@@ -167,6 +168,8 @@ pub enum Event {
     Install(InstallEvent),
     /// Eventos en segundo plano de la página de Inicio y recomendados.
     Home(HomeEvent),
+    /// Eventos en segundo plano de las secciones ampliadas de Siguiendo.
+    FollowingExtra(FollowingExtraEvent),
 }
 
 /// Puente entre las tareas de tokio y la interfaz.
@@ -316,6 +319,7 @@ impl App {
             Event::Update(ev) => self.handle_update_event(ev),
             Event::Install(ev) => self.handle_install_event(ev),
             Event::Home(ev) => self.handle_home_event(ev),
+            Event::FollowingExtra(ev) => self.handle_following_extra_event(ev),
         }
     }
 
@@ -371,7 +375,11 @@ impl App {
             self.followed = c;
             self.followed_ver = self.followed_ver.wrapping_add(1);
         }
-        if self.page == Page::Home {
+        self.home
+            .purge_followed_recommendations(&self.followed, &self.followed_live);
+        if self.page == Page::Home
+            || (self.page == Page::Following && self.following_extra.recommended_visible)
+        {
             self.ensure_home_recommendations_loaded(Instant::now());
         }
     }

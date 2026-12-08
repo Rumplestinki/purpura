@@ -14,6 +14,7 @@ mod emote_picker;
 mod events;
 mod feeds;
 mod first_run;
+mod following_extra;
 mod home;
 mod input_preview;
 mod install_ui;
@@ -265,6 +266,7 @@ pub struct App {
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
     home: home::HomeState,
+    following_extra: following_extra::FollowingExtra,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
     streams_cache: feeds::CacheTracker,
     pub search: (String, Loadable<Vec<helix::ChannelResult>>),
@@ -453,6 +455,7 @@ impl App {
             followed_error: None,
             top_games: Loadable::Idle,
             home: home::HomeState::default(),
+            following_extra: following_extra::FollowingExtra::default(),
             streams: HashMap::new(),
             streams_cache: feeds::CacheTracker::default(),
             search: (String::new(), Loadable::Idle),

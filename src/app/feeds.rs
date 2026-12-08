@@ -322,7 +322,17 @@ impl App {
                     protect_stream_avatars(list, protected);
                 }
             }
-            Page::Following | Page::Watch | Page::Settings => {}
+            Page::Following => {
+                let key = streams_cache_key(None, self.cfg.explore_language.as_deref());
+                if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
+                    protect_stream_avatars(list, protected);
+                }
+                if let Some(list) = self.home.recommended_streams() {
+                    protect_stream_avatars(list, protected);
+                }
+                self.following_extra.protect_schedule_avatars(protected);
+            }
+            Page::Watch | Page::Settings => {}
             Page::Explore => {
                 let key = streams_cache_key(None, self.cfg.explore_language.as_deref());
                 if let Some(Loadable::Ready(list)) = self.streams.get(&key) {
@@ -357,7 +367,7 @@ impl App {
         let mut protected = HashSet::new();
         let lang = self.cfg.explore_language.as_deref();
         match &self.page {
-            Page::Home | Page::Explore => {
+            Page::Home | Page::Following | Page::Explore => {
                 protected.insert(streams_cache_key(None, lang));
             }
             Page::Category { id, .. } => {

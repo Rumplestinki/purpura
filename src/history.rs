@@ -36,6 +36,7 @@ impl VodEntry {
         helix::Video {
             id: self.id.clone(),
             user_login: self.login.clone(),
+            user_name: String::new(),
             title: self.title.clone(),
             created_at: String::new(),
             thumbnail_url: self.thumbnail_url.clone(),

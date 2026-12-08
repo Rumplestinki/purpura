@@ -281,6 +281,7 @@ impl App {
                 .clicked()
             {
                 self.poll_followed(true);
+                self.refresh_visible_following_extra();
             }
         });
         ui.add_space(8.0);
@@ -302,6 +303,7 @@ impl App {
                     self.stream_grid(ui, &live, true);
                 }
                 self.continue_watching(ui);
+                self.draw_following_extra(ui);
             });
     }
 
