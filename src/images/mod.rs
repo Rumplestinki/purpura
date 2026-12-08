@@ -155,6 +155,8 @@ impl Entry {
     }
 }
 
+/// Clave compuesta `(url, kind)` con vista prestada `CacheKeyView` (`Borrow<dyn CacheKeyView>`)
+/// para consultar por `(&str, ImgKind)` en cada fotograma sin reservar un `String`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CacheKey {
     url: String,
@@ -340,6 +342,13 @@ impl ImageCache {
     /// presupuesto LRU. Devuelve `true` si quedan texturas en cola para el siguiente fotograma.
     fn poll_at(&mut self, now: Instant) -> bool {
         while let Ok(FetchedImage { url, kind, payload }) = self.rx.try_recv() {
+            if matches!(kind, ImgKind::Thumbnail | ImgKind::BoxArt)
+                && !self
+                    .entries
+                    .contains_key(&(url.as_str(), kind) as &dyn CacheKeyView)
+            {
+                continue;
+            }
             match payload {
                 Ok(decoded) => self.pending.push_back(PendingUpload {
                     url,
@@ -1059,6 +1068,7 @@ mod tests {
             ImgKind::Emote,
             Ok(decoded_solid(8, 8, 1)),
         );
+        cache.lookup_or_mark_loading("https://cdn.example/thumb.jpg", ImgKind::Thumbnail, t0);
         send_fetched(
             &cache,
             "https://cdn.example/thumb.jpg",
@@ -1131,6 +1141,7 @@ mod tests {
             ("https://cdn.example/badge.png", ImgKind::Badge, 18, 18),
         ];
         for (url, kind, w, h) in items {
+            cache.lookup_or_mark_loading(url, kind, t0);
             send_fetched(&cache, url, kind, Ok(decoded_solid(w, h, 1)));
         }
         cache.poll_at(t0);
@@ -1201,6 +1212,7 @@ mod tests {
 
         let t0 = Instant::now();
         let (_rt, mut cache) = test_cache(t0);
+        cache.lookup_or_mark_loading("https://cdn.example/box.jpg", ImgKind::BoxArt, t0);
         send_fetched(
             &cache,
             "https://cdn.example/box.jpg",
@@ -1225,5 +1237,81 @@ mod tests {
         cache.evict_at(t0 + Duration::from_secs(180));
         assert!(!cache.contains_test_image("https://cdn.example/avl.png", ImgKind::AvatarLarge));
         assert_eq!(cache.texture_bytes, 0);
+    }
+
+    #[test]
+    fn poll_discards_in_flight_thumbnail_and_box_art_after_eviction() {
+        let t0 = Instant::now();
+        let (_rt, mut cache) = test_cache(t0);
+
+        let thumb_kept = "https://cdn.example/thumb-kept.jpg";
+        let thumb_evicted = "https://cdn.example/thumb-evicted.jpg";
+        let box_evicted = "https://cdn.example/box-evicted.jpg";
+        let emote_url = "https://cdn.example/emote.png";
+
+        // Flujo normal: entrada Loading sigue presente cuando llega la respuesta.
+        assert_eq!(
+            cache.lookup_or_mark_loading(thumb_kept, ImgKind::Thumbnail, t0),
+            Lookup::StartFetch
+        );
+        send_fetched(
+            &cache,
+            thumb_kept,
+            ImgKind::Thumbnail,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        cache.poll_at(t0);
+        assert!(cache.contains_test_image(thumb_kept, ImgKind::Thumbnail));
+
+        // Descargas en marcha antes de purgar al entrar a Watch.
+        assert_eq!(
+            cache.lookup_or_mark_loading(thumb_evicted, ImgKind::Thumbnail, t0),
+            Lookup::StartFetch
+        );
+        assert_eq!(
+            cache.lookup_or_mark_loading(box_evicted, ImgKind::BoxArt, t0),
+            Lookup::StartFetch
+        );
+        assert_eq!(
+            cache.lookup_or_mark_loading(emote_url, ImgKind::Emote, t0),
+            Lookup::StartFetch
+        );
+
+        cache.evict_thumbnails_and_box_art();
+
+        // Llegan tarde las respuestas de las descargas que ya estaban en vuelo.
+        send_fetched(
+            &cache,
+            thumb_evicted,
+            ImgKind::Thumbnail,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            box_evicted,
+            ImgKind::BoxArt,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        send_fetched(
+            &cache,
+            emote_url,
+            ImgKind::Emote,
+            Ok(decoded_solid(8, 8, 1)),
+        );
+        cache.poll_at(t0 + Duration::from_millis(16));
+
+        assert!(
+            !has_entry(&cache, thumb_evicted, ImgKind::Thumbnail),
+            "miniatura llegada tras purgar no debe reinsertarse en caché"
+        );
+        assert!(
+            !has_entry(&cache, box_evicted, ImgKind::BoxArt),
+            "carátula llegada tras purgar no debe reinsertarse en caché"
+        );
+        assert!(
+            cache.contains_test_image(emote_url, ImgKind::Emote),
+            "los emotes sí deben completarse normalmente tras la purga"
+        );
+        assert_eq!(cache.texture_bytes, cache.recompute_texture_bytes());
     }
 }
