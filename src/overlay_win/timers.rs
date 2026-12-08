@@ -135,6 +135,10 @@ impl OverlayInner {
     }
 
     pub(super) fn on_timer(&mut self, id: usize) {
+        if self.suspended {
+            self.stop_all_timers();
+            return;
+        }
         match id {
             TIMER_AUTOHIDE => {
                 self.stop_autohide_timer();

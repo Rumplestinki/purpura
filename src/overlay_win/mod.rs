@@ -218,6 +218,7 @@ impl OverlayWindow {
             pending_focus_main: false,
             pending_sample: false,
             failed: false,
+            suspended: true,
             render_fail_count: 0,
             render_fail_window_start: None,
             last_render_warn: None,
@@ -349,6 +350,7 @@ impl OverlayWindow {
             if pos_changed {
                 inner.ensure_z_order();
             }
+            inner.suspended = false;
 
             let is_paused = inner.state.paused;
             let is_popup_open = inner.state.popup_open();

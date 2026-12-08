@@ -11,6 +11,9 @@ use super::{GO_LIVE_MARGIN_SECS, VOL_DRAG_SEND_MS};
 
 impl OverlayInner {
     pub(super) fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.suspended {
+            return;
+        }
         if !self.tracking_overlay {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -90,6 +93,9 @@ impl OverlayInner {
 
     pub(super) fn on_overlay_leave(&mut self) {
         self.tracking_overlay = false;
+        if self.suspended {
+            return;
+        }
         self.stop_tooltip_timer();
         let need_redraw = self.hovered.take().is_some() || self.tooltip_visible;
         self.tooltip_visible = false;
@@ -102,6 +108,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        if self.suspended {
+            return;
+        }
         self.on_video_activity();
         // Devolver el foco del teclado a la ventana principal tras soltar el préstamo.
         self.request_focus_main();
@@ -156,6 +165,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_lbutton_up(&mut self, x: f32, _y: f32) {
+        if self.suspended {
+            return;
+        }
         let Some(drag) = self.dragging.take() else {
             return;
         };
@@ -198,6 +210,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_capture_changed(&mut self) {
+        if self.suspended {
+            return;
+        }
         if let Some(drag) = self.dragging.take() {
             self.cancel_drag_state(drag);
             self.dirty_raster = true;
@@ -210,6 +225,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_dblclick(&mut self, x: f32, y: f32) {
+        if self.suspended {
+            return;
+        }
         if self.layout.hit_test(x, y).is_none() {
             self.queue_action(OverlayAction::VideoDoubleClick);
         } else {
@@ -218,6 +236,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_right_click(&mut self, x: f32, y: f32) {
+        if self.suspended {
+            return;
+        }
         match self.layout.hit_test(x, y) {
             Some(ControlHit::Speed) => self.queue_action(OverlayAction::ResetSpeed),
             None => self.queue_action(OverlayAction::VideoRightClick),
@@ -226,6 +247,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_wheel(&mut self, delta: i32) {
+        if self.suspended {
+            return;
+        }
         let (steps, rest) = crate::win::wheel_steps(self.wheel_rest, delta);
         self.wheel_rest = rest;
         if steps != 0 {

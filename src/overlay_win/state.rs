@@ -56,6 +56,7 @@ pub(super) struct OverlayInner {
     pub(super) pending_focus_main: bool,
     pub(super) pending_sample: bool,
     pub(super) failed: bool,
+    pub(super) suspended: bool,
     pub(super) render_fail_count: u8,
     pub(super) render_fail_window_start: Option<Instant>,
     pub(super) last_render_warn: Option<Instant>,
@@ -200,7 +201,11 @@ impl OverlayInner {
     }
 
     pub(super) fn apply_sampled_timeline(&mut self, tl: TimelineState) {
-        if self.failed || self.dragging == Some(ControlHit::SeekBar) || tl == self.timeline {
+        if self.failed
+            || self.suspended
+            || self.dragging == Some(ControlHit::SeekBar)
+            || tl == self.timeline
+        {
             return;
         }
         let live_changed = self.timeline.live != tl.live;
@@ -241,7 +246,7 @@ impl OverlayInner {
     }
 
     pub(super) fn rerender_and_push_alpha(&mut self, alpha: u8) {
-        if self.failed {
+        if self.failed || self.suspended {
             return;
         }
         let tip = self.active_tooltip();

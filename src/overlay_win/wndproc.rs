@@ -29,6 +29,9 @@ pub fn on_host_hover(host: RawHwnd, ev: HostHover) {
         .flatten();
     if let Some(rc) = rc {
         if let Ok(mut inner) = rc.try_borrow_mut() {
+            if inner.suspended {
+                return;
+            }
             match ev {
                 HostHover::Move => inner.on_video_activity(),
                 HostHover::Leave => inner.on_host_leave(),
@@ -74,6 +77,9 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             if let Ok(inner) = rc.try_borrow() {
+                if inner.suspended {
+                    return LRESULT(HTTRANSPARENT);
+                }
                 let mut pt = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -93,6 +99,7 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let hit_code = (lparam.0 & 0xFFFF) as u16 as i16 as isize;
             if hit_code == HTCLIENT
                 && let Ok(inner) = rc.try_borrow()
+                && !inner.suspended
             {
                 let want_hand = inner.dragging.is_some()
                     || inner.hovered.is_some_and(|hit| {

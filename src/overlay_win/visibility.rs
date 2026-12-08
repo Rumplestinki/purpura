@@ -34,6 +34,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_video_activity(&mut self) {
+        if self.suspended {
+            return;
+        }
         self.stop_leave_timer();
         if self.alpha < 255 || self.fade_dir == FadeDir::Out {
             self.show_animated();
@@ -42,6 +45,9 @@ impl OverlayInner {
     }
 
     pub(super) fn on_host_leave(&mut self) {
+        if self.suspended {
+            return;
+        }
         if !self.keep_visible() && self.alpha > 0 {
             self.start_leave_timer();
         }
@@ -76,7 +82,7 @@ impl OverlayInner {
     }
 
     pub(super) fn show_animated(&mut self) {
-        if self.failed {
+        if self.failed || self.suspended {
             return;
         }
         if self.alpha == 0 && self.sampler.is_some() {
@@ -146,6 +152,7 @@ impl OverlayInner {
     }
 
     pub(super) fn suspend_now(&mut self) {
+        self.suspended = true;
         if let Some(drag) = self.dragging.take() {
             self.cancel_drag_state(drag);
             // SAFETY: liberamos captura del ratón si estuviera activa.
@@ -153,6 +160,7 @@ impl OverlayInner {
                 let _ = ReleaseCapture();
             }
         }
+        self.pending_sample = false;
         self.vol_drag_pending_send = false;
         self.tracking_overlay = false;
         if self.alpha > 0
