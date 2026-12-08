@@ -320,7 +320,7 @@ impl App {
             .or_else(|| self.avatars.get(&card.login).cloned())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            widgets::avatar(ui, &mut self.images, &url, &card.display, 52.0);
+            widgets::avatar_large(ui, &mut self.images, &url, &card.display, 52.0);
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     let color = card

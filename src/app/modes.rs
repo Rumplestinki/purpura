@@ -164,7 +164,7 @@ impl App {
             .unwrap_or_default();
         let mut back_to_video = false;
         ui.horizontal(|ui| {
-            let r = widgets::avatar(ui, &mut self.images, &avatar, &login, 84.0);
+            let r = widgets::avatar_large(ui, &mut self.images, &avatar, &login, 84.0);
             if live {
                 ui.painter().circle_stroke(
                     r.rect.center(),
