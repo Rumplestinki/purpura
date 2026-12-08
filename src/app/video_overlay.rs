@@ -383,7 +383,11 @@ impl App {
 
             // Sólo empujamos cambios cuando varía el rectángulo, el estado o al entrar en foco;
             // mientras está visible, la propia capa refresca la línea de tiempo a ~3 Hz sin egui.
-            let need_timeline = tile_changed || props_changed || live_cfg_changed || !ctrl.active;
+            let need_timeline = tile_changed
+                || props_changed
+                || live_cfg_changed
+                || !ctrl.active
+                || ov.is_suspended();
             if rect_changed || state_changed || need_timeline {
                 let timeline_now = (need_timeline || ov.is_visible()).then(|| {
                     timeline_to_state(controls::compute_timeline(&props, live, rewind_minutes))

@@ -248,6 +248,10 @@ impl OverlayWindow {
         self.inner.try_borrow().is_ok_and(|inner| inner.failed)
     }
 
+    pub fn is_suspended(&self) -> bool {
+        self.inner.try_borrow().is_ok_and(|inner| inner.suspended)
+    }
+
     pub fn is_visible(&self) -> bool {
         self.inner
             .try_borrow()
