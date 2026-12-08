@@ -305,8 +305,12 @@ impl App {
         }
         self.fullscreen = !self.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-        if self.fullscreen && self.page != Page::Watch {
-            self.navigate(Page::Watch);
+        if self.fullscreen {
+            if self.page != Page::Watch {
+                self.navigate(Page::Watch);
+            } else {
+                self.images.evict_thumbnails_and_box_art();
+            }
         }
     }
 

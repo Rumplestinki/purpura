@@ -208,6 +208,7 @@ impl App {
                 }
             }
             Page::Watch => {
+                self.images.evict_thumbnails_and_box_art();
                 if self.logged_in()
                     && let Some(login) = self.focused_chat_login()
                 {
@@ -875,5 +876,90 @@ mod tests {
         assert_eq!(super::streams_cache_key(Some("123"), Some("es")), "123:es");
         assert_eq!(super::streams_cache_key(None, Some("")), "top");
         assert_eq!(super::streams_cache_key(Some("123"), Some("  ")), "123");
+    }
+
+    #[test]
+    fn navigation_evicts_thumbnails_and_box_art_only_on_watch_and_fullscreen() {
+        use crate::app::Page;
+        use crate::app::chat_pause::test_support::test_app;
+        use crate::images::ImgKind;
+
+        let mut app = test_app();
+        app.page = Page::Following;
+        let seed_all = |app: &mut super::super::App| {
+            app.images
+                .seed_test_image("https://cdn/thumb.jpg", ImgKind::Thumbnail, 384, 216);
+            app.images
+                .seed_test_image("https://cdn/box.jpg", ImgKind::BoxArt, 188, 250);
+            app.images
+                .seed_test_image("https://cdn/av.png", ImgKind::Avatar, 64, 64);
+            app.images
+                .seed_test_image("https://cdn/avl.png", ImgKind::AvatarLarge, 96, 96);
+            app.images
+                .seed_test_image("https://cdn/emote.png", ImgKind::Emote, 32, 32);
+            app.images
+                .seed_test_image("https://cdn/badge.png", ImgKind::Badge, 18, 18);
+        };
+
+        seed_all(&mut app);
+        for page in [Page::Home, Page::Explore, Page::Following] {
+            app.navigate(page);
+            assert!(
+                app.images
+                    .contains_test_image("https://cdn/thumb.jpg", ImgKind::Thumbnail),
+                "navegar entre páginas no debe purgar miniaturas"
+            );
+            assert!(
+                app.images
+                    .contains_test_image("https://cdn/box.jpg", ImgKind::BoxArt),
+                "navegar entre páginas no debe purgar carátulas"
+            );
+        }
+
+        app.navigate(Page::Watch);
+        assert!(
+            !app.images
+                .contains_test_image("https://cdn/thumb.jpg", ImgKind::Thumbnail),
+            "entrar en Watch debe purgar miniaturas"
+        );
+        assert!(
+            !app.images
+                .contains_test_image("https://cdn/box.jpg", ImgKind::BoxArt),
+            "entrar en Watch debe purgar carátulas"
+        );
+        assert!(
+            app.images
+                .contains_test_image("https://cdn/av.png", ImgKind::Avatar)
+        );
+        assert!(
+            app.images
+                .contains_test_image("https://cdn/avl.png", ImgKind::AvatarLarge)
+        );
+        assert!(
+            app.images
+                .contains_test_image("https://cdn/emote.png", ImgKind::Emote)
+        );
+        assert!(
+            app.images
+                .contains_test_image("https://cdn/badge.png", ImgKind::Badge)
+        );
+
+        // Estando ya en Watch, activar pantalla completa también debe purgar miniaturas y carátulas.
+        seed_all(&mut app);
+        let ctx = app.bridge.ctx.clone();
+        app.toggle_fullscreen(&ctx);
+        assert!(app.fullscreen);
+        assert!(
+            !app.images
+                .contains_test_image("https://cdn/thumb.jpg", ImgKind::Thumbnail)
+        );
+        assert!(
+            !app.images
+                .contains_test_image("https://cdn/box.jpg", ImgKind::BoxArt)
+        );
+        assert!(
+            app.images
+                .contains_test_image("https://cdn/avl.png", ImgKind::AvatarLarge)
+        );
     }
 }
