@@ -10,7 +10,7 @@ use super::state::OverlayInner;
 use super::{GO_LIVE_MARGIN_SECS, VOL_DRAG_SEND_MS};
 
 impl OverlayInner {
-    pub(super) fn on_mouse_move(&mut self, x: f32, y: f32) {
+    pub(super) fn on_mouse_move(&mut self, x: i32, y: i32) {
         if !self.tracking_overlay {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -24,9 +24,11 @@ impl OverlayInner {
             }
             self.tracking_overlay = true;
         }
-        if self.dragging.is_none() && !crate::win::cursor_moved() {
+        let moved = crate::win::cursor_moved_client(self.hwnd, x, y);
+        if self.dragging.is_none() && !moved {
             return;
         }
+        let (x, y) = (x as f32, y as f32);
         self.on_video_activity();
 
         if let Some(drag) = self.dragging {
@@ -77,11 +79,17 @@ impl OverlayInner {
         {
             self.rerender_and_push_alpha(self.alpha);
         }
+        if self.hovered.is_some()
+            && !self.state.popup_open()
+            && !self.tooltip_visible
+            && !self.tooltip_timer_on
+        {
+            self.start_tooltip_timer();
+        }
     }
 
     pub(super) fn on_overlay_leave(&mut self) {
         self.tracking_overlay = false;
-        let _ = crate::win::cursor_moved();
         self.stop_tooltip_timer();
         let need_redraw = self.hovered.take().is_some() || self.tooltip_visible;
         self.tooltip_visible = false;
@@ -152,6 +160,7 @@ impl OverlayInner {
             return;
         };
         self.last_drag_raster = None;
+        self.stop_drag_flush_timer();
         // SAFETY: liberamos la captura iniciada en `on_lbutton_down`.
         unsafe {
             let _ = ReleaseCapture();
@@ -190,11 +199,7 @@ impl OverlayInner {
 
     pub(super) fn on_capture_changed(&mut self) {
         if let Some(drag) = self.dragging.take() {
-            self.last_drag_raster = None;
-            if drag == ControlHit::VolumeSlider && self.vol_drag_pending_send {
-                self.vol_drag_pending_send = false;
-                self.queue_action(OverlayAction::SetVolume(self.state.volume));
-            }
+            self.cancel_drag_state(drag);
             self.dirty_raster = true;
             if self.alpha > 0 {
                 let alpha = self.alpha;

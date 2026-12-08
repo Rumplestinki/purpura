@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, PtInRect};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, PtInRect, ScreenToClient,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, HWND_TOP, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -45,6 +47,34 @@ impl OverlayInner {
         }
     }
 
+    pub(super) fn refresh_hover_from_cursor(&mut self) -> bool {
+        if self.dragging.is_some() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        // SAFETY: `pt` apunta a memoria válida y `self.hwnd` es una ventana hija viva.
+        let inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+            && unsafe { ScreenToClient(self.hwnd, &mut pt) }.as_bool()
+            && pt.x >= 0
+            && pt.y >= 0
+            && pt.x < self.client_rect.w
+            && pt.y < self.client_rect.h;
+        let new_hover = if inside {
+            let (x, y) = (pt.x as f32, pt.y as f32);
+            self.hover_x = x;
+            self.layout.hit_test(x, y)
+        } else {
+            None
+        };
+        if new_hover == self.hovered {
+            return false;
+        }
+        self.hovered = new_hover;
+        self.tooltip_visible = false;
+        self.stop_tooltip_timer();
+        true
+    }
+
     pub(super) fn show_animated(&mut self) {
         if self.failed {
             return;
@@ -52,6 +82,7 @@ impl OverlayInner {
         if self.alpha == 0 && self.sampler.is_some() {
             self.pending_sample = true;
         }
+        self.dirty_raster |= self.refresh_hover_from_cursor();
         if self.dirty_raster {
             self.rerender_and_push_alpha(self.alpha.max(1));
             if self.failed {
@@ -115,14 +146,14 @@ impl OverlayInner {
     }
 
     pub(super) fn suspend_now(&mut self) {
-        if self.dragging.take().is_some() {
-            self.last_drag_raster = None;
-            self.vol_drag_pending_send = false;
+        if let Some(drag) = self.dragging.take() {
+            self.cancel_drag_state(drag);
             // SAFETY: liberamos captura del ratón si estuviera activa.
             unsafe {
                 let _ = ReleaseCapture();
             }
         }
+        self.vol_drag_pending_send = false;
         self.tracking_overlay = false;
         if self.alpha > 0
             || self.fade_timer_on
@@ -130,6 +161,7 @@ impl OverlayInner {
             || self.leave_timer_on
             || self.tooltip_timer_on
             || self.timeline_timer_on
+            || self.drag_flush_timer_on
         {
             self.finish_hide();
         }

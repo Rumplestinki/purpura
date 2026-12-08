@@ -13,6 +13,8 @@ use super::{DRAG_RASTER_MS, GO_LIVE_MARGIN_SECS, TRACK_PAD_X, VOL_PAD_X};
 use crate::win::{PixelRect, RawHwnd};
 
 const RENDER_WARN_COOLDOWN: Duration = Duration::from_secs(30);
+const RENDER_FAIL_WINDOW: Duration = Duration::from_secs(10);
+const MAX_RENDER_FAILS_IN_WINDOW: u8 = 3;
 
 pub(super) type SharedActionSink = Rc<dyn Fn(OverlayAction)>;
 pub(super) type SharedTimelineSampler = Rc<dyn Fn() -> Option<TimelineState>>;
@@ -35,6 +37,7 @@ pub(super) struct OverlayInner {
     pub(super) leave_timer_on: bool,
     pub(super) tooltip_timer_on: bool,
     pub(super) timeline_timer_on: bool,
+    pub(super) drag_flush_timer_on: bool,
     pub(super) timeline_timer_ms: u32,
     pub(super) tooltip_visible: bool,
     pub(super) tracking_overlay: bool,
@@ -53,6 +56,8 @@ pub(super) struct OverlayInner {
     pub(super) pending_focus_main: bool,
     pub(super) pending_sample: bool,
     pub(super) failed: bool,
+    pub(super) render_fail_count: u8,
+    pub(super) render_fail_window_start: Option<Instant>,
     pub(super) last_render_warn: Option<Instant>,
 }
 
@@ -159,6 +164,41 @@ impl OverlayInner {
         self.queue_action(OverlayAction::Unavailable);
     }
 
+    fn reset_render_failures(&mut self) {
+        self.render_fail_count = 0;
+        self.render_fail_window_start = None;
+    }
+
+    fn record_render_failure(&mut self, msg: String) -> bool {
+        let now = Instant::now();
+        let in_window = self
+            .render_fail_window_start
+            .is_some_and(|start| now.duration_since(start) <= RENDER_FAIL_WINDOW);
+        if in_window {
+            self.render_fail_count = self.render_fail_count.saturating_add(1);
+        } else {
+            self.render_fail_window_start = Some(now);
+            self.render_fail_count = 1;
+        }
+        if self.render_fail_count >= MAX_RENDER_FAILS_IN_WINDOW {
+            self.mark_failed(msg);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cancel_drag_state(&mut self, drag: ControlHit) {
+        self.last_drag_raster = None;
+        self.stop_drag_flush_timer();
+        if drag == ControlHit::VolumeSlider && self.vol_drag_pending_send {
+            self.vol_drag_pending_send = false;
+            self.queue_action(OverlayAction::SetVolume(self.state.volume));
+        } else if drag == ControlHit::SeekBar && !self.failed && self.sampler.is_some() {
+            self.pending_sample = true;
+        }
+        self.vol_drag_pending_send = false;
+    }
+
     pub(super) fn apply_sampled_timeline(&mut self, tl: TimelineState) {
         if self.failed || self.dragging == Some(ControlHit::SeekBar) || tl == self.timeline {
             return;
@@ -173,6 +213,9 @@ impl OverlayInner {
                 &self.state,
                 self.timeline.live,
             );
+            if self.alpha > 0 {
+                let _ = self.refresh_hover_from_cursor();
+            }
             self.start_timeline_timer();
         }
         if self.alpha > 0 {
@@ -189,8 +232,11 @@ impl OverlayInner {
             .last_drag_raster
             .is_none_or(|t| t.elapsed().as_millis() >= DRAG_RASTER_MS);
         if ready {
+            self.stop_drag_flush_timer();
             self.last_drag_raster = Some(Instant::now());
             self.rerender_and_push_alpha(255);
+        } else {
+            self.start_drag_flush_timer();
         }
     }
 
@@ -209,10 +255,16 @@ impl OverlayInner {
             tip_ref,
         ) {
             Ok(()) => {
+                self.reset_render_failures();
                 self.dirty_raster = false;
                 self.push_alpha(alpha);
             }
             Err(RenderError::Recreate(err)) => {
+                if self.record_render_failure(format!(
+                    "la capa de controles perdió la superficie D2D repetidamente ({err}); se usará la barra integrada"
+                )) {
+                    return;
+                }
                 if self.should_log_render_warn() {
                     log::warn!("superficie D2D perdida ({err}); intentando recrear");
                 }
@@ -252,6 +304,9 @@ impl OverlayInner {
                 if self.should_log_render_warn() {
                     log::warn!("error dibujando capa de controles: {err:#}");
                 }
+                self.record_render_failure(format!(
+                    "la capa de controles falló repetidamente al dibujar (se usará la barra integrada): {err:#}"
+                ));
             }
         }
     }

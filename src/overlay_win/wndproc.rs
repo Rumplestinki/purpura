@@ -112,8 +112,8 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe { DefWindowProcW(h, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Ok(mut inner) = rc.try_borrow_mut() {
                 inner.on_mouse_move(x, y);
             }

@@ -1,12 +1,14 @@
+use std::time::Instant;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, KillTimer, SetTimer};
 
 use super::model::{ControlHit, FadeDir};
 use super::state::OverlayInner;
 use super::{
-    AUTOHIDE_MS, FADE_IN_MS, FADE_OUT_MS, LEAVE_HIDE_MS, TIMELINE_PAUSED_LIVE_TICK_MS,
-    TIMELINE_TICK_MS, TIMER_AUTOHIDE, TIMER_FADE, TIMER_LEAVE, TIMER_TIMELINE, TIMER_TOOLTIP,
-    TOOLTIP_DELAY_MS,
+    AUTOHIDE_MS, DRAG_RASTER_MS, FADE_IN_MS, FADE_OUT_MS, LEAVE_HIDE_MS,
+    TIMELINE_PAUSED_LIVE_TICK_MS, TIMELINE_TICK_MS, TIMER_AUTOHIDE, TIMER_DRAG_FLUSH, TIMER_FADE,
+    TIMER_LEAVE, TIMER_TIMELINE, TIMER_TOOLTIP, TOOLTIP_DELAY_MS,
 };
 
 impl OverlayInner {
@@ -107,12 +109,29 @@ impl OverlayInner {
         self.timeline_timer_ms = 0;
     }
 
+    pub(super) fn start_drag_flush_timer(&mut self) {
+        if self.dragging.is_none() || self.drag_flush_timer_on {
+            return;
+        }
+        Self::set_timer(
+            self.hwnd,
+            &mut self.drag_flush_timer_on,
+            TIMER_DRAG_FLUSH,
+            DRAG_RASTER_MS as u32,
+        );
+    }
+
+    pub(super) fn stop_drag_flush_timer(&mut self) {
+        Self::kill_timer(self.hwnd, &mut self.drag_flush_timer_on, TIMER_DRAG_FLUSH);
+    }
+
     pub(super) fn stop_all_timers(&mut self) {
         self.stop_fade_timer();
         self.stop_autohide_timer();
         self.stop_leave_timer();
         self.stop_tooltip_timer();
         self.stop_timeline_timer();
+        self.stop_drag_flush_timer();
     }
 
     pub(super) fn on_timer(&mut self, id: usize) {
@@ -187,6 +206,13 @@ impl OverlayInner {
                         }
                     }
                     FadeDir::None => self.stop_fade_timer(),
+                }
+            }
+            TIMER_DRAG_FLUSH => {
+                self.stop_drag_flush_timer();
+                if self.dragging.is_some() && self.dirty_raster && self.alpha > 0 {
+                    self.last_drag_raster = Some(Instant::now());
+                    self.rerender_and_push_alpha(255);
                 }
             }
             _ => {}

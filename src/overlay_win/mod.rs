@@ -49,6 +49,7 @@ const TIMER_AUTOHIDE: usize = 2;
 const TIMER_LEAVE: usize = 3;
 const TIMER_TOOLTIP: usize = 4;
 const TIMER_TIMELINE: usize = 5;
+const TIMER_DRAG_FLUSH: usize = 6;
 
 const FADE_TICK_MS: u32 = 16;
 const FADE_IN_MS: u64 = 150;
@@ -198,6 +199,7 @@ impl OverlayWindow {
             leave_timer_on: false,
             tooltip_timer_on: false,
             timeline_timer_on: false,
+            drag_flush_timer_on: false,
             timeline_timer_ms: 0,
             tooltip_visible: false,
             tracking_overlay: false,
@@ -216,6 +218,8 @@ impl OverlayWindow {
             pending_focus_main: false,
             pending_sample: false,
             failed: false,
+            render_fail_count: 0,
+            render_fail_window_start: None,
             last_render_warn: None,
         }));
         OVERLAY_REGISTRY.with(|reg| {
@@ -338,6 +342,9 @@ impl OverlayWindow {
             if size_changed || live_changed {
                 inner.layout =
                     OverlayLayout::compute(rect.w, rect.h, ppp, &inner.state, inner.timeline.live);
+                if inner.alpha > 0 {
+                    let _ = inner.refresh_hover_from_cursor();
+                }
             }
             if pos_changed {
                 inner.ensure_z_order();
@@ -417,6 +424,7 @@ impl OverlayWindow {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.suspend_now();
         }
+        flush_effects(&self.inner);
     }
 
     pub fn update_cut(&self, overlays_in_main: &[crate::win::PixelRect]) {
