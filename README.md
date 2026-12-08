@@ -13,10 +13,10 @@ resuelve [Streamlink](https://streamlink.github.io) y los datos de la cuenta vie
 
 | | CPU (% de un núcleo) | Memoria privada |
 |---|---|---|
-| Purpura (interfaz + mpv + Streamlink) | 9–16 % (la interfaz, <1 %) | ~345 MB |
-| Purpura minimizado (sólo audio) | ~la mitad | ~330 MB |
-| 3 directos en mosaico (modo ligero) | ~25 % | ~650 MB |
-| 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~38 % (2,4 % de 16 núcleos) | ~1,1 GB |
+| Purpura (interfaz + mpv + Streamlink) | 13–19 % (la interfaz, 3–8,5 % según los emotes animados del chat; <0,1 % en reposo) | ~410–430 MB |
+| Purpura minimizado (sólo audio) | ~5 % | ~390 MB |
+| 3 directos en mosaico (modo ligero) | ~30 % | ~780–860 MB |
+| 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~40 % (2,5 % de 16 núcleos) | ~1,3–1,4 GB |
 | Microsoft Edge con twitch.tv (referencia aproximada) | — | ~1,9 GB |
 
 Las fuentes (Segoe UI, emoji y CJK para títulos en japonés, chino o coreano) se proyectan
@@ -137,8 +137,8 @@ mismo color. Mientras ves un directo la barra lateral queda en avatares para dar
 al vídeo, y el vídeo se ajusta a su proporción sin bandas negras arriba y abajo.
 
 **Vídeos grabados:** velocidad 1× → 1,25× → 1,5× → 1,75× → 2× (clic derecho vuelve a 1×),
-sin columna de chat vacía, y fila **«Continuar viendo»** en Siguiendo con lo que te quedó a
-medias (clic derecho para quitarlo).
+sin columna de chat vacía, y fila **«Continuar viendo»** en Inicio y Siguiendo con lo que te
+quedó a medias (clic derecho para quitarlo).
 
 **Chat:**
 
@@ -171,6 +171,15 @@ medias (clic derecho para quitarlo).
 
 **Lo nuevo:**
 
+- **Inicio y Siguiendo:** pulsa `◆ Purpura` para abrir **Inicio** con directos destacados,
+  recomendaciones según tus categorías seguidas, «Continuar viendo» y categorías populares.
+  **Siguiendo** añade a tus canales en directo y «Continuar viendo» tres secciones nuevas:
+  **vídeos recientes**, **canales en directo que podrían gustarte** (o populares en tu idioma)
+  y **próximos directos** de los próximos 7 días.
+- **Controles sobre el vídeo:** la barra del reproductor se superpone sobre la parte inferior
+  del vídeo al mover el ratón y se oculta sola tras unos segundos sin actividad (se mantiene
+  visible al pausar, arrastrar o abrir un menú). Si la ventana es estrecha y no caben todos
+  los botones, los demás pasan al menú **«⋯»** con su atajo.
 - **Retroceder el directo** hasta 30 min (caché en disco, no en RAM) y volver al directo con `L`.
 - **Clips locales al instante** con `C`: guarda los últimos N segundos en `Videos\Purpura`.
 - **Momentos destacados:** detecta picos del chat (risas, jugadas) y te deja volver a ese
