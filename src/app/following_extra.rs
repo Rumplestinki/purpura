@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike, Utc};
 
 use super::following_extra_view::FollowedIdsCache;
-use super::{App, Event, Loadable, feeds, home, session};
+use super::{App, Event, Loadable, Page, session};
 use crate::helix;
 
 /// Máximo de canales seguidos consultados para vídeos recientes y horarios.
@@ -56,25 +56,163 @@ pub struct UpcomingBroadcast {
     pub start: DateTime<Utc>,
 }
 
+/// Caché compartida para las secciones dependientes de los 12 canales elegidos.
+pub(super) struct ExtraCache<T> {
+    pub data: Loadable<Vec<T>>,
+    at: Option<Instant>,
+    failed_at: Option<Instant>,
+    inflight: Option<(u64, Vec<String>)>,
+    channel_ids: Option<Vec<String>>,
+}
+
+impl<T> Default for ExtraCache<T> {
+    fn default() -> Self {
+        Self {
+            data: Loadable::Idle,
+            at: None,
+            failed_at: None,
+            inflight: None,
+            channel_ids: None,
+        }
+    }
+}
+
+enum FinishOutcome {
+    Ignored,
+    Applied,
+    Stale,
+}
+
+impl<T> ExtraCache<T> {
+    fn is_due(&self, now: Instant, ttl: Duration) -> bool {
+        if self
+            .failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RETRY_COOLDOWN)
+        {
+            return false;
+        }
+        match &self.data {
+            Loadable::Idle => true,
+            Loadable::Loading | Loadable::Failed(_) => false,
+            Loadable::Ready(_) => self
+                .at
+                .is_none_or(|at| now.saturating_duration_since(at) >= ttl),
+        }
+    }
+
+    fn try_start(
+        &mut self,
+        force: bool,
+        refresh_pending: bool,
+        ttl: Duration,
+        next_req_id: &mut u64,
+        pick_channels: impl FnOnce() -> Vec<ChosenChannel>,
+    ) -> Option<(u64, Vec<ChosenChannel>, Vec<String>)> {
+        let now = Instant::now();
+        if self.inflight.is_some() || (!force && (refresh_pending || !self.is_due(now, ttl))) {
+            return None;
+        }
+        let channels = pick_channels();
+        let ids = sorted_channel_ids(&channels);
+        if channels.is_empty() {
+            self.data = Loadable::Ready(Vec::new());
+            self.at = Some(now);
+            self.failed_at = None;
+            self.channel_ids = Some(ids);
+            return None;
+        }
+        if !matches!(self.data, Loadable::Ready(_)) {
+            self.data = Loadable::Loading;
+        }
+        self.failed_at = None;
+        self.channel_ids = Some(ids.clone());
+        *next_req_id = next_req_id.wrapping_add(1);
+        let req_id = *next_req_id;
+        self.inflight = Some((req_id, ids.clone()));
+        Some((req_id, channels, ids))
+    }
+
+    /// Marca la caché como caducada conservando cualquier `Ready` previo sin parpadeo.
+    fn expire(&mut self, current_ids: &[String]) {
+        self.at = None;
+        self.failed_at = None;
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|(_, ids)| ids.as_slice() != current_ids)
+        {
+            self.inflight = None;
+        }
+        if self.inflight.is_none() && matches!(self.data, Loadable::Loading | Loadable::Failed(_)) {
+            self.data = Loadable::Idle;
+        }
+    }
+
+    /// Caduca la caché si la selección de 12 canales cambió respecto a la última conocida o en curso.
+    fn expire_if_selection_changed(&mut self, current_ids: &[String]) -> bool {
+        let changed = match &self.inflight {
+            Some((_, ids)) => ids.as_slice() != current_ids,
+            None => self
+                .channel_ids
+                .as_deref()
+                .is_some_and(|ids| ids != current_ids),
+        };
+        if changed {
+            self.expire(current_ids);
+        }
+        changed
+    }
+
+    fn finish_load(
+        &mut self,
+        req_id: u64,
+        channel_ids: Vec<String>,
+        current_ids: &[String],
+        result: Result<Vec<T>, String>,
+        what: &str,
+    ) -> FinishOutcome {
+        if !self.inflight.as_ref().is_some_and(|(id, _)| *id == req_id) {
+            return FinishOutcome::Ignored;
+        }
+        self.inflight = None;
+        if channel_ids.as_slice() != current_ids {
+            self.expire(current_ids);
+            return FinishOutcome::Stale;
+        }
+        match result {
+            Ok(list) => {
+                self.data = Loadable::Ready(list);
+                self.at = Some(Instant::now());
+                self.failed_at = None;
+            }
+            Err(e) => {
+                self.failed_at = Some(Instant::now());
+                if matches!(self.data, Loadable::Ready(_)) {
+                    log::warn!("refresco de {what} falló: {e}");
+                } else {
+                    self.data = Loadable::Failed(e);
+                }
+            }
+        }
+        self.channel_ids = Some(channel_ids);
+        FinishOutcome::Applied
+    }
+}
+
 /// Estado persistente de las secciones ampliadas de «Siguiendo».
 #[derive(Default)]
 pub(super) struct FollowingExtra {
-    pub videos: Loadable<Vec<helix::Video>>,
-    videos_at: Option<Instant>,
-    videos_failed_at: Option<Instant>,
-    videos_inflight: Option<u64>,
+    pub videos: ExtraCache<helix::Video>,
     pub videos_expanded: bool,
     pub videos_visible: bool,
 
     pub recommended_expanded: bool,
     pub recommended_visible: bool,
 
-    pub schedule: Loadable<Vec<UpcomingBroadcast>>,
-    schedule_at: Option<Instant>,
-    schedule_failed_at: Option<Instant>,
-    schedule_inflight: Option<u64>,
+    pub schedule: ExtraCache<UpcomingBroadcast>,
     pub schedule_visible: bool,
 
+    refresh_after_followed_poll: bool,
     next_req_id: u64,
     pub followed_ids_cache: FollowedIdsCache,
 }
@@ -85,53 +223,58 @@ impl FollowingExtra {
     }
 
     pub fn protect_schedule_avatars(&self, protected: &mut HashSet<String>) {
-        if let Loadable::Ready(items) = &self.schedule {
+        if let Loadable::Ready(items) = &self.schedule.data {
             for item in items {
                 protected.insert(item.broadcaster_id.clone());
                 protected.insert(item.login.to_lowercase());
             }
         }
     }
+}
 
-    fn next_request_id(&mut self) -> u64 {
-        self.next_req_id = self.next_req_id.wrapping_add(1);
-        self.next_req_id
+enum FollowingExtraPayload {
+    Videos(Result<Vec<helix::Video>, String>),
+    Schedule(Result<Vec<UpcomingBroadcast>, String>),
+}
+
+/// Mensaje en segundo plano de las secciones ampliadas de «Siguiendo».
+pub struct FollowingExtraEvent {
+    req_id: u64,
+    session_epoch: u64,
+    user_id: String,
+    channel_ids: Vec<String>,
+    payload: FollowingExtraPayload,
+}
+
+struct ChannelPicker {
+    out: Vec<ChosenChannel>,
+    seen: HashSet<String>,
+}
+
+impl ChannelPicker {
+    fn push(&mut self, id: &str, login: &str, name: &str) {
+        if self.out.len() < MAX_CHOSEN_CHANNELS && self.seen.insert(id.to_string()) {
+            let display_name = if name.is_empty() { login } else { name }.to_string();
+            self.out.push(ChosenChannel {
+                id: id.to_string(),
+                login: login.to_string(),
+                display_name,
+            });
+        }
     }
-}
 
-/// Mensajes en segundo plano de las secciones ampliadas de «Siguiendo».
-pub enum FollowingExtraEvent {
-    Videos {
-        req_id: u64,
-        session_epoch: u64,
-        user_id: String,
-        result: Result<Vec<helix::Video>, String>,
-    },
-    Schedule {
-        req_id: u64,
-        session_epoch: u64,
-        user_id: String,
-        result: Result<Vec<UpcomingBroadcast>, String>,
-    },
-}
-
-fn push_chosen(
-    chosen: &mut Vec<ChosenChannel>,
-    seen: &mut HashSet<String>,
-    id: &str,
-    login: &str,
-    display_name: &str,
-) {
-    if chosen.len() < MAX_CHOSEN_CHANNELS && seen.insert(id.to_string()) {
-        chosen.push(ChosenChannel {
-            id: id.to_string(),
-            login: login.to_string(),
-            display_name: if display_name.is_empty() {
-                login.to_string()
-            } else {
-                display_name.to_string()
-            },
-        });
+    fn push_logins(&mut self, followed: &[helix::FollowedChannel], logins: &[String]) {
+        for login in logins {
+            if self.out.len() >= MAX_CHOSEN_CHANNELS {
+                break;
+            }
+            if let Some(c) = followed
+                .iter()
+                .find(|c| c.broadcaster_login.eq_ignore_ascii_case(login))
+            {
+                self.push(&c.broadcaster_id, &c.broadcaster_login, &c.broadcaster_name);
+            }
+        }
     }
 }
 
@@ -143,72 +286,25 @@ fn pick_chosen_channels(
     favorites: &[String],
     recent: &[String],
 ) -> Vec<ChosenChannel> {
-    let mut chosen = Vec::with_capacity(MAX_CHOSEN_CHANNELS);
-    let mut seen = HashSet::with_capacity(MAX_CHOSEN_CHANNELS);
-
-    for fav in favorites {
-        if chosen.len() >= MAX_CHOSEN_CHANNELS {
-            return chosen;
-        }
-        if let Some(c) = followed
-            .iter()
-            .find(|c| c.broadcaster_login.eq_ignore_ascii_case(fav))
-        {
-            push_chosen(
-                &mut chosen,
-                &mut seen,
-                &c.broadcaster_id,
-                &c.broadcaster_login,
-                &c.broadcaster_name,
-            );
-        }
-    }
-
+    let mut picker = ChannelPicker {
+        out: Vec::with_capacity(MAX_CHOSEN_CHANNELS),
+        seen: HashSet::with_capacity(MAX_CHOSEN_CHANNELS),
+    };
+    picker.push_logins(followed, favorites);
     for s in followed_live {
-        if chosen.len() >= MAX_CHOSEN_CHANNELS {
-            return chosen;
+        if picker.out.len() >= MAX_CHOSEN_CHANNELS {
+            return picker.out;
         }
-        push_chosen(
-            &mut chosen,
-            &mut seen,
-            &s.user_id,
-            &s.user_login,
-            &s.user_name,
-        );
+        picker.push(&s.user_id, &s.user_login, &s.user_name);
     }
-
-    for rec in recent {
-        if chosen.len() >= MAX_CHOSEN_CHANNELS {
-            return chosen;
-        }
-        if let Some(c) = followed
-            .iter()
-            .find(|c| c.broadcaster_login.eq_ignore_ascii_case(rec))
-        {
-            push_chosen(
-                &mut chosen,
-                &mut seen,
-                &c.broadcaster_id,
-                &c.broadcaster_login,
-                &c.broadcaster_name,
-            );
-        }
-    }
-
+    picker.push_logins(followed, recent);
     for c in followed {
-        if chosen.len() >= MAX_CHOSEN_CHANNELS {
+        if picker.out.len() >= MAX_CHOSEN_CHANNELS {
             break;
         }
-        push_chosen(
-            &mut chosen,
-            &mut seen,
-            &c.broadcaster_id,
-            &c.broadcaster_login,
-            &c.broadcaster_name,
-        );
+        picker.push(&c.broadcaster_id, &c.broadcaster_login, &c.broadcaster_name);
     }
-
-    chosen
+    picker.out
 }
 
 fn rate_limit_low(helix: &helix::Helix) -> bool {
@@ -243,26 +339,19 @@ where
         }
         let mut set = tokio::task::JoinSet::new();
         for ch in chunk {
-            let fut = fetch_one(helix.clone(), ch.clone());
-            let ch_owned = ch.clone();
-            set.spawn(async move {
-                let res = fut.await;
-                (ch_owned, res)
-            });
+            let (fut, ch_owned) = (fetch_one(helix.clone(), ch.clone()), ch.clone());
+            set.spawn(async move { (ch_owned, fut.await) });
         }
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok((ch, Ok(val))) => {
                     succeeded += 1;
                     let low = rate_limit_low(helix);
-                    if low {
-                        log::warn!(
-                            "{what}: límite de Helix < {RATE_LIMIT_FLOOR} tras {}; se devuelven parciales",
-                            ch.login
-                        );
-                    }
                     results.push((ch, val));
                     if low {
+                        log::warn!(
+                            "{what}: límite de Helix < {RATE_LIMIT_FLOOR}; se devuelven parciales"
+                        );
                         rate_limited = true;
                         set.abort_all();
                         break;
@@ -272,9 +361,7 @@ where
                     let is_429 = helix::is_rate_limited(&e);
                     let msg = format!("{e:#}");
                     log::warn!("{what} ({}): {msg}", ch.login);
-                    if first_err.is_none() {
-                        first_err = Some(msg);
-                    }
+                    first_err.get_or_insert(msg);
                     if is_429 || rate_limit_low(helix) {
                         log::warn!(
                             "{what}: HTTP 429 o límite bajo en {}; lote detenido",
@@ -287,9 +374,7 @@ where
                 }
                 Err(e) => {
                     log::warn!("{what}: tarea cancelada o fallida: {e}");
-                    if first_err.is_none() {
-                        first_err = Some(format!("error interno al consultar {what}"));
-                    }
+                    first_err.get_or_insert_with(|| format!("error interno al consultar {what}"));
                 }
             }
         }
@@ -415,217 +500,178 @@ pub(super) fn format_schedule_when(start_utc: DateTime<Utc>, now_local: NaiveDat
     format!("{day} {:02}:{:02}", local.hour(), local.minute())
 }
 
-fn should_auto_load<T>(
-    state: &Loadable<T>,
-    inflight: Option<u64>,
-    loaded_at: Option<Instant>,
-    failed_at: Option<Instant>,
-    now: Instant,
-    ttl: Duration,
-) -> bool {
-    if inflight.is_some() {
-        return false;
-    }
-    if failed_at.is_some_and(|at| now.saturating_duration_since(at) < RETRY_COOLDOWN) {
-        return false;
-    }
-    match state {
-        Loadable::Idle => true,
-        Loadable::Loading | Loadable::Failed(_) => false,
-        Loadable::Ready(_) => loaded_at.is_none_or(|at| now.saturating_duration_since(at) >= ttl),
-    }
+fn sorted_channel_ids(channels: &[ChosenChannel]) -> Vec<String> {
+    let mut ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
+    ids.sort();
+    ids
 }
 
 impl App {
-    fn chosen_following_channels(&self) -> Vec<ChosenChannel> {
-        pick_chosen_channels(
+    fn chosen_following_channel_ids(&self) -> Vec<String> {
+        sorted_channel_ids(&pick_chosen_channels(
             &self.followed,
             &self.followed_live,
             &self.cfg.favorite_channels,
             &self.cfg.recent_channels,
-        )
+        ))
+    }
+
+    fn spawn_extra_load<T, F, Fut, P>(
+        &mut self,
+        force: bool,
+        ttl: Duration,
+        cache: impl FnOnce(&mut FollowingExtra) -> (&mut ExtraCache<T>, &mut u64),
+        fetch: F,
+        wrap: P,
+    ) where
+        F: FnOnce(helix::Helix, Vec<ChosenChannel>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Vec<T>, String>> + Send + 'static,
+        P: FnOnce(Result<Vec<T>, String>) -> FollowingExtraPayload + Send + 'static,
+    {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let pending = self.following_extra.refresh_after_followed_poll;
+        let (target, next_id) = cache(&mut self.following_extra);
+        let Some((req_id, channels, channel_ids)) =
+            target.try_start(force, pending, ttl, next_id, || {
+                pick_chosen_channels(
+                    &self.followed,
+                    &self.followed_live,
+                    &self.cfg.favorite_channels,
+                    &self.cfg.recent_channels,
+                )
+            })
+        else {
+            return;
+        };
+        let (session_epoch, user_id) = (self.session_epoch, session.user_id);
+        let (b, h) = (self.bridge.clone(), self.helix.clone());
+        self.bridge.spawn(async move {
+            let result = fetch(h, channels).await;
+            b.send(Event::FollowingExtra(FollowingExtraEvent {
+                req_id,
+                session_epoch,
+                user_id,
+                channel_ids,
+                payload: wrap(result),
+            }));
+        });
     }
 
     pub(super) fn load_recent_videos(&mut self, force: bool) {
-        let Some(session) = self.session() else {
-            return;
-        };
-        if self.following_extra.videos_inflight.is_some() {
-            return;
-        }
-        let now = Instant::now();
-        if !force
-            && !should_auto_load(
-                &self.following_extra.videos,
-                self.following_extra.videos_inflight,
-                self.following_extra.videos_at,
-                self.following_extra.videos_failed_at,
-                now,
-                VIDEOS_TTL,
-            )
-        {
-            return;
-        }
-        let channels = self.chosen_following_channels();
-        if channels.is_empty() {
-            self.following_extra.videos = Loadable::Ready(Vec::new());
-            self.following_extra.videos_at = None;
-            self.following_extra.videos_failed_at = None;
-            return;
-        }
-        if force || !matches!(self.following_extra.videos, Loadable::Ready(_)) {
-            self.following_extra.videos = Loadable::Loading;
-        }
-        self.following_extra.videos_failed_at = None;
-        let req_id = self.following_extra.next_request_id();
-        self.following_extra.videos_inflight = Some(req_id);
-        let session_epoch = self.session_epoch;
-        let user_id = session.user_id;
-        let (b, h) = (self.bridge.clone(), self.helix.clone());
-        self.bridge.spawn(async move {
-            let result = fetch_recent_videos(&h, &channels).await;
-            b.send(Event::FollowingExtra(FollowingExtraEvent::Videos {
-                req_id,
-                session_epoch,
-                user_id,
-                result,
-            }));
-        });
+        self.spawn_extra_load(
+            force,
+            VIDEOS_TTL,
+            |fe| (&mut fe.videos, &mut fe.next_req_id),
+            |h, ch| async move { fetch_recent_videos(&h, &ch).await },
+            FollowingExtraPayload::Videos,
+        );
     }
 
     pub(super) fn load_schedule(&mut self, force: bool) {
-        let Some(session) = self.session() else {
-            return;
-        };
-        if self.following_extra.schedule_inflight.is_some() {
-            return;
-        }
-        let now = Instant::now();
-        if !force
-            && !should_auto_load(
-                &self.following_extra.schedule,
-                self.following_extra.schedule_inflight,
-                self.following_extra.schedule_at,
-                self.following_extra.schedule_failed_at,
-                now,
-                SCHEDULE_TTL,
-            )
-        {
-            return;
-        }
-        let channels = self.chosen_following_channels();
-        if channels.is_empty() {
-            self.following_extra.schedule = Loadable::Ready(Vec::new());
-            self.following_extra.schedule_at = None;
-            self.following_extra.schedule_failed_at = None;
-            return;
-        }
-        if force || !matches!(self.following_extra.schedule, Loadable::Ready(_)) {
-            self.following_extra.schedule = Loadable::Loading;
-        }
-        self.following_extra.schedule_failed_at = None;
-        let req_id = self.following_extra.next_request_id();
-        self.following_extra.schedule_inflight = Some(req_id);
-        let session_epoch = self.session_epoch;
-        let user_id = session.user_id;
-        let (b, h) = (self.bridge.clone(), self.helix.clone());
-        self.bridge.spawn(async move {
-            let result = fetch_upcoming_schedule(&h, &channels).await;
-            b.send(Event::FollowingExtra(FollowingExtraEvent::Schedule {
-                req_id,
-                session_epoch,
-                user_id,
-                result,
-            }));
-        });
+        self.spawn_extra_load(
+            force,
+            SCHEDULE_TTL,
+            |fe| (&mut fe.schedule, &mut fe.next_req_id),
+            |h, ch| async move { fetch_upcoming_schedule(&h, &ch).await },
+            FollowingExtraPayload::Schedule,
+        );
     }
 
     pub(super) fn refresh_visible_following_extra(&mut self) {
-        if self.following_extra.videos_visible {
-            self.load_recent_videos(true);
+        if self.logged_in() {
+            self.following_extra.refresh_after_followed_poll = true;
         }
-        if self.following_extra.recommended_visible {
-            if home::top_followed_categories(&self.followed_live).is_empty() {
-                let lang = self.cfg.explore_language.clone();
-                let key = feeds::streams_cache_key(None, lang.as_deref());
-                self.load_streams(key, None, lang);
-            } else {
-                self.reload_home_recommendations();
-            }
+    }
+
+    /// Actualiza las cachés de «Siguiendo» al llegar `Event::Followed`.
+    /// Devuelve `true` si ya forzó la recarga de recomendados para esta respuesta.
+    pub(super) fn handle_following_extra_followed(&mut self, live_ok: bool) -> bool {
+        let force_refresh = std::mem::take(&mut self.following_extra.refresh_after_followed_poll);
+        let current_ids = self.chosen_following_channel_ids();
+        let force = force_refresh && live_ok;
+
+        let (videos_changed, schedule_changed) = if force {
+            self.following_extra.videos.expire(&current_ids);
+            self.following_extra.schedule.expire(&current_ids);
+            self.home.recommended_at = None;
+            (true, true)
+        } else {
+            (
+                self.following_extra
+                    .videos
+                    .expire_if_selection_changed(&current_ids),
+                self.following_extra
+                    .schedule
+                    .expire_if_selection_changed(&current_ids),
+            )
+        };
+
+        if self.page != Page::Following || self.waiting_for_followed() {
+            return false;
         }
-        if self.following_extra.schedule_visible {
-            self.load_schedule(true);
+        if videos_changed && self.following_extra.videos_visible {
+            self.load_recent_videos(force);
         }
+        if schedule_changed && self.following_extra.schedule_visible {
+            self.load_schedule(force);
+        }
+        if force && self.following_extra.recommended_visible {
+            self.refresh_following_recommended();
+            return true;
+        }
+        false
     }
 
     pub(super) fn handle_following_extra_event(&mut self, ev: FollowingExtraEvent) {
         let current_user = self.session().map(|s| s.user_id);
-        match ev {
-            FollowingExtraEvent::Videos {
-                req_id,
-                session_epoch,
-                user_id,
-                result,
-            } => {
-                if !session::followed_matches_session(
-                    session_epoch,
-                    self.session_epoch,
-                    &user_id,
-                    current_user.as_deref(),
-                ) || self.following_extra.videos_inflight != Some(req_id)
+        if !session::followed_matches_session(
+            ev.session_epoch,
+            self.session_epoch,
+            &ev.user_id,
+            current_user.as_deref(),
+        ) {
+            return;
+        }
+        let current_ids = self.chosen_following_channel_ids();
+        let can_reload = self.page == Page::Following && !self.waiting_for_followed();
+        match ev.payload {
+            FollowingExtraPayload::Videos(result) => {
+                let outcome = self.following_extra.videos.finish_load(
+                    ev.req_id,
+                    ev.channel_ids,
+                    &current_ids,
+                    result,
+                    "vídeos recientes",
+                );
+                if matches!(outcome, FinishOutcome::Stale)
+                    && can_reload
+                    && self.following_extra.videos_visible
                 {
-                    return;
-                }
-                self.following_extra.videos_inflight = None;
-                match result {
-                    Ok(list) => {
-                        self.following_extra.videos = Loadable::Ready(list);
-                        self.following_extra.videos_at = Some(Instant::now());
-                        self.following_extra.videos_failed_at = None;
-                    }
-                    Err(e) => {
-                        self.following_extra.videos_failed_at = Some(Instant::now());
-                        if matches!(self.following_extra.videos, Loadable::Ready(_)) {
-                            log::warn!("refresco de vídeos recientes falló: {e}");
-                        } else {
-                            self.following_extra.videos = Loadable::Failed(e);
-                        }
-                    }
+                    self.load_recent_videos(false);
                 }
             }
-            FollowingExtraEvent::Schedule {
-                req_id,
-                session_epoch,
-                user_id,
-                result,
-            } => {
-                if !session::followed_matches_session(
-                    session_epoch,
-                    self.session_epoch,
-                    &user_id,
-                    current_user.as_deref(),
-                ) || self.following_extra.schedule_inflight != Some(req_id)
-                {
-                    return;
-                }
-                self.following_extra.schedule_inflight = None;
-                match result {
-                    Ok(list) => {
-                        let ids: Vec<String> =
-                            list.iter().map(|b| b.broadcaster_id.clone()).collect();
-                        self.request_avatars(ids);
-                        self.following_extra.schedule = Loadable::Ready(list);
-                        self.following_extra.schedule_at = Some(Instant::now());
-                        self.following_extra.schedule_failed_at = None;
-                    }
-                    Err(e) => {
-                        self.following_extra.schedule_failed_at = Some(Instant::now());
-                        if matches!(self.following_extra.schedule, Loadable::Ready(_)) {
-                            log::warn!("refresco de próximos directos falló: {e}");
-                        } else {
-                            self.following_extra.schedule = Loadable::Failed(e);
+            FollowingExtraPayload::Schedule(result) => {
+                let is_ok = result.is_ok();
+                let outcome = self.following_extra.schedule.finish_load(
+                    ev.req_id,
+                    ev.channel_ids,
+                    &current_ids,
+                    result,
+                    "próximos directos",
+                );
+                match outcome {
+                    FinishOutcome::Applied if is_ok => {
+                        if let Loadable::Ready(list) = &self.following_extra.schedule.data {
+                            let ids = list.iter().map(|b| b.broadcaster_id.clone()).collect();
+                            self.request_avatars(ids);
                         }
                     }
+                    FinishOutcome::Stale if can_reload && self.following_extra.schedule_visible => {
+                        self.load_schedule(false);
+                    }
+                    _ => {}
                 }
             }
         }

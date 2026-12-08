@@ -360,6 +360,7 @@ impl App {
             );
             return;
         }
+        let live_ok = live.is_ok();
         match live {
             Ok(live) => {
                 self.followed_error = None;
@@ -377,8 +378,10 @@ impl App {
         }
         self.home
             .purge_followed_recommendations(&self.followed, &self.followed_live);
-        if self.page == Page::Home
-            || (self.page == Page::Following && self.following_extra.recommended_visible)
+        let forced_recommended = self.handle_following_extra_followed(live_ok);
+        if !forced_recommended
+            && (self.page == Page::Home
+                || (self.page == Page::Following && self.following_extra.recommended_visible))
         {
             self.ensure_home_recommendations_loaded(Instant::now());
         }

@@ -50,6 +50,16 @@ fn video_thumbnail_url(v: &helix::Video) -> String {
 }
 
 impl App {
+    pub(super) fn refresh_following_recommended(&mut self) {
+        if home::top_followed_categories(&self.followed_live).is_empty() {
+            let lang = self.cfg.explore_language.clone();
+            let key = feeds::streams_cache_key(None, lang.as_deref());
+            self.load_streams(key, None, lang);
+        } else {
+            self.reload_home_recommendations();
+        }
+    }
+
     pub(super) fn waiting_for_followed(&self) -> bool {
         self.followed_polled.is_none()
             || (self.followed_ver == 0
@@ -86,7 +96,7 @@ impl App {
                     widgets::loading(ui);
                     return;
                 }
-                match &self.following_extra.videos {
+                match &self.following_extra.videos.data {
                     Loadable::Idle => {
                         ui.label(widgets::dim("Cargando vídeos recientes…"));
                     }
@@ -166,9 +176,9 @@ impl App {
         } else if refresh_clicked {
             self.load_recent_videos(true);
         } else if visible && !waiting_followed {
-            let was_idle = matches!(self.following_extra.videos, Loadable::Idle);
+            let was_idle = matches!(self.following_extra.videos.data, Loadable::Idle);
             self.load_recent_videos(false);
-            if was_idle && matches!(self.following_extra.videos, Loadable::Loading) {
+            if was_idle && matches!(self.following_extra.videos.data, Loadable::Loading) {
                 ui.ctx().request_repaint();
             }
         }
@@ -273,13 +283,7 @@ impl App {
         let visible = ui.is_rect_visible(resp.rect);
         self.following_extra.recommended_visible = visible;
         if refresh_clicked {
-            if has_live_categories {
-                self.reload_home_recommendations();
-            } else {
-                let lang = self.cfg.explore_language.clone();
-                let key = feeds::streams_cache_key(None, lang.as_deref());
-                self.load_streams(key, None, lang);
-            }
+            self.refresh_following_recommended();
         } else if visible && !waiting_followed {
             if has_live_categories {
                 self.ensure_home_recommendations_loaded(now);
@@ -287,15 +291,7 @@ impl App {
                 self.ensure_streams_loaded(None, now);
             }
         }
-        self.apply_stream_section_action(action, |app| {
-            if has_live_categories {
-                app.reload_home_recommendations();
-            } else {
-                let lang = app.cfg.explore_language.clone();
-                let key = feeds::streams_cache_key(None, lang.as_deref());
-                app.load_streams(key, None, lang);
-            }
-        });
+        self.apply_stream_section_action(action, App::refresh_following_recommended);
     }
 
     fn draw_following_schedule_section(&mut self, ui: &mut egui::Ui) {
@@ -317,7 +313,7 @@ impl App {
                     widgets::loading(ui);
                     return;
                 }
-                match &self.following_extra.schedule {
+                match &self.following_extra.schedule.data {
                     Loadable::Idle => {
                         ui.label(widgets::dim("Cargando próximos directos…"));
                     }
@@ -449,9 +445,9 @@ impl App {
         } else if refresh_clicked {
             self.load_schedule(true);
         } else if visible && !waiting_followed {
-            let was_idle = matches!(self.following_extra.schedule, Loadable::Idle);
+            let was_idle = matches!(self.following_extra.schedule.data, Loadable::Idle);
             self.load_schedule(false);
-            if was_idle && matches!(self.following_extra.schedule, Loadable::Loading) {
+            if was_idle && matches!(self.following_extra.schedule.data, Loadable::Loading) {
                 ui.ctx().request_repaint();
             }
         }
