@@ -13,10 +13,10 @@ resuelve [Streamlink](https://streamlink.github.io) y los datos de la cuenta vie
 
 | | CPU (% de un núcleo) | Memoria privada |
 |---|---|---|
-| Purpura (interfaz + mpv + Streamlink) | 9–16 % (la interfaz, <1 %) | ~345 MB |
-| Purpura minimizado (sólo audio) | ~la mitad | ~330 MB |
-| 3 directos en mosaico (modo ligero) | ~25 % | ~650 MB |
-| 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~38 % (2,4 % de 16 núcleos) | ~1,1 GB |
+| Purpura (interfaz + mpv + Streamlink) | 13–19 % (la interfaz, 3–8,5 % según los emotes animados del chat; <0,1 % en reposo) | ~410–430 MB |
+| Purpura minimizado (sólo audio) | ~5 % | ~390 MB |
+| 3 directos en mosaico (modo ligero) | ~30 % | ~780–860 MB |
+| 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~40 % (2,5 % de 16 núcleos) | ~1,3–1,4 GB |
 | Microsoft Edge con twitch.tv (referencia aproximada) | — | ~1,9 GB |
 
 Las fuentes (Segoe UI, emoji y CJK para títulos en japonés, chino o coreano) se proyectan
