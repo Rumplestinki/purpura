@@ -15,6 +15,7 @@ mod events;
 mod feeds;
 mod first_run;
 mod following_extra;
+mod following_extra_view;
 mod home;
 mod input_preview;
 mod install_ui;
