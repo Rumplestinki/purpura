@@ -141,15 +141,12 @@ pub fn version_from_fixed(signature: u32, ms: u32, ls: u32) -> Option<Version> {
 
 /// Copia `src` como `Purpura.exe` en `dir`: primero a `Purpura.exe.new` y después sustituye la
 /// que hubiera (con `.old` y vuelta atrás si falla, como el actualizador) o la renombra si aún
-/// no había ninguna. Quita la marca de «descargado de internet» para que SmartScreen no vuelva
-/// a avisar al abrirla desde el menú Inicio.
+/// no había ninguna.
 pub fn install_copy(src: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("crear {}", dir.display()))?;
     let staged = dir.join(update::NEW_EXE_FILENAME);
     let _ = std::fs::remove_file(&staged);
-    std::fs::copy(src, &staged)
-        .with_context(|| format!("copiar {} a {}", src.display(), staged.display()))?;
-    remove_zone_identifier(&staged);
+    copy_contents(src, &staged)?;
     let target = dir.join(update::EXE_FILENAME);
     if target.exists() {
         update::replace_executable_in_dir(dir, &staged)?;
@@ -160,15 +157,15 @@ pub fn install_copy(src: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
-/// Borra el flujo `Zone.Identifier` (lo que hacía `Unblock-File`).
-pub fn remove_zone_identifier(path: &Path) {
-    let mut stream = path.as_os_str().to_os_string();
-    stream.push(":Zone.Identifier");
-    match std::fs::remove_file(&stream) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => log::warn!("no se pudo desbloquear {}: {err}", path.display()),
-    }
+/// Escribe en `dst`, nuevo, sólo el contenido de `src`, como hace un instalador con los archivos
+/// que extrae: no copia los flujos alternativos (`std::fs::copy` sí). La marca de «descargado
+/// de internet» (`Zone.Identifier`) se queda en el archivo descargado, que no se toca.
+pub fn copy_contents(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let context = || format!("copiar {} a {}", src.display(), dst.display());
+    let mut from = std::fs::File::open(src).with_context(context)?;
+    let mut to = std::fs::File::create(dst).with_context(context)?;
+    std::io::copy(&mut from, &mut to).with_context(context)?;
+    to.sync_all().with_context(context)
 }
 
 /// Acceso del menú Inicio dentro de `appdata` (la misma ruta que usaba `instalar.ps1`).
@@ -375,24 +372,32 @@ mod tests {
         assert!(version.major >= 6, "{version}");
     }
 
+    fn zone_stream(path: &Path) -> std::ffi::OsString {
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        stream
+    }
+
     #[test]
-    fn install_copy_creates_or_replaces_and_unblocks() {
+    fn install_copy_creates_or_replaces_without_touching_the_download() {
         let tmp = TempDir::new("instalar-copia");
         let src = tmp.path().join("Purpura-0.6.0-windows-x64.exe");
         std::fs::write(&src, b"nueva").unwrap();
-        let mut zone = src.as_os_str().to_os_string();
-        zone.push(":Zone.Identifier");
-        std::fs::write(&zone, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        std::fs::write(zone_stream(&src), mark).unwrap();
         let dir = tmp.path().join(r"Programs\Purpura");
 
         let exe = install_copy(&src, &dir).expect("primera instalación");
         assert_eq!(exe, dir.join("Purpura.exe"));
         assert_eq!(std::fs::read(&exe).unwrap(), b"nueva");
-        let mut copied_zone = exe.as_os_str().to_os_string();
-        copied_zone.push(":Zone.Identifier");
+        assert_eq!(
+            std::fs::read(zone_stream(&src)).unwrap(),
+            mark,
+            "el descargado conserva su marca"
+        );
         assert!(
-            std::fs::metadata(&copied_zone).is_err(),
-            "sin marca de internet"
+            std::fs::metadata(zone_stream(&exe)).is_err(),
+            "la copia es un archivo nuevo, sin flujos del descargado"
         );
 
         std::fs::write(&src, b"otra").unwrap();
