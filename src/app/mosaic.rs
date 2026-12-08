@@ -628,10 +628,11 @@ impl App {
         self.apply_size_qualities();
     }
 
-    /// Recorta las ventanas de vídeo bajo los menús, avisos y descripciones de egui que hay
-    /// encima, para que se vean. Se llama después de dibujar todo.
+    /// Recorta las ventanas de vídeo (y la capa de controles) bajo los menús, avisos y
+    /// descripciones de egui que hay encima, para que se vean. Se llama después de dibujar todo.
     pub(super) fn cut_video_under_popups(&mut self, ctx: &egui::Context) {
         if self.tiles.is_empty() {
+            self.suspend_video_overlay();
             return;
         }
         // El mini reproductor flotante es un `Area` que contiene el propio vídeo.
@@ -656,6 +657,7 @@ impl App {
         for swap in &mut self.swaps.active {
             swap.update_cut(&overlays);
         }
+        self.update_video_overlay_cut(ctx, &overlays);
         // Al cerrarse un menú, el recorte se quita en el fotograma siguiente.
         if cutting {
             ctx.request_repaint_after(Duration::from_millis(150));

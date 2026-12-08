@@ -21,6 +21,7 @@ mod logging;
 mod moments;
 mod mpv;
 mod notify;
+mod overlay_win;
 mod paths;
 mod reminders;
 mod secure;

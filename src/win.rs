@@ -12,12 +12,15 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW,
     RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS,
 };
 use windows::core::{PCWSTR, w};
 
@@ -70,7 +73,7 @@ const WHEEL_NOTCH: i32 = 120;
 
 /// Suma el giro de rueda al resto pendiente y devuelve (pasos completos, nuevo resto). Las
 /// ruedas de alta resolución y los touchpads mandan fracciones de muesca.
-fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
+pub fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
     let total = rest + delta;
     (total / WHEEL_NOTCH, total % WHEEL_NOTCH)
 }
@@ -107,8 +110,24 @@ pub fn system_animations_enabled() -> bool {
     }
 }
 
+/// Actividad de puntero sobre la ventana del vídeo (para mostrar/ocultar la capa sin egui).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostHover {
+    Move,
+    Leave,
+}
+
 type MouseSink = Box<dyn Fn(RawHwnd, VideoMouse) + Send + Sync>;
+type HoverSink = Box<dyn Fn(RawHwnd, HostHover) + Send + Sync>;
 static MOUSE_SINK: OnceLock<MouseSink> = OnceLock::new();
+static HOVER_SINK: OnceLock<HoverSink> = OnceLock::new();
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+thread_local! {
+    static TRACKED_HOSTS: std::cell::RefCell<std::collections::HashSet<RawHwnd>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
 
 /// Quién recibe los gestos del ratón sobre el vídeo. mpv, incrustado, deja su propia ventana
 /// desactivada, así que el ratón llega a la nuestra, que la contiene.
@@ -116,22 +135,97 @@ pub fn on_video_mouse(sink: impl Fn(RawHwnd, VideoMouse) + Send + Sync + 'static
     let _ = MOUSE_SINK.set(Box::new(sink));
 }
 
+/// Quién recibe los avisos de movimiento o salida del puntero sobre el vídeo.
+pub fn on_host_hover(sink: impl Fn(RawHwnd, HostHover) + Send + Sync + 'static) {
+    let _ = HOVER_SINK.set(Box::new(sink));
+}
+
+/// Comprueba si el cursor cambió de coordenadas de pantalla desde el último movimiento procesado,
+/// convirtiendo `(x, y)` en coordenadas de cliente de `hwnd` mediante `ClientToScreen`.
+///
+/// Sirve para ignorar los `WM_MOUSEMOVE` que Windows sintetiza con la misma posición tras
+/// `ShowWindow(SW_HIDE)` o `SetWindowPos` y evitar bucles mostrar/ocultar en reposo.
+pub(crate) fn cursor_moved_client(hwnd: HWND, x: i32, y: i32) -> bool {
+    use std::cell::Cell;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+
+    thread_local! {
+        static LAST_CURSOR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    }
+    let mut pt = POINT { x, y };
+    // SAFETY: `hwnd` es una ventana viva de este hilo y `pt` apunta a memoria válida en pila.
+    if !unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool() {
+        return true;
+    }
+    let pos = (pt.x, pt.y);
+    LAST_CURSOR.with(|last| {
+        if last.get() == Some(pos) {
+            false
+        } else {
+            last.set(Some(pos));
+            true
+        }
+    })
+}
+
 extern "system" fn host_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use std::sync::atomic::{AtomicI32, Ordering};
     // Fracción de muesca pendiente (sólo se usa en el hilo de la interfaz).
     static WHEEL_REST: AtomicI32 = AtomicI32::new(0);
+    let raw = h.0 as RawHwnd;
+    match msg {
+        WM_MOUSEMOVE => {
+            let need_track = TRACKED_HOSTS.with(|s| s.borrow_mut().insert(raw));
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `h` es la ventana host viva de este hilo y `tme` tiene su `cbSize`.
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if cursor_moved_client(h, x, y)
+                && let Some(sink) = HOVER_SINK.get()
+            {
+                sink(raw, HostHover::Move);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            TRACKED_HOSTS.with(|s| {
+                s.borrow_mut().remove(&raw);
+            });
+            if let Some(sink) = HOVER_SINK.get() {
+                sink(raw, HostHover::Leave);
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            TRACKED_HOSTS.with(|s| {
+                s.borrow_mut().remove(&raw);
+            });
+        }
+        _ => {}
+    }
     if let Some(sink) = MOUSE_SINK.get() {
         if msg == WM_MOUSEWHEEL {
             let delta = i32::from(((wparam.0 >> 16) & 0xFFFF) as u16 as i16);
             let (steps, rest) = wheel_steps(WHEEL_REST.load(Ordering::Relaxed), delta);
             WHEEL_REST.store(rest, Ordering::Relaxed);
             if steps != 0 {
-                sink(h.0 as RawHwnd, VideoMouse::Wheel(steps));
+                sink(raw, VideoMouse::Wheel(steps));
             }
             return LRESULT(0);
         }
         if let Some(g) = gesture(msg) {
-            sink(h.0 as RawHwnd, g);
+            sink(raw, g);
             return LRESULT(0);
         }
     }

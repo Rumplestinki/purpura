@@ -18,6 +18,7 @@ impl App {
         // Clic, doble clic y rueda sobre el vídeo (mpv no recibe el ratón cuando va incrustado).
         let b = self.bridge.clone();
         crate::win::on_video_mouse(move |host, g| b.send(Event::VideoMouse(host, g)));
+        crate::win::on_host_hover(crate::overlay_win::on_host_hover);
         let b = self.bridge.clone();
         notify::init(move |action| match action {
             Action::OpenLive(login) => b.send(Event::Desktop(DesktopCmd::OpenLive(login))),
@@ -123,6 +124,7 @@ impl App {
         if self.pip.is_some() {
             self.toggle_pip(ctx);
         }
+        self.suspend_video_overlay();
         self.flush_settings_list_drafts(ctx);
         self.save_positions_on_exit();
         let outcome = self.park_players();

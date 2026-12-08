@@ -286,8 +286,16 @@ const MIN_VIDEO_H_WITH_ABOUT: f32 = 220.0;
 
 /// Alto de la sección «Acerca de» bajo el vídeo en una zona de reproducción de `watch_h`;
 /// `None` si no cabe dejando un vídeo usable.
+#[cfg(test)]
 pub fn about_height(watch_h: f32) -> Option<f32> {
-    let room = watch_h - INFO_H - CONTROLS_H - MIN_VIDEO_H_WITH_ABOUT;
+    about_height_for(watch_h, true)
+}
+
+/// Variante de [`about_height`] que permite descontar o no la barra fija de controles según
+/// si se muestran los controles superpuestos sobre el vídeo.
+pub fn about_height_for(watch_h: f32, fixed_controls: bool) -> Option<f32> {
+    let controls = if fixed_controls { CONTROLS_H } else { 0.0 };
+    let room = watch_h - INFO_H - controls - MIN_VIDEO_H_WITH_ABOUT;
     let h = (watch_h * 0.36).clamp(ABOUT_MIN_H, ABOUT_MAX_H).min(room);
     (h >= ABOUT_MIN_H).then_some(h.round())
 }

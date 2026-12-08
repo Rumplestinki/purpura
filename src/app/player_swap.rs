@@ -879,6 +879,8 @@ impl App {
     /// y cierra el viejo. La elección del usuario ya está en el recuadro: no se toca.
     fn install_swap_player(&mut self, idx: usize, swap: &mut PendingSwap) {
         let (new_host, new_mpv, new_server, new_props) = swap.take_commit_resources();
+        let old_host_before = self.tiles[idx].host;
+        let bound_overlay = self.overlay_hwnd_for_host(old_host_before);
         let t = &mut self.tiles[idx];
         t.epoch += 1;
         t.mpv_gen += 1;
@@ -888,7 +890,11 @@ impl App {
             && let Some(rect) = swap.host_rect.or(t.last_rect)
             && new_host != 0
         {
-            win::place_above(new_host, rect);
+            if let Some(ov_hwnd) = bound_overlay {
+                win::place_behind(new_host, ov_hwnd, rect);
+            } else {
+                win::place_above(new_host, rect);
+            }
         } else if t.hidden && new_host != 0 && !swap.host_hidden {
             win::hide(new_host);
         }
@@ -913,6 +919,9 @@ impl App {
             let _ = s.start_kill();
         }
         drop(old_mpv);
+        if bound_overlay.is_some() {
+            self.rebind_overlay_host(old_host, new_host);
+        }
         if old_host != 0 {
             win::destroy(old_host);
         }

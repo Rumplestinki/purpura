@@ -249,14 +249,35 @@ pub(super) fn draw(anchor: &egui::Response, menu: QualityMenu<'_>) -> QualityMen
     let open_cmd = anchor
         .clicked()
         .then_some(egui::SetOpenCommand::Bool(!was_open));
-    let mut action: Option<QualityMenuAction> = None;
-    let frame = menu_popup_frame(&ctx);
-    let room =
-        menu_room_above(anchor.rect.top(), ctx.content_rect()) - frame.total_margin().sum().y;
-
-    let resp = egui::Popup::from_response(anchor)
+    let popup = egui::Popup::from_response(anchor)
         .id(id)
-        .open_memory(open_cmd)
+        .open_memory(open_cmd);
+    show_popup(popup, &ctx, anchor.rect.top(), menu)
+}
+
+/// Dibuja el menú vertical de calidad anclado encima de un rectángulo concreto (botón en la capa).
+pub(super) fn draw_at_rect(
+    ctx: &egui::Context,
+    anchor_rect: egui::Rect,
+    menu: QualityMenu<'_>,
+) -> QualityMenuOutput {
+    let id = popup_id(menu.tile_idx);
+    let popup = egui::Popup::new(id, ctx.clone(), anchor_rect, egui::LayerId::background());
+    show_popup(popup, ctx, anchor_rect.top(), menu)
+}
+
+fn show_popup(
+    popup: egui::Popup<'_>,
+    ctx: &egui::Context,
+    anchor_top: f32,
+    menu: QualityMenu<'_>,
+) -> QualityMenuOutput {
+    let id = popup_id(menu.tile_idx);
+    let mut action: Option<QualityMenuAction> = None;
+    let frame = menu_popup_frame(ctx);
+    let room = menu_room_above(anchor_top, ctx.content_rect()) - frame.total_margin().sum().y;
+
+    let resp = popup
         .align(egui::RectAlign::TOP_END)
         .gap(QUALITY_MENU_GAP)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

@@ -50,23 +50,23 @@ const LIVE_EDGE_MARGIN_SECS: f64 = 6.0;
 
 /// Estado calculado de la barra de tiempo para un fotograma.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Timeline {
+pub(super) struct Timeline {
     /// Extremo izquierdo visible de la barra (segundos).
-    lo: f64,
+    pub(super) lo: f64,
     /// Extremo derecho visible de la barra (segundos).
-    hi: f64,
+    pub(super) hi: f64,
     /// Inicio del tramo realmente disponible en el búfer (en VOD/clips coincide con `lo`).
-    buf_lo: f64,
+    pub(super) buf_lo: f64,
     /// Posición real del reproductor (segundos).
-    pos: f64,
+    pub(super) pos: f64,
     /// Fracción [0, 1] donde empieza el tramo disponible del búfer (0.0 en VOD/clips).
-    buf_start_frac: f32,
+    pub(super) buf_start_frac: f32,
     /// Fracción [0, 1] del tirador y del tramo reproducido (1.0 en el borde del directo).
-    pos_frac: f32,
+    pub(super) pos_frac: f32,
     /// Indica si la reproducción va al día con el borde del directo.
-    at_live: bool,
+    pub(super) at_live: bool,
     /// `true` en directos; `false` en VOD y clips.
-    live: bool,
+    pub(super) live: bool,
 }
 
 /// Acción al pulsar sobre la línea de tiempo.
@@ -171,7 +171,7 @@ fn compute_vod_timeline(p: &Props) -> Timeline {
 
 /// Límites y posición de la línea de tiempo: en directo, al menos `rewind_minutes` y todo el
 /// búfer accesible cuando supera la ventana; en VOD y clips, de `0` a `duration`.
-fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
+pub(super) fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
     if live {
         compute_live_timeline(p, rewind_minutes)
     } else {
