@@ -79,8 +79,9 @@ pub struct InstallUi {
     /// «Ahora no» en la tarjeta de lo que falta (hasta el próximo arranque).
     pub deps_dismissed: bool,
     pub uninstall: UninstallState,
-    /// Carpetas que borra el ayudante al salir (desinstalación confirmada).
-    pub cleanup_on_exit: Option<Vec<PathBuf>>,
+    /// Desinstalación confirmada: al salir se lanza el ayudante que borra las carpetas
+    /// (`Some(true)` si borra también los ajustes y la sesión).
+    pub cleanup_on_exit: Option<bool>,
     /// Desinstalación borrando los datos: no se vuelve a guardar nada.
     pub skip_saving: bool,
 }
@@ -295,7 +296,7 @@ impl App {
             log::warn!("desinstalar: no se pudo quitar {failure}");
         }
         log::info!("desinstalar: al salir se borran {dirs:?}");
-        self.install.cleanup_on_exit = Some(dirs);
+        self.install.cleanup_on_exit = Some(delete_data);
         self.install.skip_saving = delete_data;
         self.install.uninstall = UninstallState::Leaving;
         match self.session().filter(|_| delete_data) {
@@ -315,10 +316,10 @@ impl App {
 
     /// Al cerrar tras desinstalar: lanza el ayudante que borra las carpetas.
     pub(super) fn run_uninstall_cleanup(&mut self) {
-        let Some(dirs) = self.install.cleanup_on_exit.take() else {
+        let Some(delete_data) = self.install.cleanup_on_exit.take() else {
             return;
         };
-        match install::uninstall::spawn_cleanup(&dirs) {
+        match install::uninstall::spawn_cleanup(delete_data) {
             Ok(child) => log::info!("desinstalar: limpieza en marcha (pid {})", child.id()),
             Err(err) => log::error!("desinstalar: {err:#}"),
         }

@@ -18,6 +18,10 @@ const STRING_TABLE: &str = "040904B0";
 /// `wType` de un bloque con texto o sin valor; los binarios llevan 0.
 const TYPE_TEXT: u16 = 1;
 const TYPE_BINARY: u16 = 0;
+/// Autor (su usuario de GitHub) y aviso de copyright.
+const COMPANY: &str = "Rumplestinki";
+const COPYRIGHT: &str = "Copyright (c) 2026 Rumplestinki. Licencia MIT.";
+const DESCRIPTION: &str = "Purpura";
 
 enum Value {
     Empty,
@@ -103,9 +107,12 @@ pub fn version_info(major: u16, minor: u16, patch: u16) -> Vec<u8> {
         key: STRING_TABLE,
         value: Value::Empty,
         children: vec![
-            text("FileDescription", "Purpura"),
+            text("CompanyName", COMPANY),
+            // El Administrador de tareas enseña la descripción como nombre del proceso.
+            text("FileDescription", DESCRIPTION),
             text("FileVersion", &version),
             text("InternalName", "purpura"),
+            text("LegalCopyright", COPYRIGHT),
             text("OriginalFilename", "Purpura.exe"),
             text("ProductName", "Purpura"),
             text("ProductVersion", &version),
@@ -177,6 +184,15 @@ mod tests {
         for needle in [
             "StringFileInfo",
             "040904B0",
+            "CompanyName",
+            COMPANY,
+            "FileDescription",
+            "InternalName",
+            "LegalCopyright",
+            COPYRIGHT,
+            "OriginalFilename",
+            "Purpura.exe",
+            "ProductName",
             "ProductVersion",
             "1.2.3",
             "Translation",

@@ -1,20 +1,24 @@
 //! Desinstalar desde Ajustes. Al confirmar se quitan los accesos directos y la identidad de los
-//! avisos; las carpetas se borran cuando Purpura ya se ha cerrado, con un `cmd.exe` oculto que
-//! reintenta hasta poder borrar la de instalación (señal de que el exe ya no está en marcha) y
-//! entonces borra las demás. Las rutas le llegan por variables de entorno, así que `&`, `%` o
-//! `^` en el nombre de usuario no cambian la orden.
+//! avisos; las carpetas se borran cuando Purpura ya se ha cerrado, con una copia de la propia
+//! Purpura en `%TEMP%` que arranca con un argumento interno (sin consola ni scripts): espera a
+//! que se cierre la original, vuelve a calcular y comprobar las carpetas y reintenta hasta poder
+//! borrar la de instalación (señal de que el exe ya no está en marcha); entonces borra las demás.
 
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::Context;
 use windows_registry::CURRENT_USER;
 
-/// Prefijo de las variables con las carpetas que borra el ayudante (`…_1` es la de instalación).
-pub const CLEANUP_ENV_PREFIX: &str = "PURPURA_BORRAR_";
+/// Argumento interno con el que la copia de `%TEMP%` arranca como ayudante, seguido del PID de
+/// la Purpura que se desinstala.
+pub const CLEANUP_ARG: &str = "--limpiar-desinstalacion";
+/// Con él, el ayudante borra también la configuración y la sesión.
+const DELETE_DATA_ARG: &str = "--borrar-datos";
 /// Intentos del ayudante, uno por segundo: Purpura tarda menos de eso en cerrarse.
 const CLEANUP_TRIES: u32 = 60;
+const CLEANUP_RETRY: Duration = Duration::from_secs(1);
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`.
 const HRESULT_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
 
@@ -111,50 +115,94 @@ pub fn planned_dirs(delete_data: bool) -> anyhow::Result<Vec<PathBuf>> {
     check_dirs(&candidates, &allowed).map_err(|e| anyhow::anyhow!("no se borra: {e}"))
 }
 
-/// Orden para `cmd.exe /v:on`: intenta borrar la carpeta de instalación cada segundo; cuando
-/// lo consigue (Purpura ya salió), borra las demás y termina en cuanto no queda ninguna.
-pub fn cleanup_command(count: usize) -> String {
-    let var = |i: usize| format!("\"!{CLEANUP_ENV_PREFIX}{i}!\"");
-    let rd = |i: usize| format!("rd /s /q {} 2>nul", var(i));
-    let all_gone: String = (1..=count)
-        .map(|i| format!("if not exist {} ", var(i)))
-        .collect();
-    let mut after: Vec<String> = (2..=count).map(rd).collect();
-    after.push(format!("{all_gone}exit 0"));
-    // El `if` va entre paréntesis: sin ellos, `& ping` sería parte del `if` y, mientras Purpura
-    // sigue abierta, los intentos se agotarían en milisegundos sin esperar a que se cierre.
-    format!(
-        "for /l %i in (1,1,{CLEANUP_TRIES}) do @({} & (if not exist {} ({})) & ping -n 2 127.0.0.1 >nul)",
-        rd(1),
-        var(1),
-        after.join(" & ")
-    )
+/// Lo que la Purpura que se desinstala pide a su ayudante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupRequest {
+    pub parent_pid: u32,
+    pub delete_data: bool,
 }
 
-fn cmd_exe() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join(r"System32\cmd.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+impl CleanupRequest {
+    /// `--limpiar-desinstalacion <pid> [--borrar-datos]`; `None` si no es el ayudante o el PID
+    /// no vale.
+    pub fn from_args(args: &[String]) -> Option<Self> {
+        let at = args.iter().position(|a| a == CLEANUP_ARG)?;
+        let parent_pid = args.get(at + 1)?.parse::<u32>().ok().filter(|&p| p != 0)?;
+        Some(Self {
+            parent_pid,
+            delete_data: args.iter().any(|a| a == DELETE_DATA_ARG),
+        })
+    }
+
+    fn to_args(self) -> Vec<String> {
+        let mut args = vec![CLEANUP_ARG.to_string(), self.parent_pid.to_string()];
+        if self.delete_data {
+            args.push(DELETE_DATA_ARG.to_string());
+        }
+        args
+    }
 }
 
-/// Lanza el ayudante oculto y fuera del job de Purpura (si no, moriría con ella).
-pub fn spawn_cleanup(dirs: &[PathBuf]) -> anyhow::Result<std::process::Child> {
-    anyhow::ensure!(!dirs.is_empty(), "no hay carpetas que borrar");
-    let mut command = Command::new(cmd_exe());
+/// Copia el exe en marcha a `%TEMP%` y lo lanza como ayudante, oculto y fuera del job de
+/// Purpura (si no, moriría con ella). La copia se queda en `%TEMP%`: un exe en marcha no puede
+/// borrarse a sí mismo.
+pub fn spawn_cleanup(delete_data: bool) -> anyhow::Result<std::process::Child> {
+    let exe = std::env::current_exe().context("ruta del ejecutable actual")?;
+    let temp = std::env::temp_dir();
+    let helper = temp.join(format!("Purpura-desinstalar-{}.exe", std::process::id()));
+    super::copy_contents(&exe, &helper)?;
+    let request = CleanupRequest {
+        parent_pid: std::process::id(),
+        delete_data,
+    };
+    let mut command = Command::new(&helper);
     command
-        .raw_arg(format!(
-            "/d /v:on /s /c \"{}\"",
-            cleanup_command(dirs.len())
-        ))
-        .current_dir(std::env::temp_dir())
+        .args(request.to_args())
+        .current_dir(&temp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (i, dir) in dirs.iter().enumerate() {
-        command.env(format!("{CLEANUP_ENV_PREFIX}{}", i + 1), dir);
-    }
     super::spawn_detached(&mut command).context("lanzar la limpieza de la desinstalación")
+}
+
+/// El ayudante: espera a que se cierre la Purpura que se desinstala, vuelve a calcular y
+/// comprobar las carpetas (las mismas reglas que al confirmar) y las borra. Devuelve el código
+/// de salida.
+pub fn run_cleanup(request: CleanupRequest) -> i32 {
+    crate::win::wait_for_process_exit(request.parent_pid, CLEANUP_RETRY * CLEANUP_TRIES);
+    match planned_dirs(request.delete_data) {
+        Ok(dirs) if remove_dirs(&dirs, CLEANUP_TRIES, CLEANUP_RETRY) => 0,
+        _ => 1,
+    }
+}
+
+/// Intenta borrar las carpetas en orden hasta `tries` veces, con `delay` entre intentos.
+pub fn remove_dirs(dirs: &[PathBuf], tries: u32, delay: Duration) -> bool {
+    for attempt in 0..tries {
+        if attempt > 0 {
+            std::thread::sleep(delay);
+        }
+        if remove_in_order(dirs) {
+            return true;
+        }
+    }
+    false
+}
+
+/// La primera es la de instalación: mientras no se deja borrar (su exe sigue en marcha) no se
+/// toca ninguna otra.
+fn remove_in_order(dirs: &[PathBuf]) -> bool {
+    let Some((install, rest)) = dirs.split_first() else {
+        return true;
+    };
+    remove_dir(install) && rest.iter().filter(|dir| !remove_dir(dir)).count() == 0
+}
+
+fn remove_dir(dir: &Path) -> bool {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => true,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Quita los accesos del menú Inicio y del escritorio que abren `installed_exe` y la identidad
@@ -286,17 +334,25 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_command_names_variables_not_paths() {
-        let command = cleanup_command(3);
-        for i in 1..=3 {
-            assert!(
-                command.contains(&format!("!{CLEANUP_ENV_PREFIX}{i}!")),
-                "{command}"
-            );
+    fn cleanup_request_round_trips_and_rejects_bad_pids() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        for delete_data in [false, true] {
+            let request = CleanupRequest {
+                parent_pid: 4321,
+                delete_data,
+            };
+            assert_eq!(CleanupRequest::from_args(&request.to_args()), Some(request));
         }
-        assert!(!command.contains(r"C:\"));
-        assert!(command.starts_with("for /l %i in (1,1,60) do @(rd /s /q \"!PURPURA_BORRAR_1!\""));
-        assert!(command.contains("exit 0"));
+        for args in [
+            s(&[]),
+            s(&["--channel", "ibai"]),
+            s(&[CLEANUP_ARG]),
+            s(&[CLEANUP_ARG, "0"]),
+            s(&[CLEANUP_ARG, "abc", DELETE_DATA_ARG]),
+            s(&[DELETE_DATA_ARG, "1234"]),
+        ] {
+            assert_eq!(CleanupRequest::from_args(&args), None, "{args:?}");
+        }
     }
 
     #[test]
@@ -319,28 +375,54 @@ mod tests {
         assert!(theirs.exists(), "el que abre otra copia se deja");
     }
 
-    #[test]
-    fn helper_deletes_folders_with_awkward_names() {
-        let tmp = TempDir::new("desinstalar-ayudante");
-        let dirs: Vec<PathBuf> = [
-            "Programs & Purpura",
-            "100% ^Purpura (caché)",
-            "Hola!Purpura",
-        ]
-        .iter()
-        .map(|name| tmp.path().join(name))
-        .collect();
+    fn folders_with_logs(tmp: &TempDir, names: &[&str]) -> Vec<PathBuf> {
+        let dirs: Vec<PathBuf> = names.iter().map(|name| tmp.path().join(name)).collect();
         for dir in &dirs {
             std::fs::create_dir_all(dir.join("logs")).unwrap();
             std::fs::write(dir.join("logs").join("purpura.log"), b"x").unwrap();
         }
-        let status = spawn_cleanup(&dirs)
-            .expect("lanzar el ayudante")
-            .wait()
-            .expect("esperar al ayudante");
-        assert!(status.success(), "{status:?}");
+        dirs
+    }
+
+    #[test]
+    fn remove_dirs_deletes_folders_with_awkward_names() {
+        let tmp = TempDir::new("desinstalar-ayudante");
+        let names = [
+            "Programs & Purpura",
+            "100% ^Purpura (caché)",
+            "Hola!Purpura",
+        ];
+        let dirs = folders_with_logs(&tmp, &names);
+        let missing = tmp.path().join("ya no está");
+        let mut all = dirs.clone();
+        all.push(missing);
+        assert!(remove_dirs(&all, 1, Duration::ZERO));
         for dir in &dirs {
             assert!(!dir.exists(), "sigue {}", dir.display());
         }
+    }
+
+    #[test]
+    fn remove_dirs_touches_nothing_else_while_the_install_folder_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// Sin `FILE_SHARE_DELETE`, como un exe en marcha: no se deja borrar.
+        const FILE_SHARE_READ: u32 = 0x1;
+
+        let tmp = TempDir::new("desinstalar-en-uso");
+        let dirs = folders_with_logs(&tmp, &["Programs-Purpura", "Purpura"]);
+        let in_use = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dirs[0].join("logs").join("purpura.log"))
+            .unwrap();
+        assert!(!remove_dirs(&dirs, 2, Duration::from_millis(10)));
+        assert!(
+            dirs[1].exists(),
+            "no se borra nada más hasta poder con la primera"
+        );
+
+        drop(in_use);
+        assert!(remove_dirs(&dirs, 1, Duration::ZERO));
+        assert!(!dirs[0].exists() && !dirs[1].exists());
     }
 }

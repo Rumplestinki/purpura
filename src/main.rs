@@ -98,6 +98,11 @@ fn parse_after_update_pid(args: &[String]) -> Option<u32> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Ayudante de la desinstalación: antes de crear carpetas o abrir el registro, que son
+    // justo lo que va a borrar.
+    if let Some(request) = install::uninstall::CleanupRequest::from_args(&args) {
+        std::process::exit(install::uninstall::run_cleanup(request));
+    }
     let dir_errors = paths::ensure_all();
 
     if args.iter().any(|a| a == "--selftest") {
