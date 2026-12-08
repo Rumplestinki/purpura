@@ -18,9 +18,9 @@ const STRING_TABLE: &str = "040904B0";
 /// `wType` de un bloque con texto o sin valor; los binarios llevan 0.
 const TYPE_TEXT: u16 = 1;
 const TYPE_BINARY: u16 = 0;
-/// Autor y aviso de copyright, los mismos que en `LICENSE`.
-const COMPANY: &str = "Enrique Mtz";
-const COPYRIGHT: &str = "Copyright (c) 2026 Enrique Mtz. Licencia MIT.";
+/// Autor (su usuario de GitHub) y aviso de copyright.
+const COMPANY: &str = "Rumplestinki";
+const COPYRIGHT: &str = "Copyright (c) 2026 Rumplestinki. Licencia MIT.";
 const DESCRIPTION: &str = "Purpura";
 
 enum Value {
