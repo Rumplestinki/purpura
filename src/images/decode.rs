@@ -8,7 +8,7 @@ use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, RgbaImage}
 use super::{BYTES_PER_RGBA_PIXEL, Decoded, Frame};
 
 /// Dimensión máxima (ancho o alto, en píxeles) permitida al decodificar una imagen (2048 px).
-/// Lo más grande que se muestra en la interfaz es 440×250 y los emotes 4x de 7TV miden 128 px
+/// Lo más grande que se muestra en la interfaz es 384×216 y los emotes 4x de 7TV miden 128 px
 /// de alto, así que 2048 px sobra y frena bombas de dimensiones.
 const MAX_DECODE_DIM: u32 = 2048;
 
@@ -18,14 +18,18 @@ const DECODE_BUFFERS: u64 = 2;
 /// Memoria máxima que el decodificador puede reservar por imagen (32 MiB): presupuesta
 /// `DECODE_BUFFERS` lienzos RGBA a `MAX_DECODE_DIM`. GIF y WebP animados pueden llegar a
 /// reservar ~3 búferes intermedios, así que este tope frena imágenes desproporcionadas
-/// mientras las miniaturas (440×248) y emotes reales caben holgadamente.
+/// mientras las miniaturas (384×216) y emotes reales caben holgadamente.
 const MAX_DECODE_ALLOC: u64 = (MAX_DECODE_DIM as u64)
     * (MAX_DECODE_DIM as u64)
     * (BYTES_PER_RGBA_PIXEL as u64)
     * DECODE_BUFFERS;
 
-/// Límite de fotogramas decodificados por animación (~8 s a 30 fps) para acotar RAM y GPU.
-const MAX_ANIM_FRAMES: usize = 240;
+/// Límite de fotogramas conservados por animación tras submuestreo para acotar RAM y GPU.
+const MAX_ANIM_FRAMES: usize = 90;
+
+/// Tope máximo de fotogramas leídos de una animación antes de submuestrear (protección frente
+/// a archivos patológicos con miles de fotogramas).
+const MAX_RAW_ANIM_FRAMES: usize = 2048;
 
 /// Duración por defecto (en ms) cuando un fotograma GIF/WebP omite o declara un retardo inválido.
 const DEFAULT_FRAME_DELAY_MS: u32 = 100;
@@ -52,13 +56,45 @@ fn check_webp_dimensions((w, h): (u32, u32)) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reduce una secuencia de fotogramas a como máximo `max_frames`, repartidos uniformemente y
+/// sumando al fotograma conservado el retardo de los fotogramas saltados para mantener intacta
+/// la duración total de la animación.
+fn subsample_frames(frames: Vec<Frame>, max_frames: usize) -> Vec<Frame> {
+    let total = frames.len();
+    if total <= max_frames {
+        return frames;
+    }
+    if max_frames == 0 {
+        return Vec::new();
+    }
+    let mut iter = frames.into_iter();
+    let mut out = Vec::with_capacity(max_frames);
+    let mut prev_end = 0usize;
+    for bucket in 0..max_frames {
+        let start = prev_end;
+        let end = (bucket + 1) * total / max_frames;
+        prev_end = end;
+        let Some(mut kept) = iter.next() else {
+            break;
+        };
+        for _ in (start + 1)..end {
+            if let Some(skipped) = iter.next() {
+                kept.delay_ms = kept.delay_ms.saturating_add(skipped.delay_ms);
+            }
+        }
+        out.push(kept);
+    }
+    out
+}
+
 fn decode_anim_frames(
     frames: image::Frames<'_>,
     max: (u32, u32),
     animated: bool,
 ) -> anyhow::Result<Vec<Frame>> {
     let mut out = Vec::new();
-    for f in frames.take(if animated { MAX_ANIM_FRAMES } else { 1 }) {
+    let limit = if animated { MAX_RAW_ANIM_FRAMES } else { 1 };
+    for f in frames.take(limit) {
         let f = f?;
         let (num, den) = f.delay().numer_denom_ms();
         let ms = num.checked_div(den).unwrap_or(DEFAULT_FRAME_DELAY_MS);
@@ -74,7 +110,11 @@ fn decode_anim_frames(
             image,
         });
     }
-    Ok(out)
+    Ok(if animated {
+        subsample_frames(out, MAX_ANIM_FRAMES)
+    } else {
+        out
+    })
 }
 
 fn static_frame(img: image::DynamicImage, max: (u32, u32)) -> Vec<Frame> {
@@ -226,5 +266,78 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode(b"no soy una imagen", (10, 10), true).is_err());
+    }
+
+    fn make_frames(delays: &[u32]) -> Vec<Frame> {
+        delays
+            .iter()
+            .enumerate()
+            .map(|(i, &delay_ms)| Frame {
+                image: RgbaImage::from_pixel(2, 2, image::Rgba([(i % 256) as u8, 0, 0, 255])),
+                delay_ms,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn subsample_frames_leaves_sequences_within_limit_untouched() {
+        for count in [0usize, 1, 45, 90] {
+            let delays: Vec<u32> = (0..count).map(|i| 20 + (i as u32 % 5) * 10).collect();
+            let out = subsample_frames(make_frames(&delays), 90);
+            assert_eq!(out.len(), count);
+            let out_delays: Vec<u32> = out.iter().map(|f| f.delay_ms).collect();
+            assert_eq!(out_delays, delays);
+        }
+    }
+
+    #[test]
+    fn subsample_frames_caps_above_limit_and_preserves_total_delay() {
+        for count in [91usize, 180, 240, 350] {
+            // Retardos uniformes de 50 ms.
+            let uniform_delays = vec![50u32; count];
+            let expected_uniform = 50u32 * count as u32;
+            let out_uniform = subsample_frames(make_frames(&uniform_delays), 90);
+            assert_eq!(out_uniform.len(), 90);
+            assert_eq!(
+                out_uniform.iter().map(|f| f.delay_ms).sum::<u32>(),
+                expected_uniform
+            );
+            assert_eq!(out_uniform[0].image.get_pixel(0, 0)[0], 0);
+
+            // Retardos variables.
+            let var_delays: Vec<u32> = (0..count)
+                .map(|i| match i % 4 {
+                    0 => 20,
+                    1 => 30,
+                    2 => 100,
+                    _ => 40,
+                })
+                .collect();
+            let expected_var: u32 = var_delays.iter().sum();
+            let out_var = subsample_frames(make_frames(&var_delays), 90);
+            assert!(out_var.len() <= 90 && out_var.len() == 90);
+            assert_eq!(
+                out_var.iter().map(|f| f.delay_ms).sum::<u32>(),
+                expected_var
+            );
+        }
+    }
+
+    #[test]
+    fn decode_subsamples_long_animated_gif_preserving_total_duration() {
+        for (count, expected_ms) in [(120usize, 6000u32), (240usize, 12000u32)] {
+            let bytes = gif_sized(2, 2, count);
+            let d = decode(&bytes, (64, 64), true).expect("gif largo");
+            assert!(
+                d.frames.len() <= 90,
+                "esperados <= 90 fotogramas para {count}, obtuvo {}",
+                d.frames.len()
+            );
+            let total_ms: u32 = d.frames.iter().map(|f| f.delay_ms).sum();
+            assert_eq!(
+                total_ms, expected_ms,
+                "duración total alterada para {count} fotogramas"
+            );
+        }
     }
 }
