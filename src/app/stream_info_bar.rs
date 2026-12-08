@@ -14,6 +14,8 @@ use super::tile::{MAX_TILES, Source, TileStatus};
 use super::{App, Loadable, Page, style, widgets};
 use crate::streamlink;
 
+/// Margen interior de la franja: a los lados, y arriba y abajo.
+pub(super) const INFO_MARGIN: egui::Vec2 = egui::vec2(12.0, 8.0);
 /// Lado del avatar.
 const AVATAR: f32 = 56.0;
 /// Alto de cada fila de botones de la derecha.
@@ -334,13 +336,16 @@ impl App {
         );
         col.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         let about_open = self.cfg.about_open && about_fits;
+        // Cada fila en su propio recuadro de `ROW_H`: con `with_layout` los botones se
+        // centraban en todo el alto que quedaba y la fila de abajo se salía de la franja.
         let row = egui::Layout::right_to_left(egui::Align::Center);
-        let top = col.with_layout(row, |ui| {
+        let row_size = egui::vec2(rect.width(), ROW_H);
+        let top = col.allocate_ui_with_layout(row_size, row, |ui| {
             ui.set_height(ROW_H);
             self.show_chat_button(ui);
             top_row(ui, d, fit, about_open, about_fits, action);
         });
-        let bottom = col.with_layout(row, |ui| {
+        let bottom = col.allocate_ui_with_layout(row_size, row, |ui| {
             ui.set_height(ROW_H);
             bottom_row(ui, d, fit, action);
         });
@@ -816,6 +821,102 @@ mod tests {
             app.broadcaster_types.get("xqc").map(String::as_str),
             Some("")
         );
+    }
+
+    /// Directo con todo lo que puede llevar la franja: verificado, seguido, categoría,
+    /// etiquetas, espectadores y tiempo en directo.
+    fn app_with_full_strip() -> App {
+        let mut app = test_app();
+        app.tiles.push(tile::tests::new_for_test(1, "caseoh_"));
+        let stream = serde_json::json!({
+            "user_id": "1",
+            "user_login": "caseoh_",
+            "user_name": "caseoh_",
+            "game_id": "509658",
+            "game_name": "Just Chatting",
+            "title": "LOSING MY MIND",
+            "viewer_count": 56_500,
+            "started_at": "2026-12-07T10:00:00Z",
+            "tags": ["English", "DropsEnabled"],
+        });
+        let stream = serde_json::from_value(stream).expect("directo");
+        app.stream_info.insert("caseoh_".into(), stream);
+        app.broadcaster_types
+            .insert("caseoh_".into(), "partner".into());
+        let followed = serde_json::json!([{
+            "broadcaster_id": "1",
+            "broadcaster_login": "caseoh_",
+            "broadcaster_name": "caseoh_",
+        }]);
+        app.followed = serde_json::from_value(followed).expect("seguidos");
+        app
+    }
+
+    /// Dibuja la franja como el reproductor (alto `INFO_H` con su margen) y devuelve su
+    /// interior (sin el margen) y cada texto pintado con su recuadro de tinta.
+    fn strip_texts(app: &mut App, width: f32) -> (egui::Rect, Vec<(String, egui::Rect)>) {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &app.cfg);
+        let size = egui::vec2(width, super::super::layout::INFO_H);
+        let strip = egui::Rect::from_min_size(egui::pos2(0.0, 600.0), size);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+        let mut texts = Vec::new();
+        // Un contexto nuevo repinta sus dos primeros fotogramas: se mira el tercero.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.strip(ui, strip, style::panel(), INFO_MARGIN, |a, ui| {
+                    a.draw_info(ui, 0, true)
+                });
+            });
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        (strip.shrink2(INFO_MARGIN), texts)
+    }
+
+    #[test]
+    fn every_row_of_the_strip_is_drawn_inside_it() {
+        let viewers = format!("👤 {}", helix::compact_number(56_500));
+        let always = [
+            "caseoh_",
+            "LOSING MY MIND",
+            "Just Chatting",
+            "English",
+            "EN DIRECTO",
+        ];
+        let wide = ["ℹ Acerca de", "♥ Siguiendo", "🔗 Compartir"];
+        for (width, labels) in [(1178.0, &wide[..]), (640.0, &[][..])] {
+            let mut app = app_with_full_strip();
+            let (inner, texts) = strip_texts(&mut app, width);
+            let expected = always
+                .iter()
+                .chain(labels)
+                .copied()
+                .chain([viewers.as_str()]);
+            for text in expected {
+                let found = texts.iter().find(|(t, _)| t == text);
+                let Some((_, rect)) = found else {
+                    panic!("«{text}» no se dibuja a {width} px: {texts:?}");
+                };
+                assert!(
+                    inner.expand(0.5).contains_rect(*rect),
+                    "«{text}» se sale del interior de la franja {inner:?} a {width} px: {rect:?}"
+                );
+            }
+        }
     }
 
     #[test]

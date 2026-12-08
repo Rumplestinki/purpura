@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::mosaic::TileAction;
+use super::stream_info_bar::INFO_MARGIN;
 use super::tile::{Tile, TileStatus};
 use super::{App, layout, style, widgets};
 
@@ -39,78 +40,19 @@ impl App {
         let focused = self.focused.min(self.tiles.len().saturating_sub(1));
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        // En modo cine no hay franja de información: todo el sitio es para el vídeo.
-        let theater = self.theater_active();
         let overlay = self.overlay_controls_active(focused);
-        let controls_h = if overlay { 0.0 } else { layout::CONTROLS_H };
-        let info_h = if theater { 0.0 } else { layout::INFO_H };
         let about_fits = layout::about_height_for(full.height(), !overlay);
-        let about_h = about_fits.filter(|_| self.cfg.about_open && !theater);
-        let login = self
-            .tiles
-            .get(focused)
-            .and_then(|t| t.source.as_ref())
-            .map(|s| s.login().to_string())
-            .unwrap_or_default();
-        let video_room = full.height() - info_h - controls_h - about_h.unwrap_or(0.0);
-        // Un solo vídeo más estrecho que la zona: la información va justo debajo, sin franjas.
-        let spare = match (theater, self.tiles.as_slice()) {
-            (false, [t]) => {
-                let aspect = t
-                    .props()
-                    .video
-                    .filter(|(w, h)| *w > 0 && *h > 0)
-                    .map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
-                layout::spare_below_video(full.width(), video_room, aspect)
-            }
-            _ => 0.0,
+        let login = self.tile_login(focused);
+        let parts = layout::WatchParts {
+            // En modo cine no hay franja de información: todo el sitio es para el vídeo.
+            theater: self.theater_active(),
+            fixed_controls: !overlay,
+            about: about_fits.filter(|_| self.cfg.about_open && !login.is_empty()),
+            aspect: self.single_video_aspect(),
         };
-        let row = |top: f32, h: f32| {
-            egui::Rect::from_min_size(egui::pos2(full.left(), top), egui::vec2(full.width(), h))
-        };
-        let area = row(full.top(), video_room - spare);
-        let info_top = if overlay {
-            area.bottom()
-        } else {
-            let controls_rect = row(area.bottom(), layout::CONTROLS_H);
-            self.strip(
-                ui,
-                controls_rect,
-                style::panel(),
-                egui::vec2(8.0, 4.0),
-                |a, ui| a.draw_controls(ui, focused),
-            );
-            controls_rect.bottom()
-        };
-        let info_rect = row(info_top, info_h);
-        // «Acerca de» aprovecha también el hueco que sobra bajo el vídeo.
-        let about_rect = egui::Rect::from_min_max(
-            egui::pos2(full.left(), info_rect.bottom()),
-            full.right_bottom(),
-        );
-        if info_h > 0.0 {
-            self.strip(
-                ui,
-                info_rect,
-                style::panel(),
-                egui::vec2(12.0, 8.0),
-                |a, ui| a.draw_info(ui, focused, about_fits.is_some()),
-            );
-        }
-        if about_h.is_some() && !login.is_empty() {
-            self.strip(
-                ui,
-                about_rect,
-                style::bg(),
-                egui::vec2(16.0, 12.0),
-                |a, ui| a.draw_about_strip(ui, &login),
-            );
-            ui.painter().hline(
-                about_rect.x_range(),
-                about_rect.top(),
-                egui::Stroke::new(1.0, style::border()),
-            );
-        }
+        let split = layout::WatchSplit::compute(full.width(), full.height(), parts);
+        let area = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), split.video));
+        self.draw_below_video(ui, area, split, focused, about_fits.is_some(), &login);
         ui.painter().rect_filled(area, 0, Color32::BLACK);
         self.draw_tiles(ui, area);
         self.end_placement();
@@ -120,6 +62,65 @@ impl App {
         } else {
             self.suspend_video_overlay();
         }
+    }
+
+    /// Bajo `area` (la zona del vídeo) y con los altos de `split`: la barra fija de controles,
+    /// la franja de información y «Acerca de».
+    fn draw_below_video(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: egui::Rect,
+        split: layout::WatchSplit,
+        focused: usize,
+        about_fits: bool,
+        login: &str,
+    ) {
+        let row = |top: f32, h: f32| {
+            egui::Rect::from_min_size(egui::pos2(area.left(), top), egui::vec2(area.width(), h))
+        };
+        let controls = row(area.bottom(), split.controls);
+        let info = row(controls.bottom(), split.info);
+        let about = row(info.bottom(), split.about);
+        if split.controls > 0.0 {
+            self.strip(
+                ui,
+                controls,
+                style::panel(),
+                egui::vec2(8.0, 4.0),
+                |a, ui| a.draw_controls(ui, focused),
+            );
+        }
+        if split.info > 0.0 {
+            self.strip(ui, info, style::panel(), INFO_MARGIN, |a, ui| {
+                a.draw_info(ui, focused, about_fits)
+            });
+        }
+        if split.about > 0.0 {
+            self.strip(ui, about, style::bg(), egui::vec2(16.0, 12.0), |a, ui| {
+                a.draw_about_strip(ui, login)
+            });
+            let stroke = egui::Stroke::new(1.0, style::border());
+            ui.painter().hline(about.x_range(), about.top(), stroke);
+        }
+    }
+
+    /// Canal del recuadro `idx` (vacío si no hay nada).
+    fn tile_login(&self, idx: usize) -> String {
+        self.tiles
+            .get(idx)
+            .and_then(|t| t.source.as_ref())
+            .map(|s| s.login().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Proporción (ancho/alto) del vídeo cuando hay uno solo, 16:9 mientras no se sabe;
+    /// `None` en el mosaico.
+    fn single_video_aspect(&self) -> Option<f32> {
+        let [t] = self.tiles.as_slice() else {
+            return None;
+        };
+        let video = t.props().video.filter(|(w, h)| *w > 0 && *h > 0);
+        Some(video.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32))
     }
 
     pub(super) fn draw_fullscreen(&mut self, ui: &mut egui::Ui) {
