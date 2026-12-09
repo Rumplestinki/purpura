@@ -39,7 +39,7 @@ pub(super) fn can_reply_to_line(
     focused_channel: Option<&str>,
     tag: Option<&str>,
 ) -> bool {
-    if line.kind == LineKind::System
+    if matches!(line.kind, LineKind::System | LineKind::Moderation)
         || line.notice.is_some()
         || line.deleted
         || line.id.is_empty()

@@ -402,11 +402,16 @@ pub(super) fn draw_line_with_ctx(
     let row_resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         if let Some(sys) = &line.system_text {
+            let color = if line.kind == LineKind::Moderation {
+                style::TEXT_DIM
+            } else {
+                style::accent()
+            };
             ui.label(
                 RichText::new(sys)
                     .italics()
                     .size(ctx.font - 1.0)
-                    .color(style::accent()),
+                    .color(color),
             );
         }
         if line.text.is_empty() && line.display.is_empty() {
@@ -427,7 +432,7 @@ fn line_background(line: &ChatLine) -> Option<Color32> {
         Some(style::MENTION_BG)
     } else if line.highlight {
         Some(style::highlight_bg())
-    } else if line.kind == LineKind::System {
+    } else if matches!(line.kind, LineKind::System | LineKind::Moderation) {
         Some(Color32::from_rgb(30, 26, 44))
     } else {
         None
@@ -1069,5 +1074,79 @@ mod tests {
             has_orig_bg,
             "el aviso desconocido debe ir resaltado con el fondo de sistema"
         );
+    }
+
+    #[test]
+    fn moderation_notices_render_in_secondary_gray_italics_not_accent() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chats
+            .insert("canal".into(), ChannelChat::new("canal", 1.0));
+        app.handle_chat(crate::chat::ChatEvent::ClearAll {
+            channel: "canal".into(),
+        });
+        app.handle_chat(crate::chat::ChatEvent::ClearUser {
+            channel: "canal".into(),
+            login: "k4l3si".into(),
+            seconds: Some(14_400),
+        });
+        app.handle_chat(crate::chat::ChatEvent::ClearUser {
+            channel: "canal".into(),
+            login: "mohcursedragon".into(),
+            seconds: None,
+        });
+
+        let lines: Vec<ChatLine> = app.chats["canal"].lines.iter().cloned().collect();
+        assert_eq!(lines.len(), 3);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let lctx = LineRenderCtx {
+            font: 14.0,
+            is_mod: false,
+            margin: 1,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            focused_channel: Some("canal"),
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for line in &lines {
+                let _ = draw_line_with_ctx(ui, line, &lctx, &mut images);
+            }
+        });
+        out.textures_delta.clear();
+
+        for expected in [
+            "Un moderador limpió el chat.",
+            "k4l3si ha sido expulsado temporalmente durante 4 horas.",
+            "mohcursedragon ha sido baneado permanentemente.",
+        ] {
+            let fmt = out.shapes.iter().find_map(|c| {
+                if let egui::Shape::Text(ts) = &c.shape
+                    && ts.galley.job.text == expected
+                {
+                    ts.galley.job.sections.first().map(|s| s.format.clone())
+                } else {
+                    None
+                }
+            });
+            let fmt = fmt.unwrap_or_else(|| panic!("no se pintó «{expected}»"));
+            assert_eq!(
+                fmt.color,
+                style::TEXT_DIM,
+                "«{expected}» debe ir en gris secundario (TEXT_DIM), no en morado"
+            );
+            assert!(fmt.italics, "«{expected}» debe ir en cursiva");
+        }
     }
 }

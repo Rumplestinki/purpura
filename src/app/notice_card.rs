@@ -90,13 +90,14 @@ pub(super) fn draw_notice_card(
         .fill(tint_surface(vis.accent, 0.14))
         .corner_radius(4)
         .inner_margin(egui::Margin {
-            left: 11,
-            right: 8,
-            top: 6,
-            bottom: 6,
+            left: 13,
+            right: 10,
+            top: 8,
+            bottom: 8,
         });
     let resp = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 2.0;
         draw_notice_header(ui, line, notice, ctx, vis, author_color, &mut action);
         if has_body {
             draw_notice_body(ui, line, notice, ctx, images, author_color, &mut action);
@@ -117,6 +118,10 @@ fn draw_notice_header(
 ) {
     let font = ctx.font;
     let header_text = line.system_text.as_deref().unwrap_or_default();
+    if let Some(plan) = notice.subscription_plan() {
+        draw_subscription_header(ui, line, header_text, plan.label(), ctx, vis, action);
+        return;
+    }
     let title = notice.title();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
@@ -127,7 +132,12 @@ fn draw_notice_header(
             widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
         }
         if !vis.icon.is_empty() {
-            ui.label(RichText::new(vis.icon).size(font));
+            let icon = if vis.icon == "👑" {
+                RichText::new(vis.icon).size(font).color(vis.accent)
+            } else {
+                RichText::new(vis.icon).size(font)
+            };
+            ui.label(icon);
         }
         if notice.shows_sender_in_header() && !line.display.is_empty() {
             draw_clickable_author(ui, line, author_color, font, false, action);
@@ -148,6 +158,88 @@ fn draw_notice_header(
         );
         ui.label(RichText::new(header_text).size(font).color(style::TEXT));
     }
+}
+
+/// Cabecera de suscripción al estilo de Twitch:
+/// fila 1 con corona morada y nombre en negrita (`TEXT`), fila 2 con el texto ajustado al ancho
+/// y realce en «suscrito» (negrita) y el plan (acento subrayado, no clicable).
+fn draw_subscription_header(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    header_text: &str,
+    plan_label: &str,
+    ctx: &NoticeRenderCtx<'_>,
+    vis: NoticeVisual,
+    action: &mut LineAction,
+) {
+    let font = ctx.font;
+    ui.scope(|ui| {
+        // Sin interact_size.y de 28 px: la fila 1 se ajusta a la altura real del texto, como Twitch.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 1.0);
+            if ctx.show_timestamps {
+                ui.label(widgets::dim(line.time.format("%H:%M").to_string()).size(font - 3.0));
+            }
+            if let Some(channel) = ctx.tag {
+                widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
+            }
+            if !vis.icon.is_empty() {
+                ui.label(RichText::new(vis.icon).size(font).color(vis.accent));
+            }
+            if !line.display.is_empty() {
+                draw_clickable_author(ui, line, style::TEXT, font, false, action);
+            }
+        });
+    });
+    if !header_text.is_empty() {
+        let job = subscription_header_job(header_text, plan_label, font);
+        ui.add(egui::Label::new(job).wrap());
+    }
+}
+
+/// Construye el `LayoutJob` de la fila de suscripción, resaltando «suscrito» en negrita y
+/// `plan_label` («Prime», «Nivel 1»…) en morado de acento subrayado.
+fn subscription_header_job(text: &str, plan_label: &str, font: f32) -> egui::text::LayoutJob {
+    let normal = egui::TextFormat::simple(egui::FontId::proportional(font), style::TEXT);
+    let bold = egui::TextFormat::simple(style::bold_font(font), style::TEXT);
+    let accent = style::accent_soft();
+    let plan_fmt = egui::TextFormat {
+        font_id: egui::FontId::proportional(font),
+        color: accent,
+        underline: egui::Stroke::new(1.0, accent),
+        ..Default::default()
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    let mut rest = text;
+
+    if let Some(idx) = rest.find("suscrito") {
+        let (before, after_start) = rest.split_at(idx);
+        let (word, after) = after_start.split_at("suscrito".len());
+        if !before.is_empty() {
+            job.append(before, 0.0, normal.clone());
+        }
+        job.append(word, 0.0, bold);
+        rest = after;
+    }
+
+    if !plan_label.is_empty()
+        && let Some(idx) = rest.find(plan_label)
+    {
+        let (before, after_start) = rest.split_at(idx);
+        let (plan, after) = after_start.split_at(plan_label.len());
+        if !before.is_empty() {
+            job.append(before, 0.0, normal.clone());
+        }
+        job.append(plan, 0.0, plan_fmt);
+        rest = after;
+    }
+
+    if !rest.is_empty() {
+        job.append(rest, 0.0, normal);
+    }
+    job
 }
 
 /// Texto de la cabecera: los anuncios lo llevan en negrita con su color.
@@ -554,5 +646,187 @@ mod tests {
             texts.iter().any(|t| t == "Sorteo en 5 minutos"),
             "texto del anuncio: {texts:?}"
         );
+    }
+
+    fn render_notice_shapes(line: &ChatLine, width: f32) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::Config::default();
+        style::apply(&ctx, &cfg);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let empty_badges = BadgeMap::new();
+        let notice_ctx = NoticeRenderCtx {
+            font: 14.0,
+            show_timestamps: false,
+            show_badges: false,
+            tag: None,
+            channel_badges: None,
+            global_badges: &empty_badges,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(width);
+                draw_notice_card(
+                    ui,
+                    line,
+                    line.notice.as_ref().unwrap(),
+                    &notice_ctx,
+                    &mut images,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    fn find_text_shape<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> &'a egui::epaint::TextShape {
+        shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if ts.galley.job.text == needle => Some(ts),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no se encontró el texto «{needle}»"))
+    }
+
+    fn section_format_for<'a>(
+        ts: &'a egui::epaint::TextShape,
+        slice: &str,
+    ) -> &'a egui::TextFormat {
+        let text = &ts.galley.job.text;
+        ts.galley
+            .job
+            .sections
+            .iter()
+            .find(|s| {
+                let range = s.byte_range.start.0..s.byte_range.end.0;
+                &text[range] == slice
+            })
+            .map(|s| &s.format)
+            .unwrap_or_else(|| {
+                panic!(
+                    "falta la sección «{slice}» en {:?} ({:?})",
+                    text,
+                    ts.galley
+                        .job
+                        .sections
+                        .iter()
+                        .map(|s| &text[s.byte_range.start.0..s.byte_range.end.0])
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    #[test]
+    fn subscription_card_renders_twitch_two_row_layout_and_highlights() {
+        let mut line = super::super::chat_store::make_system_line("canal", "");
+        line.display = "janpar7".into();
+        line.login = "janpar7".into();
+        line.color = Some([255, 64, 64]);
+        line.notice = Some(ChatNotice::Sub {
+            plan: SubPlan::Prime,
+        });
+        line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+        let shapes = render_notice_shapes(&line, 320.0);
+        let crown = find_text_shape(&shapes, "👑");
+        let author = find_text_shape(&shapes, "janpar7");
+        let sub = find_text_shape(&shapes, "se ha suscrito con Prime.");
+
+        // Fila 1: corona morada + nombre en negrita con el color de texto principal (no rojo).
+        assert_eq!(
+            crown.galley.job.sections[0].format.color,
+            style::accent(),
+            "la corona debe ir en morado de acento"
+        );
+        let author_fmt = &author.galley.job.sections[0].format;
+        assert_eq!(author_fmt.font_id, style::bold_font(14.0));
+        assert_eq!(
+            author_fmt.color,
+            style::TEXT,
+            "el nombre en la tarjeta de suscripción debe usar TEXT, no el color del usuario"
+        );
+
+        // Fila 2: debajo del nombre, no en la misma línea.
+        assert!(
+            sub.visual_bounding_rect().top() >= author.visual_bounding_rect().bottom() - 1.0,
+            "el texto de suscripción ({:?}) debe ir debajo del nombre ({:?})",
+            sub.visual_bounding_rect(),
+            author.visual_bounding_rect()
+        );
+
+        // Realce: «suscrito» en negrita y «Prime» en morado de acento subrayado.
+        let bold_fmt = section_format_for(sub, "suscrito");
+        assert_eq!(bold_fmt.font_id, style::bold_font(14.0));
+        assert_eq!(bold_fmt.color, style::TEXT);
+        assert_eq!(bold_fmt.underline.width, 0.0);
+
+        let plan_fmt = section_format_for(sub, "Prime");
+        assert_eq!(plan_fmt.color, style::accent_soft());
+        assert!(plan_fmt.underline.width > 0.0);
+        assert_eq!(plan_fmt.underline.color, style::accent_soft());
+
+        let prefix_fmt = section_format_for(sub, "se ha ");
+        assert_eq!(prefix_fmt.color, style::TEXT);
+        assert_eq!(prefix_fmt.underline.width, 0.0);
+    }
+
+    #[test]
+    fn resub_card_highlights_suscrito_and_every_plan_tier_with_user_message() {
+        for (plan, label) in [
+            (SubPlan::Prime, "Prime"),
+            (SubPlan::Tier1, "Nivel 1"),
+            (SubPlan::Tier2, "Nivel 2"),
+            (SubPlan::Tier3, "Nivel 3"),
+        ] {
+            let mut line = super::super::chat_store::make_system_line("canal", "");
+            line.display = "Luis".into();
+            line.login = "luis".into();
+            line.color = Some([80, 230, 120]);
+            line.text = "vamos equipo".into();
+            line.tokens = vec![Token::Text("vamos equipo".into())];
+            line.notice = Some(ChatNotice::Resub {
+                plan,
+                cumulative_months: 4,
+                streak_months: Some(2),
+            });
+            let expected = format!("se ha suscrito con {label}. ¡Lleva 4 meses! Racha de 2 meses.");
+            line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
+
+            let shapes = render_notice_shapes(&line, 320.0);
+            let author = find_text_shape(&shapes, "Luis");
+            let sub = find_text_shape(&shapes, &expected);
+            let body = find_text_shape(&shapes, "vamos equipo");
+
+            assert_eq!(author.galley.job.sections[0].format.color, style::TEXT);
+            assert!(
+                sub.visual_bounding_rect().top() >= author.visual_bounding_rect().bottom() - 1.0,
+                "fila 2 debajo del nombre para {label}"
+            );
+            assert!(
+                body.visual_bounding_rect().top() >= sub.visual_bounding_rect().bottom() - 1.0,
+                "mensaje del usuario debajo de fila 2 para {label}"
+            );
+
+            let bold_fmt = section_format_for(sub, "suscrito");
+            assert_eq!(bold_fmt.font_id, style::bold_font(14.0));
+
+            let plan_fmt = section_format_for(sub, label);
+            assert_eq!(plan_fmt.color, style::accent_soft());
+            assert!(plan_fmt.underline.width > 0.0);
+        }
     }
 }

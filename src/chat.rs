@@ -34,8 +34,10 @@ pub enum Token {
 pub enum LineKind {
     Normal,
     Action,
-    /// Suscripciones, raids, regalos… (USERNOTICE).
+    /// Suscripciones, raids, regalos y avisos del sistema.
     System,
+    /// Avisos de moderación (expulsiones, baneos y limpieza del chat).
+    Moderation,
 }
 
 /// Autor y texto original del mensaje al que responde una línea del chat.

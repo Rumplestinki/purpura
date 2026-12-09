@@ -154,6 +154,14 @@ impl ChatNotice {
             _ => None,
         }
     }
+
+    /// Plan de suscripción para avisos de suscripción nueva o renovada.
+    pub fn subscription_plan(&self) -> Option<&SubPlan> {
+        match self {
+            Self::Sub { plan } | Self::Resub { plan, .. } => Some(plan),
+            _ => None,
+        }
+    }
 }
 
 /// Formatea un entero con separador de miles con punto (estilo español): `1234` → `"1.234"`.
@@ -734,6 +742,43 @@ mod tests {
         assert_eq!(unknown.title(), None);
         assert!(!ChatNotice::Unraid.shows_sender_in_header());
         assert_eq!(ChatNotice::NewChatter.points(), None);
+    }
+
+    #[test]
+    fn subscription_plan_identifies_new_and_renewed_subs_only() {
+        for plan in [
+            SubPlan::Prime,
+            SubPlan::Tier1,
+            SubPlan::Tier2,
+            SubPlan::Tier3,
+        ] {
+            let sub = ChatNotice::Sub { plan: plan.clone() };
+            assert_eq!(sub.subscription_plan(), Some(&plan));
+
+            let resub = ChatNotice::Resub {
+                plan: plan.clone(),
+                cumulative_months: 4,
+                streak_months: Some(2),
+            };
+            assert_eq!(resub.subscription_plan(), Some(&plan));
+        }
+
+        let non_subs = [
+            ChatNotice::SubGift {
+                plan: SubPlan::Tier1,
+                recipient: "Pepe".into(),
+                anonymous: false,
+            },
+            ChatNotice::Raid { viewers: 50 },
+            ChatNotice::Announcement { color: None },
+            ChatNotice::NewChatter,
+            ChatNotice::Unknown {
+                msg_id: "otro".into(),
+            },
+        ];
+        for notice in &non_subs {
+            assert_eq!(notice.subscription_plan(), None, "{notice:?}");
+        }
     }
 
     #[test]
