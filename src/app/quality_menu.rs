@@ -4,9 +4,12 @@
 use eframe::egui::{self, Color32, Sense};
 
 use super::{modes, style, widgets};
+use crate::streamlink;
 
 /// Calidad automática por defecto de Streamlink.
 pub(super) const BEST_QUALITY: &str = "best";
+/// Alias de Streamlink para la calidad más baja, con el que acaba la cadena de respaldo.
+const WORST_QUALITY: &str = "worst";
 
 /// Ancho del contenido del menú vertical de calidad (puntos).
 const QUALITY_MENU_W: f32 = 220.0;
@@ -56,6 +59,7 @@ pub(super) enum MenuPlace {
 }
 
 /// Datos de entrada para dibujar el menú vertical de calidad de un reproductor.
+#[derive(Clone, Copy)]
 pub(super) struct QualityMenu<'a> {
     pub tile_idx: usize,
     pub qualities: &'a [String],
@@ -128,6 +132,54 @@ pub(super) fn quality_label(q: &str) -> String {
 /// Etiqueta completa de una calidad dentro del menú vertical desplegable.
 fn quality_option_label(q: &str) -> String {
     format_quality_label(q, true)
+}
+
+/// Calidad que se ve al pedir `requested` a una fuente con `qualities`: la misma regla con la
+/// que se le pide a Streamlink (`streamlink::quality_fallbacks`), la primera de esa cadena que
+/// exista, con «best» la más alta y «worst» la más baja. Sin calidades conocidas, la pedida.
+pub(super) fn seen_quality<'a>(requested: &'a str, qualities: &'a [String]) -> &'a str {
+    if qualities.is_empty() {
+        return requested;
+    }
+    let chain = streamlink::quality_fallbacks(requested);
+    chain
+        .split(',')
+        .map(str::trim)
+        .find_map(|q| match q {
+            BEST_QUALITY => ranked_end(qualities, true),
+            WORST_QUALITY => ranked_end(qualities, false),
+            _ => qualities.iter().find(|have| have.as_str() == q),
+        })
+        .map_or(requested, String::as_str)
+}
+
+/// La calidad de vídeo más alta (`best`) o más baja de `qualities`; «Sólo audio» sólo si no
+/// hay ninguna de vídeo, como los alias «best» y «worst» de Streamlink.
+fn ranked_end(qualities: &[String], best: bool) -> Option<&String> {
+    let video = qualities
+        .iter()
+        .filter(|q| streamlink::quality_rank(q).0 > 0);
+    let pick = if best {
+        video.max_by_key(|q| streamlink::quality_rank(q))
+    } else {
+        video.min_by_key(|q| streamlink::quality_rank(q))
+    };
+    pick.or_else(|| qualities.first())
+}
+
+/// Etiqueta del botón de calidad: la calidad que se ve (`seen_quality`), no la pedida.
+pub(super) fn seen_quality_label(requested: &str, qualities: &[String]) -> String {
+    quality_label(seen_quality(requested, qualities))
+}
+
+/// Opción con «✓» en una lista que empieza por «Automática (mejor)»: esa si se pidió «best» y,
+/// si no, la calidad que se ve.
+fn marked_option<'a>(requested: &'a str, qualities: &'a [String]) -> &'a str {
+    if requested == BEST_QUALITY {
+        requested
+    } else {
+        seen_quality(requested, qualities)
+    }
 }
 
 /// Opciones del menú de la barra: `BEST_QUALITY` primero seguida de las disponibles.
@@ -256,7 +308,8 @@ fn draw_bar_list(
     action: &mut Option<QualityMenuAction>,
 ) -> Option<egui::Rect> {
     let options = quality_options(menu.qualities);
-    let last = draw_option_rows(ui, options, Some(menu.current), action);
+    let marked = marked_option(menu.current, menu.qualities);
+    let last = draw_option_rows(ui, options, Some(marked), action);
     if menu.manual.is_none() || !menu.is_live {
         return last;
     }
@@ -280,19 +333,23 @@ fn draw_tile_list(
 }
 
 /// En un directo, «Automática» con su regla y sus calidades; en un vídeo, las mismas opciones
-/// que en la barra. Devuelve la última fila.
+/// que en la barra. La marca va en «Automática» si no hay calidad fijada a mano y, si no, en
+/// la que se ve. Devuelve la última fila.
 fn draw_tile_qualities(
     ui: &mut egui::Ui,
     menu: &QualityMenu<'_>,
     action: &mut Option<QualityMenuAction>,
 ) -> Option<egui::Rect> {
     if !menu.is_live {
-        let selected = menu.manual.unwrap_or(menu.current);
+        let selected = marked_option(menu.current, menu.qualities);
         return draw_option_rows(ui, quality_options(menu.qualities), Some(selected), action);
     }
     let auto = draw_auto_row(ui, menu.manual.is_none(), action);
     auto_note(ui);
-    draw_option_rows(ui, tile_options(menu.qualities), menu.manual, action).or(Some(auto.rect))
+    let marked = menu
+        .manual
+        .map(|_| seen_quality(menu.current, menu.qualities));
+    draw_option_rows(ui, tile_options(menu.qualities), marked, action).or(Some(auto.rect))
 }
 
 /// Sección «Calidad de los demás»: una fila por calidad, con «✓» en la de ahora. Devuelve la
@@ -598,35 +655,63 @@ mod tests {
         kind: Kind,
     ) -> (QualityMenuOutput, egui::FullOutput) {
         let qualities = twitch_qualities();
+        let menu = QualityMenu {
+            place: kind.place,
+            others: kind.others,
+            ..bar_menu(&qualities, BEST_QUALITY)
+        };
+        run_menu_with(ctx, time, size, btn, events, menu)
+    }
+
+    /// Un fotograma con el botón de calidad en `btn` y el menú `menu`.
+    fn run_menu_with(
+        ctx: &egui::Context,
+        time: f64,
+        size: egui::Vec2,
+        btn: egui::Rect,
+        events: Vec<egui::Event>,
+        menu: QualityMenu<'_>,
+    ) -> (QualityMenuOutput, egui::FullOutput) {
         let mut menu_out = empty_output();
         let mut out = ctx.run_ui(input(time, size, events), |ui| {
             let resp = ui.put(btn, egui::Button::new("⚙ Auto"));
-            let menu = QualityMenu {
-                place: kind.place,
-                others: kind.others,
-                ..bar_menu(&qualities, BEST_QUALITY)
-            };
             menu_out = draw(&resp, menu);
         });
         out.textures_delta.clear();
         (menu_out, out)
     }
 
-    /// Abre el menú con un clic y deja pasar varios fotogramas (pasada de medida del `Popup`,
-    /// colocación y fundido). Devuelve la salida del último.
+    /// Abre el menú de `kind` con un clic y deja pasar varios fotogramas (pasada de medida
+    /// del `Popup`, colocación y fundido). Devuelve la salida del último.
     fn open_menu_at(
         ctx: &egui::Context,
         size: egui::Vec2,
         btn: egui::Rect,
         kind: Kind,
     ) -> (QualityMenuOutput, egui::FullOutput) {
-        let _ = run_menu_at(ctx, 0.0, size, btn, vec![], kind);
-        let _ = run_menu_at(ctx, 0.1, size, btn, click_events(btn.center()), kind);
+        let qualities = twitch_qualities();
+        let menu = QualityMenu {
+            place: kind.place,
+            others: kind.others,
+            ..bar_menu(&qualities, BEST_QUALITY)
+        };
+        open_menu_with(ctx, size, btn, menu)
+    }
+
+    /// Abre `menu` con un clic en `btn` y deja pasar varios fotogramas, como `open_menu_at`.
+    fn open_menu_with(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        btn: egui::Rect,
+        menu: QualityMenu<'_>,
+    ) -> (QualityMenuOutput, egui::FullOutput) {
+        let _ = run_menu_with(ctx, 0.0, size, btn, vec![], menu);
+        let _ = run_menu_with(ctx, 0.1, size, btn, click_events(btn.center()), menu);
         for t in [0.15, 0.2, 0.6, 1.2] {
-            let _ = run_menu_at(ctx, t, size, btn, vec![], kind);
+            let _ = run_menu_with(ctx, t, size, btn, vec![], menu);
         }
         assert!(is_open(ctx, 0), "el clic debe abrir el menú");
-        run_menu_at(ctx, 2.0, size, btn, vec![], kind)
+        run_menu_with(ctx, 2.0, size, btn, vec![], menu)
     }
 
     /// Botón «⚙ Auto» donde lo pone la app a 1600×900 (área cliente 1584×861) con un solo
@@ -1044,5 +1129,99 @@ mod tests {
             Some(QualityMenuAction::Set("720p60".into())),
             "en fuentes no directas la última fila no debe ser Automática"
         );
+    }
+
+    /// Calidades del directo de lofigirl: 1080p sin «60» y las demás a 30 fps.
+    fn lofi_qualities() -> Vec<String> {
+        [
+            "1080p",
+            "720p30",
+            "480p30",
+            "360p30",
+            "160p30",
+            "audio_only",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn seen_quality_is_the_one_streamlink_falls_back_to() {
+        let lofi = lofi_qualities();
+        // La preferida no existe: se ve, y el botón dice, la primera de la cadena de respaldo.
+        assert_eq!(seen_quality("1080p60", &lofi), "1080p");
+        assert_eq!(seen_quality_label("1080p60", &lofi), "1080p");
+        assert_eq!(seen_quality("720p60", &lofi), "720p30");
+        // La preferida existe: sin cambios.
+        assert_eq!(seen_quality("720p30", &lofi), "720p30");
+        let twitch = twitch_qualities();
+        assert_eq!(seen_quality("1080p60", &twitch), "1080p60");
+        assert_eq!(seen_quality_label("1080p60", &twitch), "1080p60");
+        // «best» («Automática (mejor)»): la más alta.
+        assert_eq!(seen_quality(BEST_QUALITY, &lofi), "1080p");
+        assert_eq!(seen_quality(BEST_QUALITY, &twitch), "1080p60");
+        assert_eq!(seen_quality_label(BEST_QUALITY, &twitch), "1080p60");
+        // «worst» es la más baja de vídeo; «Sólo audio» sólo si se pide.
+        assert_eq!(seen_quality(WORST_QUALITY, &twitch), "160p30");
+        assert_eq!(seen_quality(modes::AUDIO_ONLY, &twitch), modes::AUDIO_ONLY);
+        // Sin las calidades del directo todavía: la pedida, como hasta ahora.
+        assert_eq!(seen_quality("1080p60", &[]), "1080p60");
+        assert_eq!(seen_quality_label(BEST_QUALITY, &[]), "Auto");
+    }
+
+    /// Etiquetas de las filas que llevan «✓» (las que están a su altura) en un fotograma.
+    fn marked_rows(out: &egui::FullOutput) -> Vec<String> {
+        let texts: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    egui::Shape::Text(t.clone()).visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let same_row = |a: egui::Rect, b: egui::Rect| {
+            (a.center().y - b.center().y).abs() < QUALITY_ROW_H / 2.0 && b.left() > a.left()
+        };
+        texts
+            .iter()
+            .filter(|(t, _)| t == "✓")
+            .filter_map(|(_, check)| texts.iter().find(|(t, r)| t != "✓" && same_row(*check, *r)))
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    #[test]
+    fn menu_marks_the_quality_that_is_seen_or_automatic() {
+        let lofi = lofi_qualities();
+        let size = egui::vec2(1584.0, 861.0);
+        // (dónde, pedida, fijada a mano, fila con «✓»)
+        let cases = [
+            (MenuPlace::Bar, "1080p60", None, "1080p"),
+            (MenuPlace::Bar, "720p30", None, "720p30"),
+            (MenuPlace::Bar, BEST_QUALITY, None, "Automática (mejor)"),
+            (MenuPlace::Bar, "1080p60", Some("1080p60"), "1080p"),
+            (MenuPlace::Tile, "1080p60", None, "Automática"),
+            (MenuPlace::Tile, "1080p60", Some("1080p60"), "1080p"),
+        ];
+        for (place, current, manual, want) in cases {
+            let btn = match place {
+                MenuPlace::Bar => real_button_1600(),
+                MenuPlace::Tile => real_header_button_1600(),
+            };
+            let menu = QualityMenu {
+                place,
+                manual,
+                ..bar_menu(&lofi, current)
+            };
+            let (_, full) = open_menu_with(&app_styled_ctx(), size, btn, menu);
+            assert_eq!(
+                marked_rows(&full),
+                vec![want.to_string()],
+                "{place:?}, pedida {current}, a mano {manual:?}"
+            );
+        }
     }
 }

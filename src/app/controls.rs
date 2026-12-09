@@ -12,7 +12,7 @@ use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
 use super::{App, Page, layout, modes, style, widgets};
 
-pub(super) use super::quality_menu::quality_label;
+pub(super) use super::quality_menu::seen_quality_label;
 
 /// Acción diferida: se ejecuta después de dibujar, cuando ya no hay préstamos de la interfaz.
 type Deferred = Box<dyn FnOnce(&mut App)>;
@@ -259,7 +259,7 @@ impl App {
             manual: t.manual_quality.clone(),
             quality_button: !self.quality_in_tile_header(),
             listening,
-            set: layout::ControlSet::for_width(0.0, Controls::default(), false),
+            set: layout::ControlSet::for_width(0.0, Controls::default(), false, false),
             // En pantalla completa no hay chat ni modo cine que cambiar.
             chat_button: !self.fullscreen && self.focused_chat_login().is_some(),
             chat_shown: !self.cfg.chat_hidden,
@@ -270,7 +270,8 @@ impl App {
             theater_on: self.theater_active(),
             listen_button: self.can_listen(idx),
         };
-        bar.set = layout::ControlSet::for_width(ui.available_width(), bar.present(), bar.active);
+        let (w, present) = (ui.available_width(), bar.present());
+        bar.set = layout::ControlSet::for_width(w, present, bar.active, bar.quality_button);
         Some(bar)
     }
 
@@ -602,7 +603,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Ve
     if !bar.quality_button {
         return;
     }
-    let qlabel = quality_label(&bar.quality);
+    let qlabel = seen_quality_label(&bar.quality, menu.qualities);
     let qtext = if bar.set.quality_label {
         format!("⚙ {qlabel}")
     } else {

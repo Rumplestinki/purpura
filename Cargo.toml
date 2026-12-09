@@ -1,6 +1,6 @@
 [package]
 name = "purpura"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "Cliente de escritorio ligero para ver directos de Twitch (no oficial)"
 license = "MIT"

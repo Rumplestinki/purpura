@@ -923,7 +923,7 @@ impl HeaderInfo {
             quality: if t.quality.is_empty() {
                 String::new()
             } else {
-                controls::quality_label(&t.quality)
+                controls::seen_quality_label(&t.quality, &t.qualities)
             },
         }
     }
@@ -1433,7 +1433,11 @@ mod tests {
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1584.0, 700.0));
         let mut out = ctx.run_ui(input, |ui| app.draw_tiles(ui, area));
         out.textures_delta.clear();
-        let label = format!("{} ▾", controls::quality_label(&app.tiles[idx].quality));
+        let t = &app.tiles[idx];
+        let label = format!(
+            "{} ▾",
+            controls::seen_quality_label(&t.quality, &t.qualities)
+        );
         let n = app.tiles.len();
         let cells = if app.cfg.mosaic_featured {
             featured_cells(area, n)
@@ -1530,5 +1534,23 @@ mod tests {
         let texts = open_header_menu(&mut app, 1);
         assert!(texts.iter().any(|t| t == "Automática (mejor)"), "{texts:?}");
         assert!(!texts.iter().any(|t| t == "Automática"), "{texts:?}");
+    }
+
+    #[test]
+    fn header_button_shows_the_quality_that_is_seen_not_the_missing_preferred_one() {
+        // Como lofigirl: pide 1080p60 pero el directo sólo da 1080p, y eso es lo que se ve.
+        let mut app = mosaic_app(2, "1080p60");
+        app.tiles[0].qualities = ["1080p", "720p30", "480p30", "160p30", "audio_only"]
+            .map(String::from)
+            .to_vec();
+        let texts = draw_frame(&mut app, 0.0, vec![]);
+        assert!(texts.iter().any(|t| t == "1080p ▾"), "{texts:?}");
+        // El otro recuadro sí tiene 1080p60: sin cambios.
+        assert!(texts.iter().any(|t| t == "1080p60 ▾"), "{texts:?}");
+        assert_eq!(
+            texts.iter().filter(|t| t.ends_with(" ▾")).count(),
+            2,
+            "{texts:?}"
+        );
     }
 }
