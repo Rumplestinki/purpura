@@ -218,9 +218,11 @@ const BUTTON_W: f32 = 42.0;
 /// Botón de velocidad («1,25×»).
 const SPEED_W: f32 = 60.0;
 /// Lo que nunca sale de la barra con algo en marcha: ▶/⏸, silencio, estado o tiempo
-/// («● EN DIRECTO», «01:02:03 / 02:00:00»), el indicador de carga, el separador, ⚙ y
-/// pantalla completa.
-const ACTIVE_FIXED_W: f32 = 2.0 * BUTTON_W + 124.0 + 24.0 + 13.0 + 2.0 * BUTTON_W;
+/// («● EN DIRECTO», «01:02:03 / 02:00:00»), el indicador de carga, el separador y
+/// pantalla completa. El ⚙, si la barra lo lleva, va aparte (`QUALITY_BUTTON_W`).
+const ACTIVE_FIXED_W: f32 = 2.0 * BUTTON_W + 124.0 + 24.0 + 13.0 + BUTTON_W;
+/// El ⚙ de calidad, que en el mosaico va en la cabecera de cada recuadro y no en la barra.
+const QUALITY_BUTTON_W: f32 = BUTTON_W;
 /// Lo que añade el nombre de la calidad («⚙ 1080p60» frente a «⚙»).
 const QUALITY_LABEL_W: f32 = 60.0;
 
@@ -228,15 +230,21 @@ impl ControlSet {
     /// Reparte `present` para una barra de `width` puntos: por prioridad, mientras quepan;
     /// en cuanto uno no cabe, ese y los siguientes van a «⋯» (que sólo aparece entonces).
     /// `active`: hay algo en marcha (si no, en la barra sólo está pantalla completa).
-    pub fn for_width(width: f32, present: Controls, active: bool) -> Self {
-        let fixed = if active { ACTIVE_FIXED_W } else { BUTTON_W };
+    /// `quality_button`: la barra lleva el ⚙ (un solo directo o «ver solo este»); en el
+    /// mosaico no lo lleva y su ancho queda para los demás controles.
+    pub fn for_width(width: f32, present: Controls, active: bool, quality_button: bool) -> Self {
+        let fixed = match (active, quality_button) {
+            (false, _) => BUTTON_W,
+            (true, true) => ACTIVE_FIXED_W + QUALITY_BUTTON_W,
+            (true, false) => ACTIVE_FIXED_W,
+        };
         let room = width - fixed;
         let wanted: f32 = present.iter().map(Control::width).sum();
         if wanted <= room {
             return Self {
                 bar: present,
                 overflow: Controls::default(),
-                quality_label: active && room - wanted >= QUALITY_LABEL_W,
+                quality_label: active && quality_button && room - wanted >= QUALITY_LABEL_W,
             };
         }
         let mut left = room - BUTTON_W;
@@ -487,7 +495,7 @@ mod tests {
         for present in presents {
             for active in [true, false] {
                 for w in (280..=1800).step_by(20) {
-                    let set = ControlSet::for_width(w as f32, present, active);
+                    let set = ControlSet::for_width(w as f32, present, active, true);
                     for c in Control::ALL {
                         let places = [set.bar.has(c), set.overflow.has(c)];
                         let count = places.iter().filter(|p| **p).count();
@@ -502,25 +510,45 @@ mod tests {
 
     #[test]
     fn controls_leave_the_bar_in_priority_order_and_more_shows_only_when_needed() {
-        let wide = ControlSet::for_width(1600.0, every_control(), true);
+        let wide = ControlSet::for_width(1600.0, every_control(), true, true);
         assert_eq!(wide.bar, every_control());
         assert!(!wide.more() && wide.quality_label);
-        let narrow = ControlSet::for_width(420.0, every_control(), true);
+        let narrow = ControlSet::for_width(420.0, every_control(), true, true);
         assert!(narrow.more() && !narrow.quality_label);
         // ±10 s es lo primero que sale y el modo cine lo último.
         assert!(narrow.overflow.has(Control::Skip));
-        let mid = ControlSet::for_width(700.0, every_control(), true);
+        let mid = ControlSet::for_width(700.0, every_control(), true, true);
         assert!(mid.bar.has(Control::Theater) && mid.overflow.has(Control::Skip));
         // Al estrechar, la barra sólo pierde controles (nunca recupera uno que ya salió).
         let mut prev = wide.bar;
         for w in (280..=1600).rev().step_by(10) {
-            let bar = ControlSet::for_width(w as f32, every_control(), true).bar;
+            let bar = ControlSet::for_width(w as f32, every_control(), true, true).bar;
             assert!(
                 Control::ALL.iter().all(|c| !bar.has(*c) || prev.has(*c)),
                 "{w}"
             );
             prev = bar;
         }
+    }
+
+    #[test]
+    fn mosaic_bar_without_quality_button_gives_its_width_to_the_other_controls() {
+        // Todos los controles piden 444 puntos; lo fijo son 329 con el ⚙ y 287 sin él. A 760
+        // puntos, con el ⚙ ±10 s pasa a «⋯» (como en el mosaico antes de este cambio) y sin él
+        // caben todos.
+        let width = 760.0;
+        let with_gear = ControlSet::for_width(width, every_control(), true, true);
+        assert!(with_gear.more() && with_gear.overflow.has(Control::Skip));
+        let mosaic = ControlSet::for_width(width, every_control(), true, false);
+        assert_eq!(mosaic.bar, every_control());
+        assert!(!mosaic.more(), "sin ⚙ en la barra no hace falta «⋯»");
+        // Sin ⚙ no hay nombre de calidad que poner, aunque sobre sitio.
+        assert!(!ControlSet::for_width(1600.0, every_control(), true, false).quality_label);
+        // Sin nada en marcha la barra sólo lleva pantalla completa, con ⚙ o sin él.
+        assert_eq!(
+            ControlSet::for_width(width, every_control(), false, true),
+            ControlSet::for_width(width, every_control(), false, false)
+        );
     }
 
     #[test]

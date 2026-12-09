@@ -13,7 +13,7 @@ use eframe::egui;
 use super::controls::{self, Timeline};
 use super::controls_overflow::{self, OverflowPick, OverflowState};
 use super::layout::{self, Control, ControlSet, Controls};
-use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction, quality_label};
+use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction, seen_quality_label};
 use super::tile::{Props, Source};
 use super::{App, Event, Page, modes, style, widgets};
 use crate::overlay_win::{
@@ -256,7 +256,7 @@ impl App {
         let speed =
             matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. })).then_some(t.speed);
         let listening = t.quality == modes::AUDIO_ONLY;
-        let quality = t.quality.clone();
+        let qlabel = seen_quality_label(&t.quality, &t.qualities);
         let rewind_minutes = self.cfg.rewind_minutes;
 
         let chat_button = !self.fullscreen && self.focused_chat_login().is_some();
@@ -277,7 +277,7 @@ impl App {
             .with(Control::Volume, true)
             .with(Control::Skip, true);
         let logical_w = (ov_px.w as f32 / ppp).max(1.0);
-        let set = ControlSet::for_width(logical_w, present, true);
+        let set = ControlSet::for_width(logical_w, present, true, !self.quality_in_tile_header());
 
         if !set.more() && controls_overflow::is_open(ctx, focused) {
             egui::Popup::close_id(ctx, controls_overflow::popup_id(focused));
@@ -293,7 +293,7 @@ impl App {
             has_speed: speed.is_some(),
             speed_on: speed.is_some_and(|s| s != 1.0),
             speed_label: speed.map(controls::speed_label).unwrap_or_default(),
-            quality_label: quality_label(&quality),
+            quality_label: qlabel,
             show_quality: !self.quality_in_tile_header(),
             show_quality_label: set.quality_label,
             show_skip: set.bar.has(Control::Skip),
