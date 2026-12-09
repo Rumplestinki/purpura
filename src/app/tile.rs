@@ -178,10 +178,8 @@ pub struct Tile {
     pub(super) log_slot: usize,
     /// Caché en disco confirmada para este tile (al arrancar o tras confirmación IPC en caliente).
     pub(super) disk_cache: bool,
-    /// Calidad fijada manualmente para este recuadro (`None` = automática por tamaño).
+    /// Calidad fijada manualmente para este recuadro (`None` = automática, según su papel).
     pub manual_quality: Option<String>,
-    /// Último ancho físico real del vídeo calculado para este recuadro (px).
-    pub video_px_w: Option<i32>,
     /// Época y estado objetivo (`true` activar, `false` desactivar) de la caché en disco en curso.
     pub(super) disk_cache_pending: Option<(u64, bool)>,
     /// Generación del proceso `mpv` activo en este recuadro para descartar eventos tardíos.
@@ -223,7 +221,6 @@ impl Tile {
             log_slot,
             disk_cache,
             manual_quality: None,
-            video_px_w: None,
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,
@@ -408,7 +405,6 @@ pub(super) mod tests {
             log_slot: 0,
             disk_cache: true,
             manual_quality: None,
-            video_px_w: None,
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,

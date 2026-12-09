@@ -83,6 +83,8 @@ pub struct OverlayViewState {
     pub speed_on: bool,
     pub speed_label: String,
     pub quality_label: String,
+    /// Lleva el ⚙ de calidad (no en el mosaico: allí va en la cabecera de cada recuadro).
+    pub show_quality: bool,
     pub show_quality_label: bool,
     pub show_skip: bool,
     pub show_volume: bool,
@@ -123,6 +125,7 @@ impl Default for OverlayViewState {
             speed_on: false,
             speed_label: "1×".into(),
             quality_label: "Auto".into(),
+            show_quality: true,
             show_quality_label: true,
             show_skip: true,
             show_volume: true,

@@ -184,7 +184,9 @@ pub(super) fn draw(
     popup(&anchor, id, |ui| draw_overflow_body(ui, controls, state)).flatten()
 }
 
-/// Menú «⋯» anclado a un rectángulo concreto (botón en la capa sobre el vídeo).
+/// Menú «⋯» anclado a un rectángulo concreto (botón en la capa sobre el vídeo, que lo abre
+/// con `Popup::open_id`). `open_memory(None)` lo mantiene abierto en la memoria de egui hasta
+/// un clic fuera, Esc o elegir; sin él, egui lo cierra en el fotograma siguiente al de abrirse.
 pub(super) fn draw_at_rect(
     ctx: &egui::Context,
     anchor_rect: egui::Rect,
@@ -193,7 +195,8 @@ pub(super) fn draw_at_rect(
     state: &OverflowState,
 ) -> Option<OverflowPick> {
     let id = popup_id(tile_idx);
-    let p = egui::Popup::new(id, ctx.clone(), anchor_rect, egui::LayerId::background());
+    let p = egui::Popup::new(id, ctx.clone(), anchor_rect, egui::LayerId::background())
+        .open_memory(None);
     show_overflow_popup(p, ctx, |ui| draw_overflow_body(ui, controls, state)).flatten()
 }
 

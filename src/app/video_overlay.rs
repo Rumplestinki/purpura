@@ -12,8 +12,8 @@ use eframe::egui;
 
 use super::controls::{self, Timeline};
 use super::controls_overflow::{self, OverflowPick, OverflowState};
-use super::layout::{self, Control, ControlSet};
-use super::quality_menu::{self, QualityMenu, QualityMenuAction, quality_label};
+use super::layout::{self, Control, ControlSet, Controls};
+use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction, quality_label};
 use super::tile::{Props, Source};
 use super::{App, Event, Page, modes, style, widgets};
 use crate::overlay_win::{
@@ -106,6 +106,13 @@ fn make_sampler(props: Arc<Mutex<Props>>, live: bool, rewind_minutes: u32) -> Ti
             rewind_minutes,
         )))
     })
+}
+
+/// Dónde están, en puntos de egui, los botones ⚙ y «⋯» de la capa.
+#[derive(Debug, Clone, Copy)]
+struct OverlayAnchors {
+    quality: egui::Rect,
+    more: egui::Rect,
 }
 
 fn px_to_egui_rect(r: PixelRect, ppp: f32) -> egui::Rect {
@@ -250,8 +257,6 @@ impl App {
             matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. })).then_some(t.speed);
         let listening = t.quality == modes::AUDIO_ONLY;
         let quality = t.quality.clone();
-        let manual = t.manual_quality.is_some();
-        let qualities = t.qualities.clone();
         let rewind_minutes = self.cfg.rewind_minutes;
 
         let chat_button = !self.fullscreen && self.focused_chat_login().is_some();
@@ -278,8 +283,7 @@ impl App {
             egui::Popup::close_id(ctx, controls_overflow::popup_id(focused));
         }
 
-        let quality_open = quality_menu::is_open(ctx, focused);
-        let more_open = set.more() && controls_overflow::is_open(ctx, focused);
+        let (quality_open, more_open) = self.overlay_menus_open(ctx, focused, set.more());
         let palette = style::palette();
         let state = OverlayViewState {
             paused: props.pause,
@@ -290,6 +294,7 @@ impl App {
             speed_on: speed.is_some_and(|s| s != 1.0),
             speed_label: speed.map(controls::speed_label).unwrap_or_default(),
             quality_label: quality_label(&quality),
+            show_quality: !self.quality_in_tile_header(),
             show_quality_label: set.quality_label,
             show_skip: set.bar.has(Control::Skip),
             show_volume: set.bar.has(Control::Volume),
@@ -421,46 +426,70 @@ impl App {
             w: (30.0 * ppp).round().max(1.0) as i32,
             h: (30.0 * ppp).round().max(1.0) as i32,
         };
+        let anchors = OverlayAnchors {
+            quality: px_to_egui_rect(q_btn_px.unwrap_or(fallback_px), ppp),
+            more: px_to_egui_rect(m_btn_px.unwrap_or(fallback_px), ppp),
+        };
+        let overflow_state = OverflowState {
+            theater_on,
+            chat_shown,
+            chat_fits,
+            listening,
+            speed,
+            volume: props.volume,
+        };
+        let more = more_open.then_some((set.overflow, overflow_state));
+        self.draw_overlay_menus(ctx, focused, anchors, quality_open, more);
+    }
+
+    /// Qué menús de la capa están abiertos: ⚙ (salvo en el mosaico, donde la calidad va en
+    /// la cabecera del recuadro y su menú es otro) y «⋯» (si hay controles que no caben).
+    fn overlay_menus_open(&self, ctx: &egui::Context, focused: usize, more: bool) -> (bool, bool) {
+        let quality = !self.quality_in_tile_header() && quality_menu::is_open(ctx, focused);
+        (quality, more && controls_overflow::is_open(ctx, focused))
+    }
+
+    /// Dibuja en egui, junto a sus botones de la capa, los menús ⚙ y «⋯» que la capa abre con
+    /// `Popup::open_id`, y aplica lo elegido en ellos.
+    fn draw_overlay_menus(
+        &mut self,
+        ctx: &egui::Context,
+        focused: usize,
+        anchors: OverlayAnchors,
+        quality_open: bool,
+        more: Option<(Controls, OverflowState)>,
+    ) {
         if quality_open {
-            let anchor = px_to_egui_rect(q_btn_px.unwrap_or(fallback_px), ppp);
-            let others = (self.tiles.len() > 1).then(|| self.cfg.secondary_quality.clone());
-            let menu = QualityMenu {
-                tile_idx: focused,
-                qualities: &qualities,
-                current: &quality,
-                manual,
-                is_live: live,
-                others: others.as_deref(),
-            };
-            if let Some(action) = quality_menu::draw_at_rect(ctx, anchor, menu).action {
-                match action {
-                    QualityMenuAction::Auto => self.set_auto_quality(focused),
-                    QualityMenuAction::SetPrimary(q) => {
-                        if self.tiles.len() == 1 {
-                            self.cfg.preferred_quality = q.clone();
-                            self.mark_dirty();
-                        }
-                        self.set_manual_quality(focused, &q);
-                    }
-                    QualityMenuAction::SetSecondary(q) => self.set_secondary_quality(q),
-                }
-            }
+            self.draw_overlay_quality_menu(ctx, focused, anchors.quality);
         }
-        if more_open {
-            let anchor = px_to_egui_rect(m_btn_px.unwrap_or(fallback_px), ppp);
-            let overflow_state = OverflowState {
-                theater_on,
-                chat_shown,
-                chat_fits,
-                listening,
-                speed,
-                volume: props.volume,
-            };
-            if let Some(pick) =
-                controls_overflow::draw_at_rect(ctx, anchor, focused, set.overflow, &overflow_state)
-            {
-                self.apply_overflow_pick(focused, pick);
-            }
+        if let Some((controls, state)) = more
+            && let Some(pick) =
+                controls_overflow::draw_at_rect(ctx, anchors.more, focused, controls, &state)
+        {
+            self.apply_overflow_pick(focused, pick);
+        }
+    }
+
+    fn draw_overlay_quality_menu(&mut self, ctx: &egui::Context, idx: usize, anchor: egui::Rect) {
+        let Some(t) = self.tiles.get(idx) else {
+            return;
+        };
+        let (qualities, current) = (t.qualities.clone(), t.quality.clone());
+        let manual = t.manual_quality.clone();
+        let menu = QualityMenu {
+            tile_idx: idx,
+            qualities: &qualities,
+            current: &current,
+            manual: manual.as_deref(),
+            is_live: matches!(t.source, Some(Source::Live { .. })),
+            place: MenuPlace::Bar,
+            others: None,
+        };
+        match quality_menu::draw_at_rect(ctx, anchor, menu).action {
+            Some(QualityMenuAction::Auto) => self.set_auto_quality(idx),
+            Some(QualityMenuAction::Set(q)) => controls::apply_primary_quality(self, idx, &q),
+            Some(QualityMenuAction::SetOthers(q)) => self.set_secondary_quality(q),
+            None => {}
         }
     }
 
@@ -555,5 +584,117 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_pause::test_support::test_app;
+    use crate::app::tile::tests::new_for_test as test_live_tile;
+
+    /// Botones ⚙ y «⋯» de la capa donde los pone a 1600×900 (área cliente 1584×861).
+    fn anchors_1600() -> OverlayAnchors {
+        OverlayAnchors {
+            quality: egui::Rect::from_min_size(egui::pos2(938.0, 769.0), egui::vec2(96.0, 28.0)),
+            more: egui::Rect::from_min_size(egui::pos2(1290.0, 769.0), egui::vec2(32.0, 28.0)),
+        }
+    }
+
+    fn overflow_state() -> OverflowState {
+        OverflowState {
+            theater_on: false,
+            chat_shown: true,
+            chat_fits: true,
+            listening: false,
+            speed: None,
+            volume: 100.0,
+        }
+    }
+
+    /// Un fotograma de lo que `sync_video_overlay` dibuja en egui para la capa: los menús ⚙ y
+    /// «⋯» abiertos, junto a sus botones.
+    fn overlay_frame(app: &mut App, time: f64, events: Vec<egui::Event>) {
+        let ctx = app.bridge.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1584.0, 861.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let overflow = Controls::default()
+            .with(Control::Theater, true)
+            .with(Control::Pip, true);
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            let (quality_open, more_open) = app.overlay_menus_open(&ctx, 0, true);
+            let more = more_open.then_some((overflow, overflow_state()));
+            app.draw_overlay_menus(&ctx, 0, anchors_1600(), quality_open, more);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// Fallo del ⚙ de la barra del reproductor: el menú se abría y se cerraba en el fotograma
+    /// siguiente porque egui lo daba por abandonado. Lo mismo con «⋯».
+    #[test]
+    fn overlay_menus_stay_open_after_the_click_on_the_overlay_until_a_click_outside() {
+        for (action, id) in [
+            (OverlayAction::ToggleQualityMenu, quality_menu::popup_id(0)),
+            (
+                OverlayAction::ToggleMoreMenu,
+                controls_overflow::popup_id(0),
+            ),
+        ] {
+            let mut app = test_app();
+            app.tiles.push(test_live_tile(1, "ibai"));
+            overlay_frame(&mut app, 0.0, vec![]);
+
+            // El clic en el botón de la capa llega como acción de la capa.
+            app.handle_overlay_action(action.clone());
+            for step in 1..=10 {
+                overlay_frame(&mut app, f64::from(step) * 0.05, vec![]);
+                assert!(
+                    egui::Popup::is_id_open(&app.bridge.ctx, id),
+                    "{action:?}: el menú se cerró solo en el fotograma {step}"
+                );
+            }
+
+            // Un clic fuera (sobre el chat) lo cierra.
+            overlay_frame(&mut app, 1.0, click(egui::pos2(1450.0, 300.0)));
+            overlay_frame(&mut app, 1.05, vec![]);
+            assert!(
+                !egui::Popup::is_id_open(&app.bridge.ctx, id),
+                "{action:?}: un clic fuera debe cerrarlo"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_has_no_quality_button_in_the_mosaic() {
+        let mut app = test_app();
+        app.tiles.push(test_live_tile(1, "ibai"));
+        app.tiles.push(test_live_tile(2, "auron"));
+        egui::Popup::open_id(&app.bridge.ctx, quality_menu::popup_id(0));
+        let (quality_open, _) = app.overlay_menus_open(&app.bridge.ctx, 0, false);
+        assert!(
+            !quality_open,
+            "en el mosaico el menú de calidad es el de la cabecera, no el de la capa"
+        );
+        app.solo = Some(2);
+        let (quality_open, _) = app.overlay_menus_open(&app.bridge.ctx, 0, false);
+        assert!(quality_open, "en «ver solo este» vuelve el ⚙ de la barra");
     }
 }
