@@ -1,14 +1,14 @@
 //! Barra de controles del reproductor. Arriba, la línea de tiempo a todo el ancho; debajo,
 //! dos grupos: reproducción, volumen y tiempo a la izquierda; calidad, velocidad, clip y
 //! modos de vista a la derecha. El volumen es gris para no confundirlo con la línea de
-//! tiempo (violeta).
+//! tiempo (violeta). En el mosaico la calidad no va aquí sino en la cabecera de cada recuadro.
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::controls_overflow::{self, OverflowPick, OverflowState};
 use super::layout::{Control, Controls};
 use super::player_actions::{CACHE_START_MARGIN_SECS, GO_LIVE_MARGIN_SECS};
-use super::quality_menu::{self, QualityMenu, QualityMenuAction};
+use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
 use super::{App, Page, layout, modes, style, widgets};
 
@@ -199,7 +199,9 @@ struct Bar {
     live: bool,
     speed: Option<f64>,
     quality: String,
-    manual: bool,
+    manual: Option<String>,
+    /// Lleva el ⚙ de calidad: no en el mosaico, donde va en la cabecera de cada recuadro.
+    quality_button: bool,
     listening: bool,
     set: layout::ControlSet,
     chat_button: bool,
@@ -254,7 +256,8 @@ impl App {
             speed: matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. }))
                 .then_some(t.speed),
             quality: t.quality.clone(),
-            manual: t.manual_quality.is_some(),
+            manual: t.manual_quality.clone(),
+            quality_button: !self.quality_in_tile_header(),
             listening,
             set: layout::ControlSet::for_width(0.0, Controls::default(), false),
             // En pantalla completa no hay chat ni modo cine que cambiar.
@@ -276,8 +279,6 @@ impl App {
             return;
         };
         let qualities = self.tiles[idx].qualities.clone();
-        // En el mosaico, también la calidad de los demás.
-        let others = (self.tiles.len() > 1).then(|| self.cfg.secondary_quality.clone());
         let mut act: Vec<Deferred> = Vec::new();
         let tl = if bar.active {
             compute_timeline(&bar.props, bar.live, self.cfg.rewind_minutes)
@@ -296,9 +297,10 @@ impl App {
                     tile_idx: idx,
                     qualities: &qualities,
                     current: &bar.quality,
-                    manual: bar.manual,
+                    manual: bar.manual.as_deref(),
                     is_live: bar.live,
-                    others: others.as_deref(),
+                    place: MenuPlace::Bar,
+                    others: None,
                 };
                 right_group(ui, &bar, menu, &mut act);
             });
@@ -552,17 +554,17 @@ fn push_quality_action(idx: usize, action: QualityMenuAction, act: &mut Vec<Defe
         QualityMenuAction::Auto => {
             act.push(Box::new(move |a| a.set_auto_quality(idx)));
         }
-        QualityMenuAction::SetPrimary(q) => {
+        QualityMenuAction::Set(q) => {
             act.push(Box::new(move |a| apply_primary_quality(a, idx, &q)));
         }
-        QualityMenuAction::SetSecondary(q) => {
+        QualityMenuAction::SetOthers(q) => {
             act.push(Box::new(move |a| a.set_secondary_quality(q)));
         }
     }
 }
 
 /// Fija la calidad manual del recuadro `idx`; con un único reproductor también actualiza la preferida.
-fn apply_primary_quality(a: &mut App, idx: usize, q: &str) {
+pub(super) fn apply_primary_quality(a: &mut App, idx: usize, q: &str) {
     if a.tiles.len() == 1 {
         a.cfg.preferred_quality = q.to_string();
         a.mark_dirty();
@@ -596,6 +598,9 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Ve
         } else if resp.secondary_clicked() {
             act.push(Box::new(move |a| a.set_speed(idx, 1.0)));
         }
+    }
+    if !bar.quality_button {
+        return;
     }
     let qlabel = quality_label(&bar.quality);
     let qtext = if bar.set.quality_label {

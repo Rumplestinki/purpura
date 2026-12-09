@@ -743,7 +743,7 @@ impl App {
         self.unmute_sole_tile(had_sound);
         if self.tiles.is_empty() {
             self.focused = 0;
-            self.size_debounce.clear();
+            self.roles.clear();
             self.direct_cache.clear();
             let ctx = self.bridge.ctx.clone();
             if self.fullscreen {
@@ -761,8 +761,7 @@ impl App {
             }
             self.focus_tile(self.focused.min(self.tiles.len() - 1));
             if self.tiles.len() == 1 {
-                self.size_debounce.clear();
-                self.requality_for_size(0);
+                self.apply_roles();
             }
         }
         self.prune_chats();
@@ -992,13 +991,13 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_size_passes_after_resize_trigger_only_one_reload() {
-        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_size_qualities`.
+    fn consecutive_role_passes_trigger_only_one_reload() {
+        /// Número de recargas esperadas tras dos pasadas seguidas de `apply_roles`.
         const EXPECTED_RELOADS: usize = 1;
 
-        for (initial_quality, px_w, preferred, secondary, expected_quality) in [
-            ("480p", 900, "best", "480p", "best"),
-            ("best", 500, "best", "480p", "480p"),
+        for (initial_quality, main, preferred, secondary, expected_quality) in [
+            ("480p", true, "best", "480p", "best"),
+            ("best", false, "best", "480p", "480p"),
         ] {
             let mut quality = initial_quality.to_string();
             let mut disk_cache = false;
@@ -1007,7 +1006,7 @@ mod tests {
 
             for _ in 0..2 {
                 if let Some(next_q) =
-                    super::super::mosaic::size_quality(&quality, px_w, preferred, secondary, None)
+                    super::super::mosaic::role_quality(&quality, main, preferred, secondary, None)
                 {
                     apply_source_role_state(&mut quality, &mut disk_cache, next_q, want_disk_cache);
                     reloads += 1;
@@ -1016,7 +1015,7 @@ mod tests {
 
             assert_eq!(
                 reloads, EXPECTED_RELOADS,
-                "dos pasadas seguidas tras cambiar de umbral ({initial_quality} -> {px_w} px) deben lanzar un solo Streamlink"
+                "dos pasadas seguidas tras cambiar de papel ({initial_quality}, principal: {main}) deben lanzar un solo Streamlink"
             );
             assert_eq!(quality, expected_quality);
             assert!(

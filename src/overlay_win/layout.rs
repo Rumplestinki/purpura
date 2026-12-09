@@ -22,6 +22,20 @@ pub(super) struct OverlayLayout {
     pub(super) items: Vec<(ControlHit, D2D_RECT_F)>,
 }
 
+/// Ancho del ⚙ de calidad, o `None` si la barra no lo lleva (en el mosaico la calidad va en la
+/// cabecera de cada recuadro).
+fn quality_button_w(state: &OverlayViewState, s: f32) -> Option<f32> {
+    if !state.show_quality {
+        return None;
+    }
+    let w = if state.show_quality_label {
+        QUALITY_LABEL_BTN_W
+    } else {
+        QUALITY_ICON_BTN_W
+    };
+    Some(w * s)
+}
+
 impl OverlayLayout {
     pub(super) fn compute(w: i32, h: i32, ppp: f32, state: &OverlayViewState, live: bool) -> Self {
         let wf = w.max(1) as f32;
@@ -91,13 +105,10 @@ impl OverlayLayout {
         if state.show_speed && state.has_speed {
             push_right(&mut rx, ControlHit::Speed, SPEED_BTN_W * s);
         }
-        let q_w = if state.show_quality_label {
-            QUALITY_LABEL_BTN_W * s
-        } else {
-            QUALITY_ICON_BTN_W * s
-        };
-        let q_rect = push_right(&mut rx, ControlHit::QualityMenu, q_w);
-        let right_edge = (q_rect.left - gap).max(pad_x);
+        if let Some(q_w) = quality_button_w(state, s) {
+            push_right(&mut rx, ControlHit::QualityMenu, q_w);
+        }
+        let right_edge = rx.max(pad_x);
 
         // Grupo izquierdo, de izquierda a derecha sin pisar al derecho.
         let mut lx = pad_x;

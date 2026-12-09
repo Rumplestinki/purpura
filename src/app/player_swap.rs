@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn growing_or_shrinking_a_tile_during_its_swap_cancels_it() {
+    fn going_back_to_the_old_roles_during_the_swaps_cancels_them() {
         let mut app = test_app();
         app.cfg.preferred_quality = "best".into();
         app.cfg.secondary_quality = "480p".into();
@@ -1222,14 +1222,13 @@ mod tests {
         app.tiles.push(shrunk);
         app.tiles.push(grown);
 
-        // Uno se encogió (best -> 480p) y el otro se agrandó (480p -> best): cambios en curso.
+        // El principal pasó a ser el segundo (best -> 480p y 480p -> best): cambios en curso.
         push_active_swap(&mut app, 50, live_request(1, "ibai", "best", "480p"));
         push_active_swap(&mut app, 51, live_request(2, "gaules", "480p", "best"));
 
-        // Antes de conmutar, el primero se agranda y el segundo se encoge.
-        app.tiles[0].video_px_w = Some(1280);
-        app.tiles[1].video_px_w = Some(500);
-        app.apply_size_qualities();
+        // Antes de conmutar, el primero vuelve a ser el principal (grande arriba).
+        app.cfg.mosaic_featured = true;
+        app.apply_roles();
 
         assert!(app.swaps.active.is_empty(), "ambos cambios sobran");
         assert_eq!(app.swaps.scheduler.active_len(), 0);
