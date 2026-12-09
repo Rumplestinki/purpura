@@ -99,7 +99,40 @@ pub const MAX_CHAT_LINES: usize = 1500;
 /// Tope acotado de memoria mientras el usuario lee el chat en pausa.
 pub const PAUSED_MAX_CHAT_LINES: usize = 2 * MAX_CHAT_LINES;
 
-/// Línea informativa local (avisos del sistema o de moderación).
+/// Formatea una duración de expulsión en la unidad mayor exacta:
+/// días (86 400 s), horas (3 600 s), minutos (60 s) o segundos.
+pub(super) fn format_timeout_duration(seconds: u64) -> String {
+    const UNITS: [(u64, &str, &str); 3] = [
+        (86_400, "día", "días"),
+        (3_600, "hora", "horas"),
+        (60, "minuto", "minutos"),
+    ];
+    if seconds > 0 {
+        for (unit, singular, plural) in UNITS {
+            if seconds.is_multiple_of(unit) {
+                let n = seconds / unit;
+                return format!("{n} {}", if n == 1 { singular } else { plural });
+            }
+        }
+    }
+    format!(
+        "{seconds} {}",
+        if seconds == 1 { "segundo" } else { "segundos" }
+    )
+}
+
+/// Texto legible para una expulsión temporal o un baneo permanente.
+fn format_clear_user(login: &str, seconds: Option<u64>) -> String {
+    match seconds {
+        Some(s) => format!(
+            "{login} ha sido expulsado temporalmente durante {}.",
+            format_timeout_duration(s)
+        ),
+        None => format!("{login} ha sido baneado permanentemente."),
+    }
+}
+
+/// Línea informativa local (avisos del sistema).
 pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
     chat::ChatLine {
         id: format!(
@@ -126,6 +159,13 @@ pub fn make_system_line(channel: &str, text: &str) -> chat::ChatLine {
         highlight: false,
         historical: false,
     }
+}
+
+/// Línea de moderación local (expulsiones, baneos y limpieza del chat).
+pub fn make_moderation_line(channel: &str, text: &str) -> chat::ChatLine {
+    let mut line = make_system_line(channel, text);
+    line.kind = chat::LineKind::Moderation;
+    line
 }
 
 impl ChannelChat {
@@ -366,18 +406,15 @@ impl App {
                     chat.bump_lines();
                 }
                 self.mark_paused_user_deleted(&channel, &login);
-                let what = match seconds {
-                    Some(s) => format!("{login} fue expulsado {s} s."),
-                    None => format!("{login} fue baneado."),
-                };
-                self.system_line(&channel, &what);
+                let what = format_clear_user(&login, seconds);
+                self.moderation_line(&channel, &what);
             }
             ChatEvent::ClearAll { channel } => {
                 if let Some(chat) = self.chats.get_mut(&channel) {
                     chat.clear_lines();
                 }
                 self.resume_pauses_showing(&channel);
-                self.system_line(&channel, "Un moderador limpió el chat.");
+                self.moderation_line(&channel, "Un moderador limpió el chat.");
             }
             ChatEvent::Delete {
                 channel,
@@ -465,6 +502,10 @@ impl App {
         self.push_line(make_system_line(channel, text));
     }
 
+    pub fn moderation_line(&mut self, channel: &str, text: &str) {
+        self.push_line(make_moderation_line(channel, text));
+    }
+
     fn tokenize_line(&self, line: &mut chat::ChatLine) {
         let channel_emotes = self.chats.get(&line.channel).map(|c| &c.emotes);
         let global = &self.global_emotes;
@@ -535,7 +576,13 @@ impl App {
         let Some(chat) = self.chats.get_mut(&channel) else {
             return;
         };
-        if moments_on && line.kind != chat::LineKind::System && !line.historical {
+        if moments_on
+            && !matches!(
+                line.kind,
+                chat::LineKind::System | chat::LineKind::Moderation
+            )
+            && !line.historical
+        {
             let t = chat.joined_at.elapsed().as_secs_f64();
             detected = chat.detector.push(t, chat::keywords(&line.text));
         }
@@ -1165,5 +1212,56 @@ mod tests {
             .expect("sigue en pausa");
         assert!(pv.rows().iter().any(|r| r.id == "msg-190" && r.deleted));
         assert!(pv.rows().iter().any(|r| r.login == "troll" && r.deleted));
+    }
+
+    #[test]
+    fn timeout_duration_uses_largest_exact_unit_with_spanish_plurals() {
+        let cases = [
+            (0, "0 segundos"),
+            (1, "1 segundo"),
+            (90, "90 segundos"),
+            (60, "1 minuto"),
+            (600, "10 minutos"),
+            (3600, "1 hora"),
+            (14400, "4 horas"),
+            (86400, "1 día"),
+            (604800, "7 días"),
+        ];
+        for (secs, want) in cases {
+            assert_eq!(
+                super::format_timeout_duration(secs),
+                want,
+                "duración para {secs} s"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_user_writes_readable_timeout_and_permanent_ban_notices() {
+        let mut app = super::super::chat_pause::test_support::test_app();
+        app.chats
+            .insert("canal".into(), super::ChannelChat::new("canal", 1.0));
+
+        app.handle_chat(crate::chat::ChatEvent::ClearUser {
+            channel: "canal".into(),
+            login: "k4l3si".into(),
+            seconds: Some(14_400),
+        });
+        app.handle_chat(crate::chat::ChatEvent::ClearUser {
+            channel: "canal".into(),
+            login: "mohcursedragon".into(),
+            seconds: None,
+        });
+
+        let lines = &app.chats["canal"].lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].system_text.as_deref(),
+            Some("k4l3si ha sido expulsado temporalmente durante 4 horas.")
+        );
+        assert_eq!(
+            lines[1].system_text.as_deref(),
+            Some("mohcursedragon ha sido baneado permanentemente.")
+        );
     }
 }

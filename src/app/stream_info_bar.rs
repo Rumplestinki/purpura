@@ -18,6 +18,12 @@ use crate::streamlink;
 pub(super) const INFO_MARGIN: egui::Vec2 = egui::vec2(12.0, 8.0);
 /// Lado del avatar.
 const AVATAR: f32 = 56.0;
+/// Distancia del borde del avatar al centro del aro rojo en directo.
+const AVATAR_RING_GAP: f32 = 1.5;
+/// Grosor del aro rojo en directo.
+const AVATAR_RING_STROKE: f32 = 2.5;
+/// Espacio reservado alrededor del avatar para que el aro (con antialiasing) no se recorte.
+const AVATAR_RING_PAD: f32 = 4.0;
 /// Alto de cada fila de botones de la derecha.
 const ROW_H: f32 = 28.0;
 /// Separación entre la columna de la izquierda y la de la derecha.
@@ -579,23 +585,54 @@ fn avatar_block(
     d: &InfoData,
     action: &mut Option<InfoAction>,
 ) {
-    let r = widgets::avatar_large(ui, images, &d.avatar, &d.login, AVATAR)
-        .on_hover_text("Ver canal, vídeos y clips");
-    if r.clicked() {
+    let live_pill = d.on_air.then(|| {
+        let galley =
+            ui.painter()
+                .layout_no_wrap("EN DIRECTO".into(), style::bold_font(9.5), Color32::WHITE);
+        let size = galley.size() + egui::vec2(8.0, 1.0);
+        (galley, size)
+    });
+    let ring_span = AVATAR + 2.0 * AVATAR_RING_PAD;
+    let block_w = match &live_pill {
+        Some((_, size)) => ring_span.max(size.x),
+        None => ring_span,
+    };
+    let bottom_extra = match &live_pill {
+        Some((_, size)) => (1.0 + size.y / 2.0).max(AVATAR_RING_PAD),
+        None => AVATAR_RING_PAD,
+    };
+    let content_h = AVATAR_RING_PAD + AVATAR + bottom_extra;
+    let block_h = ui.available_height().max(content_h);
+
+    let (block_rect, resp) = ui.allocate_exact_size(egui::vec2(block_w, block_h), Sense::click());
+    let resp = resp.on_hover_text("Ver canal, vídeos y clips");
+    if resp.clicked() {
         *action = Some(InfoAction::Channel);
     }
-    if d.on_air {
+
+    let top_slack = ((block_rect.height() - content_h) / 2.0).max(0.0);
+    let avatar_top = block_rect.top() + top_slack + AVATAR_RING_PAD;
+    let avatar_rect = egui::Rect::from_center_size(
+        egui::pos2(block_rect.center().x, avatar_top + AVATAR / 2.0),
+        egui::Vec2::splat(AVATAR),
+    );
+    widgets::paint_avatar_large(ui, images, avatar_rect, &d.avatar, &d.login);
+
+    if let Some((galley, pill_size)) = live_pill {
         let painter = ui.painter();
-        let ring = egui::Stroke::new(2.5, style::LIVE);
-        painter.circle_stroke(r.rect.center(), AVATAR / 2.0 + 1.5, ring);
-        live_badge(painter, r.rect);
+        let ring = egui::Stroke::new(AVATAR_RING_STROKE, style::LIVE);
+        painter.circle_stroke(avatar_rect.center(), AVATAR / 2.0 + AVATAR_RING_GAP, ring);
+        paint_live_badge(painter, avatar_rect, galley, pill_size);
     }
 }
 
 /// «EN DIRECTO» centrado en el borde inferior del avatar, como en Twitch.
-fn live_badge(painter: &egui::Painter, avatar: egui::Rect) {
-    let galley = painter.layout_no_wrap("EN DIRECTO".into(), style::bold_font(9.5), Color32::WHITE);
-    let size = galley.size() + egui::vec2(8.0, 1.0);
+fn paint_live_badge(
+    painter: &egui::Painter,
+    avatar: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    size: egui::Vec2,
+) {
     let center = egui::pos2(avatar.center().x, avatar.bottom() + 1.0);
     let pill = egui::Rect::from_center_size(center, size);
     painter.rect_filled(pill, style::R_TAG, style::LIVE);
@@ -853,14 +890,14 @@ mod tests {
     }
 
     /// Dibuja la franja como el reproductor (alto `INFO_H` con su margen) y devuelve su
-    /// interior (sin el margen) y cada texto pintado con su recuadro de tinta.
-    fn strip_texts(app: &mut App, width: f32) -> (egui::Rect, Vec<(String, egui::Rect)>) {
+    /// interior (sin el margen) y las figuras pintadas con su recorte.
+    fn strip_shapes(app: &mut App, width: f32) -> (egui::Rect, Vec<egui::epaint::ClippedShape>) {
         let ctx = egui::Context::default();
         style::apply(&ctx, &app.cfg);
         let size = egui::vec2(width, super::super::layout::INFO_H);
         let strip = egui::Rect::from_min_size(egui::pos2(0.0, 600.0), size);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
-        let mut texts = Vec::new();
+        let mut shapes = Vec::new();
         // Un contexto nuevo repinta sus dos primeros fotogramas: se mira el tercero.
         for _ in 0..3 {
             let input = egui::RawInput {
@@ -873,18 +910,69 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
-            texts = out
-                .shapes
-                .into_iter()
-                .filter_map(|s| match s.shape {
-                    egui::Shape::Text(t) => {
-                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
-                    }
-                    _ => None,
-                })
-                .collect();
+            shapes = out.shapes;
         }
-        (strip.shrink2(INFO_MARGIN), texts)
+        (strip.shrink2(INFO_MARGIN), shapes)
+    }
+
+    /// Dibuja la franja como el reproductor (alto `INFO_H` con su margen) y devuelve su
+    /// interior (sin el margen) y cada texto pintado con su recuadro de tinta.
+    fn strip_texts(app: &mut App, width: f32) -> (egui::Rect, Vec<(String, egui::Rect)>) {
+        let (inner, shapes) = strip_shapes(app, width);
+        let texts = shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (inner, texts)
+    }
+
+    #[test]
+    fn live_avatar_ring_and_badge_are_not_clipped_inside_strip() {
+        for width in [1178.0, 640.0] {
+            let mut app = app_with_full_strip();
+            let (inner, shapes) = strip_shapes(&mut app, width);
+
+            let ring = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.stroke.color == style::LIVE => {
+                    let r = c.radius + c.stroke.width / 2.0;
+                    Some((
+                        s.clip_rect,
+                        egui::Rect::from_center_size(c.center, egui::Vec2::splat(r * 2.0)),
+                    ))
+                }
+                _ => None,
+            });
+            let (ring_clip, ring_rect) =
+                ring.unwrap_or_else(|| panic!("falta el aro rojo del avatar a {width} px"));
+            assert!(
+                ring_clip.contains_rect(ring_rect),
+                "el aro rojo {ring_rect:?} se recorta contra su clip {ring_clip:?} a {width} px"
+            );
+            assert!(
+                inner.contains_rect(ring_rect),
+                "el aro rojo {ring_rect:?} se sale del interior de la franja {inner:?} a {width} px"
+            );
+
+            let pill = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == style::LIVE => Some((s.clip_rect, r.rect)),
+                _ => None,
+            });
+            let (pill_clip, pill_rect) =
+                pill.unwrap_or_else(|| panic!("falta la etiqueta EN DIRECTO a {width} px"));
+            assert!(
+                pill_clip.contains_rect(pill_rect),
+                "la etiqueta EN DIRECTO {pill_rect:?} se recorta contra su clip {pill_clip:?} a {width} px"
+            );
+            assert!(
+                inner.contains_rect(pill_rect),
+                "la etiqueta EN DIRECTO {pill_rect:?} se sale del interior {inner:?} a {width} px"
+            );
+        }
     }
 
     #[test]

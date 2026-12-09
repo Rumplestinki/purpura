@@ -128,6 +128,17 @@ pub fn paint_avatar(
     paint_avatar_with(ui, images, rect, url, name, true, ImgKind::Avatar);
 }
 
+/// Como [`paint_avatar`], pero con resolución mayor para cabeceras y la franja del directo.
+pub fn paint_avatar_large(
+    ui: &egui::Ui,
+    images: &mut ImageCache,
+    rect: egui::Rect,
+    url: &str,
+    name: &str,
+) {
+    paint_avatar_with(ui, images, rect, url, name, true, ImgKind::AvatarLarge);
+}
+
 fn paint_avatar_with(
     ui: &egui::Ui,
     images: &mut ImageCache,
