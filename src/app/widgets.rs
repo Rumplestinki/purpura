@@ -456,21 +456,6 @@ pub fn search_field(
     width: f32,
 ) -> egui::Response {
     let id = ui.next_auto_id().with("search_field");
-    search_field_with(ui, text, icon, hint, width, id, false).0
-}
-
-/// Como [`search_field`], con un `id` fijo (para saber antes de pintarlo si tiene el foco) y,
-/// si `keep_focus_on_escape`, sin soltar el foco con Esc. Devuelve también el rectángulo del
-/// marco, para colgar debajo una lista.
-pub fn search_field_with(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    icon: &str,
-    hint: &str,
-    width: f32,
-    id: egui::Id,
-    keep_focus_on_escape: bool,
-) -> (egui::Response, egui::Rect) {
     let focused = ui.memory(|m| m.has_focus(id));
     let stroke = if focused {
         egui::Stroke::new(1.0, style::accent())
@@ -503,16 +488,12 @@ pub fn search_field_with(
                         .frame(egui::Frame::NONE)
                         .hint_text(hint)
                         .desired_width(ui.available_width());
-                    let filter = edit.get_event_filter();
-                    ui.add(edit.event_filter(egui::EventFilter {
-                        escape: filter.escape || keep_focus_on_escape,
-                        ..filter
-                    }))
+                    ui.add(edit)
                 },
             )
             .inner
         });
-    (framed.inner, framed.response.rect)
+    framed.inner
 }
 
 /// Deslizador compacto (volumen) con el mismo aspecto que la línea de tiempo.

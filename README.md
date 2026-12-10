@@ -176,6 +176,10 @@ quedó a medias (clic derecho para quitarlo).
   **Siguiendo** añade a tus canales en directo y «Continuar viendo» tres secciones nuevas:
   **vídeos recientes**, **canales en directo que podrían gustarte** (o populares en tu idioma)
   y **próximos directos** de los próximos 7 días.
+- **Buscador de arriba:** sugiere canales al escribir (los que están en directo primero) y
+  acepta nombres o enlaces de twitch.tv. Clic en uno para verlo (o su página, si está
+  desconectado); **clic derecho** o «⊞» para añadirlo al mosaico sin quitar el que ves. Intro
+  sin elegir ninguno, o la lupa, abre la búsqueda completa, donde el clic derecho también añade.
 - **Controles sobre el vídeo:** la barra del reproductor se superpone sobre la parte inferior
   del vídeo al mover el ratón y se oculta sola tras unos segundos sin actividad (se mantiene
   visible al pausar, arrastrar o abrir un menú). Si la ventana es estrecha y no caben todos
@@ -222,7 +226,8 @@ quedó a medias (clic derecho para quitarlo).
   los recientes, con buscador. Al pulsar uno se añade al mensaje; no se envía nada hasta
   que pulsas Intro. Sólo se descargan y animan los emotes que se ven.
 - **Menús sobre el vídeo:** los menús, avisos y descripciones que caen encima del vídeo
-  (p. ej. «#» de la barra lateral) se ven: la ventana del vídeo se recorta debajo.
+  (p. ej. las sugerencias del buscador o el menú de calidad) se ven: la ventana del vídeo se
+  recorta debajo.
 - **Interfaz adaptable:** la barra lateral se reduce a avatares (botón `«`, arrastrando su
   borde o en ventanas estrechas) y el chat se coloca al lado o debajo según dónde el vídeo
   quede más grande.
@@ -251,7 +256,7 @@ quedó a medias (clic derecho para quitarlo).
 | A | Modo escucha (sólo audio) |
 | I | Mostrar u ocultar «Acerca de» bajo el vídeo |
 | Esc | Salir de pantalla completa, flotante, de ver uno solo del mosaico o del modo cine |
-| Retroceso | Página anterior |
+| Retroceso o botón atrás del ratón | Página anterior |
 
 ## Línea de comandos
 

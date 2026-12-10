@@ -694,7 +694,7 @@ impl App {
                             "Esc",
                             "Salir de pantalla completa, flotante, vista sola del mosaico o modo cine",
                         ),
-                        ("Retroceso", "Página anterior"),
+                        ("Retroceso o botón atrás del ratón", "Página anterior"),
                         ("Tab (en el chat)", "Completar emotes y nombres"),
                     ] {
                         ui.label(RichText::new(k).family(style::bold()));

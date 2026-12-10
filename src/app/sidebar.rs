@@ -1,4 +1,4 @@
-//! Barra lateral con el buscador rápido, canales seguidos y recientes.
+//! Barra lateral con los canales seguidos (o los recientes, sin sesión).
 
 use std::collections::HashSet;
 
@@ -93,8 +93,8 @@ impl App {
 
     fn draw_side_lists(&mut self, ui: &mut egui::Ui) {
         let mut actions = SideListActions::default();
-        self.draw_side_open_bar(ui, &mut actions);
         let logged_in = self.logged_in();
+        self.draw_side_header(ui, logged_in);
         egui::ScrollArea::vertical()
             .id_salt("side_scroll")
             .auto_shrink([false, false])
@@ -108,10 +108,17 @@ impl App {
         self.apply_side_list_actions(actions);
     }
 
-    fn draw_side_open_bar(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
+    /// «EN DIRECTO · N» (o «RECIENTES» sin sesión), fijo encima de la lista, con «« para
+    /// reducir la barra a avatares.
+    fn draw_side_header(&mut self, ui: &mut egui::Ui, logged_in: bool) {
+        let title = if logged_in {
+            format!("EN DIRECTO · {}", self.followed_live.len())
+        } else {
+            "RECIENTES".to_string()
+        };
         let mut collapse = false;
         ui.horizontal(|ui| {
-            ui.label(widgets::overline("ABRIR CANAL"));
+            ui.label(widgets::overline(title));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 collapse = ui
                     .add(widgets::ghost_button("«", 15.0))
@@ -122,40 +129,9 @@ impl App {
         if collapse {
             self.set_sidebar_collapsed(true);
         }
-        let row = egui::vec2(ui.available_width(), 28.0);
-        ui.allocate_ui_with_layout(
-            row,
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if ui
-                    .add(widgets::ghost_button("⊞", 14.0))
-                    .on_hover_text("Añadir al mosaico")
-                    .clicked()
-                {
-                    actions.mosaic = Some(self.open_channel_target());
-                }
-                let play = ui
-                    .add(widgets::ghost_button("▶", 13.0))
-                    .on_hover_text("Ver")
-                    .clicked();
-                let width = ui.available_width();
-                let field = self.open_channel_field(ui, width, row.x);
-                if play {
-                    actions.open = Some(self.open_channel_target());
-                } else if let Some(c) = field.chosen {
-                    actions.open = Some(c);
-                }
-            },
-        );
-        self.open_channel_hint(ui);
-        ui.add_space(6.0);
     }
 
     fn draw_side_followed(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
-        ui.label(widgets::overline(format!(
-            "EN DIRECTO · {}",
-            self.followed_live.len()
-        )));
         if self.followed_live.is_empty() {
             ui.label(widgets::dim("Ninguno de tus canales está en directo.").size(12.0));
         }
@@ -247,7 +223,6 @@ impl App {
     }
 
     fn draw_side_recent(&mut self, ui: &mut egui::Ui, actions: &mut SideListActions) {
-        ui.label(widgets::overline("RECIENTES"));
         if self.cfg.recent_channels.is_empty() {
             ui.label(widgets::dim("Aún no has visto ningún canal.").size(12.0));
         }
@@ -272,11 +247,9 @@ impl App {
 
     fn apply_side_list_actions(&mut self, actions: SideListActions) {
         if let Some(c) = actions.open {
-            self.clear_open_input();
             self.open_live(None, &c);
         }
         if let Some(c) = actions.mosaic {
-            self.clear_open_input();
             self.add_to_mosaic(&c);
         }
         if let Some(c) = actions.channel_page {

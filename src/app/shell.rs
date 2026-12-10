@@ -255,6 +255,7 @@ impl App {
     }
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.mouse_back(ctx);
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -296,6 +297,15 @@ impl App {
                 _ => continue,
             };
             self.player_key(None, name, ctx);
+        }
+    }
+
+    /// El botón «atrás» del ratón hace lo mismo que Retroceso (fuera de Watch), también con el
+    /// cursor en un cuadro de texto, como en el navegador.
+    fn mouse_back(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
+        if pressed && self.page != Page::Watch {
+            self.go_back();
         }
     }
 
@@ -358,6 +368,27 @@ impl App {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn mouse_back_button_goes_back_outside_watch() {
+        let mut app = crate::app::chat_pause::test_support::test_app();
+        let ctx = app.bridge.ctx.clone();
+        let start = app.page.clone();
+        app.navigate(Page::Explore);
+        let back = egui::Event::PointerButton {
+            pos: egui::pos2(500.0, 300.0),
+            button: egui::PointerButton::Extra1,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![back],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.handle_shortcuts(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(app.page, start);
+    }
 
     /// Un fotograma a `time` segundos: devuelve la opacidad y la espera de repintado pedida.
     fn frame(ctx: &egui::Context, time: f64, epoch: u64, dur: f32) -> (f32, Duration) {

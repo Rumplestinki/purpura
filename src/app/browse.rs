@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText, Sense};
 
+use super::search_suggest::channel_pick;
 use super::widgets::{self, CardClick, CardData};
 use super::{App, ExploreTab, Loadable, Page, style};
 use crate::config;
@@ -29,179 +30,6 @@ fn empty_streams_message(in_category: bool, language: Option<&str>) -> Option<&'
 }
 
 impl App {
-    pub(super) fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
-        let resp = egui::Panel::top("top_bar")
-            .exact_size(50.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(style::bg())
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui
-                        .add_enabled(self.can_go_back(), widgets::ghost_button("←", 16.0))
-                        .on_hover_text("Atrás (Retroceso)")
-                        .clicked()
-                    {
-                        self.go_back();
-                    }
-                    let bg_idx = ui.painter().add(egui::Shape::Noop);
-                    let logo_frame = egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new("◆").size(18.0).color(style::accent()));
-                                if self.layout.wordmark {
-                                    ui.label(widgets::heading("Purpura", 18.0));
-                                }
-                            });
-                        });
-                    let logo_rect = logo_frame.response.rect;
-                    let logo = ui
-                        .interact(logo_rect, egui::Id::unique("top_bar_logo"), Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Inicio");
-                    let t = ui.ctx().animate_bool_with_time(
-                        logo.id.with("hover"),
-                        logo.hovered(),
-                        style::motion(0.12),
-                    );
-                    if t > 0.0 {
-                        ui.painter().set(
-                            bg_idx,
-                            egui::Shape::rect_filled(
-                                logo_rect,
-                                style::R_CONTROL,
-                                style::hover().gamma_multiply(t),
-                            ),
-                        );
-                    }
-                    if logo.clicked() {
-                        self.navigate(Page::Home);
-                    }
-                    ui.add_space(if self.layout.wordmark { 14.0 } else { 6.0 });
-                    let mut nav_tabs = widgets::TabGroup::new(egui::Id::unique("top_nav_tabs"));
-                    let pages = [("Siguiendo", Page::Following), ("Explorar", Page::Explore)];
-                    for (label, page) in pages {
-                        if widgets::nav_tab(ui, &mut nav_tabs, label, self.page == page, 15.0)
-                            .clicked()
-                        {
-                            self.navigate(page);
-                        }
-                    }
-                    nav_tabs.finish(ui);
-                    ui.add_space(if self.layout.wordmark { 14.0 } else { 6.0 });
-                    let room = ui.available_width() - self.top_bar_right_width() - 12.0;
-                    let search = widgets::search_field(
-                        ui,
-                        &mut self.search_input,
-                        "🔍",
-                        "Buscar canales",
-                        room.clamp(120.0, 300.0),
-                    );
-                    if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        let q = self.search_input.clone();
-                        self.run_search(q);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.top_bar_right(ui);
-                    });
-                });
-            });
-        let r = resp.response.rect;
-        ui.painter().hline(
-            r.x_range(),
-            r.bottom(),
-            egui::Stroke::new(1.0, style::border()),
-        );
-    }
-
-    /// Ajustes, cuenta y «volver al directo», de derecha a izquierda.
-    fn top_bar_right(&mut self, ui: &mut egui::Ui) {
-        let has_update = self.has_update_indicator();
-        let settings = widgets::ghost_button("⚙", 17.0).selected(self.page == Page::Settings);
-        let settings_resp = ui.add(settings);
-        if has_update {
-            let dot = settings_resp.rect.right_top() + egui::vec2(-5.0, 5.0);
-            ui.painter().circle_filled(dot, 4.5, style::bg());
-            ui.painter().circle_filled(dot, 3.2, style::accent());
-        }
-        let settings_tip = if has_update {
-            "Ajustes · actualización disponible"
-        } else {
-            "Ajustes"
-        };
-        if settings_resp.on_hover_text(settings_tip).clicked() {
-            self.navigate(Page::Settings);
-        }
-        match self.session() {
-            Some(s) => {
-                if !self.avatars.contains_key(&s.user_id) {
-                    self.request_avatars(vec![s.user_id.clone()]);
-                }
-                let url = self.avatars.get(&s.user_id).cloned().unwrap_or_default();
-                let show_name = self.layout.username;
-                let chip = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if show_name {
-                        ui.label(widgets::dim(&s.login).size(13.0));
-                    }
-                    widgets::avatar(ui, &mut self.images, &url, &s.login, 26.0);
-                });
-                chip.response
-                    .on_hover_text("Tu cuenta · Ajustes para cerrar sesión");
-            }
-            None => {
-                if ui.add(widgets::accent_button("Iniciar sesión")).clicked() {
-                    self.navigate(Page::Settings);
-                }
-            }
-        }
-        if !self.tiles.is_empty() && self.page != Page::Watch {
-            let label = self
-                .tiles
-                .get(self.focused)
-                .and_then(|t| t.source.as_ref())
-                .map(|s| s.login().to_string())
-                .unwrap_or_default();
-            ui.add_space(6.0);
-            let text = if self.layout.username {
-                format!("▶  Volver a {label}")
-            } else {
-                "▶".to_string()
-            };
-            let back = egui::Button::new(
-                RichText::new(text)
-                    .family(style::bold())
-                    .color(style::accent_soft()),
-            )
-            .stroke(egui::Stroke::new(1.0, style::accent_dim()));
-            if ui
-                .add(back)
-                .on_hover_text(format!("Volver a {label}"))
-                .clicked()
-            {
-                self.navigate(Page::Watch);
-            }
-        }
-    }
-
-    /// Ancho aproximado de lo que `top_bar_right` dibuja, para dar el resto al buscador.
-    fn top_bar_right_width(&self) -> f32 {
-        let mut w = 34.0; // ajustes
-        w += match (self.session().is_some(), self.layout.username) {
-            (true, true) => 130.0,
-            (true, false) => 34.0,
-            (false, _) => 120.0,
-        };
-        if !self.tiles.is_empty() && self.page != Page::Watch {
-            w += if self.layout.username { 190.0 } else { 44.0 };
-        }
-        w
-    }
-
     pub(super) fn mini_rect(&self) -> Option<egui::Rect> {
         self.mini_rect
     }
@@ -597,8 +425,7 @@ impl App {
             }
             Loadable::Idle => return,
         };
-        let mut open = None;
-        let mut channel = None;
+        let mut pick = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -645,12 +472,11 @@ impl App {
                                 egui::StrokeKind::Outside,
                             );
                         }
-                        if resp.clicked() {
-                            if r.is_live {
-                                open = Some(r.broadcaster_login.clone());
-                            } else {
-                                channel = Some(r.broadcaster_login.clone());
-                            }
+                        // Clic: ver o página del canal; clic derecho: al mosaico si está en directo.
+                        let secondary = resp.secondary_clicked();
+                        if secondary || resp.clicked() {
+                            let (login, name) = (&r.broadcaster_login, &r.display_name);
+                            pick = Some(channel_pick(login, name, r.is_live, secondary));
                         }
                         ui.add_space(6.0);
                     }
@@ -659,11 +485,8 @@ impl App {
                     }
                 });
             });
-        if let Some(c) = open {
-            self.open_live(None, &c);
-        }
-        if let Some(c) = channel {
-            self.navigate(Page::Channel(c));
+        if let Some(pick) = pick {
+            self.apply_search_pick(pick);
         }
     }
 
