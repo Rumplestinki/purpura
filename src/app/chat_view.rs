@@ -579,16 +579,53 @@ fn draw_emote_token(
 }
 
 /// Enlace que se abre en el navegador; el tooltip enseña adónde lleva.
+///
+/// Se dibuja como un `Label` (no con `ui.link`) porque dentro de `horizontal_wrapped` un
+/// `Label` empieza en la línea en curso y se parte por dentro, mientras que el widget `Link`
+/// tiende a saltar entero a la línea siguiente. `break_anywhere` hace que una URL larga se
+/// corte por donde toque en vez de desbordar la columna y dejar un hueco a la derecha.
 fn draw_link_token(ui: &mut egui::Ui, url: &str, font: f32) {
     let target = crate::chat::link_target(url);
     let tip = target.as_deref().unwrap_or("Abrir en el navegador");
-    let clicked = ui
-        .link(RichText::new(url).size(font))
-        .on_hover_text(tip)
-        .clicked();
-    if clicked && let Some(target) = target {
+    let (pos, galley, response) = egui::Label::new(link_job(url, font, ui.text_valign()))
+        .sense(Sense::click())
+        .layout_in_ui(ui);
+    if ui.is_rect_visible(response.rect) {
+        let underline = if response.hovered() || response.has_focus() {
+            egui::Stroke::new(1.0, style::LINK)
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter()
+            .add(egui::epaint::TextShape::new(pos, galley, style::LINK).with_underline(underline));
+        if response.hovered() {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    let response = response.on_hover_text(tip);
+    if response.clicked()
+        && let Some(target) = target
+    {
         let _ = open::that(target);
     }
+}
+
+/// Texto de un enlace: color de enlace de Twitch, fuente del chat y corte por cualquier
+/// carácter para que fluya como en el chat de la web.
+fn link_job(url: &str, font: f32, valign: egui::Align) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.break_anywhere = true;
+    job.append(
+        url,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(font),
+            color: style::LINK,
+            valign,
+            ..Default::default()
+        },
+    );
+    job
 }
 
 /// Nombre del autor con su color; al pulsarlo abre su ficha.
@@ -956,6 +993,107 @@ mod tests {
             (name_y - msg_y).abs() <= 0.5,
             "el autor (y={name_y}) debe quedar alineado con el mensaje (y={msg_y})"
         );
+    }
+
+    #[test]
+    fn link_job_breaks_anywhere_and_uses_the_twitch_link_color() {
+        let job = link_job(
+            "https://ejemplo.com/ruta/muy/larga",
+            14.0,
+            egui::Align::Center,
+        );
+        assert!(job.wrap.break_anywhere, "la URL debe partirse por dentro");
+        assert_eq!(job.text, "https://ejemplo.com/ruta/muy/larga");
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(job.sections[0].format.color, style::LINK);
+        assert_eq!(
+            job.sections[0].format.font_id,
+            egui::FontId::proportional(14.0)
+        );
+        assert_eq!(job.sections[0].format.valign, egui::Align::Center);
+    }
+
+    /// Un enlace dibujado con `draw_link_token` empieza en la línea en curso y se parte por
+    /// dentro, sin desbordar el ancho de la columna (nada de saltos ni huecos a la derecha).
+    #[test]
+    fn link_starts_on_the_current_line_and_wraps_inside_the_row() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let url = "https://ejemplo.com/una/ruta/bastante/larga/para/partir/dentro";
+        let mut borde = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(240.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                borde = ui.max_rect().right();
+                ui.label(RichText::new("Sígueme:").size(14.0).color(style::TEXT));
+                draw_link_token(ui, url, 14.0);
+            });
+        });
+        out.textures_delta.clear();
+
+        let texto = |needle: &str| {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t),
+                _ => None,
+            })
+        };
+        let prefijo = texto("Sígueme:").expect("texto previo al enlace");
+        let enlace = texto(url).expect("texto del enlace");
+        assert_eq!(enlace.galley.job.sections[0].format.color, style::LINK);
+        assert!(
+            enlace.galley.rows.len() > 1,
+            "la URL larga debe partirse por dentro, no saltar entera"
+        );
+        assert!(
+            (enlace.pos.y - prefijo.pos.y).abs() <= 1.0,
+            "el enlace debe empezar en la misma línea ({} vs {})",
+            enlace.pos.y,
+            prefijo.pos.y
+        );
+        for (i, fila) in enlace.galley.rows.iter().enumerate() {
+            let r = fila.rect().translate(enlace.pos.to_vec2());
+            assert!(
+                r.max.x <= borde + 1.0,
+                "la fila {i} del enlace se sale de la columna: {r:?} > {borde}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_tokens_keep_the_readable_user_color_and_links_use_the_link_color() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx, &crate::config::Config::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut images = ImageCache::new(crate::http_client(), rt.handle().clone(), ctx.clone());
+        let autor = style::readable([20, 30, 80]);
+        let url = "https://twitter.com/ejemplo";
+        let tokens = [Token::Text("sígueme en".into()), Token::Link(url.into())];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                draw_tokens(ui, &tokens, 14.0, autor, &mut images);
+            });
+        });
+        out.textures_delta.clear();
+
+        let color = |needle: &str| {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    t.galley.job.sections.first().map(|s| s.format.color)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(color("sígueme en"), Some(autor));
+        assert_eq!(color(url), Some(style::LINK));
+        let lum = 0.299 * f32::from(autor.r())
+            + 0.587 * f32::from(autor.g())
+            + 0.114 * f32::from(autor.b());
+        assert!(lum >= 90.0, "el color de /me debe ser legible (lum={lum})");
     }
 
     #[test]
