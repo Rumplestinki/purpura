@@ -7,18 +7,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 
 use super::paging::{self, Pager};
-use super::widgets;
-use super::{App, Event, Loadable, Page, browse, style};
+use super::widgets::{self, CardClick, CardData};
+use super::{App, Event, Loadable, Page, browse, style, virtual_grid};
 use crate::helix::{self, Paged};
+use crate::images::{ImageCache, ImgKind};
 
 /// Tiempo sin teclear antes de buscar.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Ancho del buscador de categorías.
 const SEARCH_WIDTH: f32 = 320.0;
-/// Lo que ocupa una fila de carátulas por debajo de la imagen (nombre y separación).
-const BOX_ART_TEXT_H: f32 = 40.0;
-/// Lo que ocupa una fila de directos por debajo de la miniatura (título, canal y etiquetas).
-const STREAM_TEXT_H: f32 = 95.0;
 
 /// Qué hacer tras mirar el texto del buscador.
 #[derive(Debug, PartialEq)]
@@ -195,14 +192,18 @@ pub enum CategoriesEvent {
     },
 }
 
-/// Dibuja la cuadrícula y devuelve la categoría pulsada.
+/// Dibuja la cuadrícula; devuelve la categoría pulsada y el alto de fila.
 fn game_grid(
     ui: &mut egui::Ui,
-    images: &mut crate::images::ImageCache,
+    images: &mut ImageCache,
     games: &[helix::Game],
-) -> Option<Page> {
+) -> (Option<Page>, f32) {
     let mut go = None;
-    widgets::grid(ui, 150.0, 12, games.len(), |ui, i, w| {
+    let row_h = virtual_grid::grid(ui, 150.0, 12, games.len(), |ui, index, w| {
+        let Some(i) = index else {
+            widgets::box_art(ui, images, "", "Muestra", w);
+            return;
+        };
         let g = &games[i];
         let url = g.box_art(188, 250);
         if widgets::box_art(ui, images, &url, &g.name, w) {
@@ -212,7 +213,52 @@ fn game_grid(
             });
         }
     });
-    go
+    (go, row_h)
+}
+
+/// Rejilla de los directos de una categoría; devuelve el canal pulsado para verlo, el pedido
+/// para el mosaico y el alto de fila.
+fn category_cards(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    avatars: &HashMap<String, String>,
+    streams: &[helix::Stream],
+) -> (Option<String>, Option<String>, f32) {
+    let mut open = None;
+    let mut mosaic = None;
+    let row_h = virtual_grid::grid(ui, 280.0, 6, streams.len(), |ui, index, w| {
+        let Some(i) = index else {
+            widgets::card(ui, images, w, &sample_card());
+            return;
+        };
+        let s = &streams[i];
+        match browse::stream_card_click(ui, images, avatars, s, w, false) {
+            CardClick::Open => open = Some(s.user_login.clone()),
+            CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+            CardClick::None => {}
+        }
+    });
+    (open, mosaic, row_h)
+}
+
+/// Un directo con todos sus renglones: su alto es el de las filas de la rejilla.
+fn sample_card() -> CardData<'static> {
+    static TAGS: std::sync::LazyLock<[String; 1]> =
+        std::sync::LazyLock::new(|| ["Muestra".to_string()]);
+    CardData {
+        thumb: "",
+        kind: ImgKind::Thumbnail,
+        title: "Muestra",
+        line1: "Muestra",
+        line2: "Muestra",
+        badge: None,
+        corner: None,
+        live: false,
+        avatar: Some(("", "M")),
+        progress: None,
+        favorite: false,
+        tags: TAGS.as_slice(),
+    }
 }
 
 impl App {
@@ -240,9 +286,7 @@ impl App {
         } else {
             0
         };
-        let column = ui.available_width().min(style::CONTENT_MAX_W);
-        let (_, card_w) = widgets::grid_geometry(column, 150.0, 12);
-        let row_h = (card_w * 4.0 / 3.0).round() + BOX_ART_TEXT_H;
+        let mut row_h = 0.0;
         let mut go = None;
         let mut retry = false;
         let mut listed = false;
@@ -260,7 +304,7 @@ impl App {
                     match view {
                         View::Games(games) => {
                             listed = true;
-                            go = game_grid(ui, &mut self.images, games);
+                            (go, row_h) = game_grid(ui, &mut self.images, games);
                             retry = paging::footer(ui, pager);
                         }
                         View::Empty(message) => {
@@ -307,9 +351,7 @@ impl App {
         key: &str,
         empty_msg: Option<&str>,
     ) {
-        let column = ui.available_width().min(style::CONTENT_MAX_W);
-        let (_, card_w) = widgets::grid_geometry(column, 280.0, 6);
-        let row_h = (card_w * 9.0 / 16.0).round() + STREAM_TEXT_H;
+        let mut row_h = 0.0;
         let mut clicks = (None, None);
         let mut retry = false;
         let mut listed = false;
@@ -326,10 +368,10 @@ impl App {
                             ui.label(widgets::dim(msg));
                         }
                         listed = !list.is_empty();
-                        clicks =
-                            browse::stream_cards(ui, &mut self.images, &self.avatars, list, |_| {
-                                false
-                            });
+                        let (open, mosaic, height) =
+                            category_cards(ui, &mut self.images, &self.avatars, list);
+                        clicks = (open, mosaic);
+                        row_h = height;
                         if let Some(pager) = self.categories.streams.get(key) {
                             retry = paging::footer(ui, pager);
                         }
@@ -529,6 +571,44 @@ mod tests {
         assert!(matches!(s.view(), View::Games(g) if g[0].id == "chess"));
         typed(&mut s, "ches", t0);
         assert!(matches!(s.view(), View::Games(_)), "sin parpadeo");
+    }
+
+    #[test]
+    fn a_stream_card_fits_in_its_row() {
+        let ctx = egui::Context::default();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let mut images = ImageCache::new(reqwest::Client::new(), rt.handle().clone(), ctx.clone());
+        let stream = helix::Stream {
+            user_id: "1".into(),
+            user_login: "canal".into(),
+            user_name: "Canal 日本語 🎮".into(),
+            game_id: "2".into(),
+            game_name: "Just Chatting".into(),
+            title: "Un título muy largo 🔴 配信中 que no cabe en una sola línea de la tarjeta"
+                .into(),
+            viewer_count: 1234,
+            started_at: String::new(),
+            thumbnail_url: String::new(),
+            tags: vec!["Español".into(), "日本語".into(), "DropsEnabled".into()],
+        };
+        let avatars = HashMap::new();
+        let list = [stream];
+        let mut heights = (0.0, 0.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let card = ui.scope(|ui| {
+                let (_, width) = widgets::grid_geometry(ui.available_width(), 280.0, 6);
+                browse::stream_card_click(ui, &mut images, &avatars, &list[0], width, false);
+            });
+            let (_, _, row) = category_cards(ui, &mut images, &avatars, &list);
+            heights = (card.response.rect.height(), row);
+        });
+        out.textures_delta.clear();
+        let (card, row) = heights;
+        assert!(card <= row, "tarjeta {card}, fila {row}");
+        assert!(
+            row - card < 40.0,
+            "demasiado hueco: tarjeta {card}, fila {row}"
+        );
     }
 
     #[test]

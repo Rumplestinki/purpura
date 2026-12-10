@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText, Sense};
 
-use super::events::is_favorite;
 use super::search_suggest::channel_pick;
 use super::widgets::{self, CardClick, CardData};
 use super::{App, ExploreTab, Loadable, Page, style};
@@ -154,9 +153,16 @@ impl App {
         streams: &[helix::Stream],
         show_favorites: bool,
     ) {
-        let favorites = &self.cfg.favorite_channels;
-        let (open, mosaic) = stream_cards(ui, &mut self.images, &self.avatars, streams, |s| {
-            show_favorites && is_favorite(&s.user_login, favorites)
+        let mut open = None;
+        let mut mosaic = None;
+        widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
+            let s = &streams[i];
+            let favorite = show_favorites && self.is_favorite(&s.user_login);
+            match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
+                CardClick::Open => open = Some(s.user_login.clone()),
+                CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+                CardClick::None => {}
+            }
         });
         self.handle_stream_card_actions(open, mosaic);
     }
@@ -655,27 +661,6 @@ impl App {
             self.open_clip(&c, login);
         }
     }
-}
-
-/// Rejilla de directos; devuelve el canal pulsado para verlo y el pedido para el mosaico.
-pub(super) fn stream_cards(
-    ui: &mut egui::Ui,
-    images: &mut ImageCache,
-    avatars: &HashMap<String, String>,
-    streams: &[helix::Stream],
-    is_favorite: impl Fn(&helix::Stream) -> bool,
-) -> (Option<String>, Option<String>) {
-    let mut open = None;
-    let mut mosaic = None;
-    widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
-        let s = &streams[i];
-        match stream_card_click(ui, images, avatars, s, w, is_favorite(s)) {
-            CardClick::Open => open = Some(s.user_login.clone()),
-            CardClick::Secondary => mosaic = Some(s.user_login.clone()),
-            CardClick::None => {}
-        }
-    });
-    (open, mosaic)
 }
 
 /// Dibuja la tarjeta de un directo y devuelve el clic realizado.

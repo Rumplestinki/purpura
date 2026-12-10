@@ -57,6 +57,7 @@ mod tray;
 mod updates;
 mod user_card;
 mod video_overlay;
+mod virtual_grid;
 mod widgets;
 
 pub use background::Cmd as DesktopCmd;
