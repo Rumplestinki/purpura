@@ -413,18 +413,22 @@ impl App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.guest_hero(ui);
-                    self.continue_watching(ui);
+                    widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                        self.guest_hero(ui);
+                        self.continue_watching(ui);
+                    });
                 });
             return;
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.home_featured_section(ui);
-                self.home_recommended_section(ui);
-                self.continue_watching(ui);
-                self.home_categories_section(ui);
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    self.home_featured_section(ui);
+                    self.home_recommended_section(ui);
+                    self.continue_watching(ui);
+                    self.home_categories_section(ui);
+                });
             });
     }
 
@@ -535,6 +539,7 @@ impl App {
                 widgets::expandable_grid(
                     ui,
                     150.0,
+                    12,
                     games.len(),
                     MAX_SECTION_CARDS,
                     &mut self.home.categories_expanded,
@@ -606,14 +611,22 @@ pub(super) fn draw_stream_by_index<'a>(
     }
     let mut open = None;
     let mut mosaic = None;
-    widgets::expandable_grid(ui, 280.0, count, MAX_SECTION_CARDS, expanded, |ui, i, w| {
-        let s = get(i);
-        match browse::stream_card_click(ui, images, avatars, s, w, false) {
-            CardClick::Open => open = Some(s.user_login.clone()),
-            CardClick::Secondary => mosaic = Some(s.user_login.clone()),
-            CardClick::None => {}
-        }
-    });
+    widgets::expandable_grid(
+        ui,
+        280.0,
+        6,
+        count,
+        MAX_SECTION_CARDS,
+        expanded,
+        |ui, i, w| {
+            let s = get(i);
+            match browse::stream_card_click(ui, images, avatars, s, w, false) {
+                CardClick::Open => open = Some(s.user_login.clone()),
+                CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+                CardClick::None => {}
+            }
+        },
+    );
     if let Some(c) = open {
         StreamSectionAction::Open(c)
     } else if let Some(c) = mosaic {

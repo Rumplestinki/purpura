@@ -67,17 +67,7 @@ impl App {
                 && self.followed_error.is_none())
     }
 
-    pub(super) fn draw_following_extra(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(18.0);
-        self.draw_following_videos_section(ui);
-        ui.add_space(18.0);
-        self.draw_following_recommended_section(ui);
-        ui.add_space(18.0);
-        self.draw_following_schedule_section(ui);
-        ui.add_space(12.0);
-    }
-
-    fn draw_following_videos_section(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_following_videos_section(&mut self, ui: &mut egui::Ui) {
         let waiting_followed = self.waiting_for_followed();
         let now_local = Local::now().date_naive();
         let mut refresh_clicked = false;
@@ -120,6 +110,7 @@ impl App {
                         widgets::expandable_grid(
                             ui,
                             260.0,
+                            6,
                             list.len(),
                             MAX_RECENT_VIDEOS,
                             &mut self.following_extra.videos_expanded,
@@ -157,6 +148,7 @@ impl App {
                                     avatar: None,
                                     progress,
                                     favorite: false,
+                                    tags: &[],
                                 };
                                 if let CardClick::Open = widgets::card(ui, &mut self.images, w, &d)
                                 {
@@ -184,7 +176,7 @@ impl App {
         }
     }
 
-    fn draw_following_recommended_section(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_following_recommended_section(&mut self, ui: &mut egui::Ui) {
         let waiting_followed = self.followed_polled.is_none()
             || (self.followed_live_ver == 0 && self.followed_error.is_none());
         let has_live_categories =
@@ -294,7 +286,7 @@ impl App {
         self.apply_stream_section_action(action, App::refresh_following_recommended);
     }
 
-    fn draw_following_schedule_section(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_following_schedule_section(&mut self, ui: &mut egui::Ui) {
         let waiting_followed = self.waiting_for_followed();
         let now_local = Local::now().date_naive();
         let mut refresh_clicked = false;

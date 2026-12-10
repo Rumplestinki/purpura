@@ -6,7 +6,7 @@ use std::time::Instant;
 use eframe::egui::{self, RichText, Sense};
 
 use super::widgets::{self, CardClick, CardData};
-use super::{App, ExploreTab, Loadable, Page, style};
+use super::{App, ExploreTab, FollowingTab, Loadable, Page, style};
 use crate::config;
 use crate::helix;
 use crate::images::{ImageCache, ImgKind};
@@ -263,11 +263,75 @@ impl App {
 
     pub(super) fn page_following(&mut self, ui: &mut egui::Ui) {
         if !self.logged_in() {
-            egui::ScrollArea::vertical().show(ui, |ui| self.guest_hero(ui));
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    widgets::centered(ui, style::CONTENT_MAX_W, |ui| self.guest_hero(ui));
+                });
             return;
         }
+        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+            ui.label(widgets::heading("Siguiendo", 28.0));
+            ui.add_space(6.0);
+            let mut tabs = widgets::TabGroup::new(egui::Id::unique("following_tabs"));
+            ui.horizontal(|ui| {
+                for (label, tab) in [
+                    ("Resumen", FollowingTab::Summary),
+                    ("En directo", FollowingTab::Live),
+                    ("Vídeos", FollowingTab::Videos),
+                    ("Canales", FollowingTab::Channels),
+                ] {
+                    if widgets::nav_tab(ui, &mut tabs, label, self.following_tab == tab, 15.0)
+                        .clicked()
+                    {
+                        self.following_tab = tab;
+                    }
+                }
+            });
+            tabs.finish(ui);
+        });
+        ui.add_space(10.0);
+        match self.following_tab {
+            FollowingTab::Summary => self.following_summary(ui),
+            FollowingTab::Live => self.following_live_tab(ui),
+            FollowingTab::Videos => self.following_videos_tab(ui),
+            FollowingTab::Channels => self.following_channels_tab(ui),
+        }
+    }
+
+    /// «Resumen»: dos filas de directos con «Mostrar todo» y debajo el resto de secciones.
+    fn following_summary(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    self.following_live_header(ui);
+                    if self.followed_live.is_empty() {
+                        widgets::empty_state(
+                            ui,
+                            "🌙",
+                            "Ninguno de tus canales está en directo",
+                            "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
+                        );
+                    } else {
+                        self.following_live_rows(ui, 2);
+                    }
+                    self.continue_watching(ui);
+                    ui.add_space(18.0);
+                    self.draw_following_recommended_section(ui);
+                    ui.add_space(18.0);
+                    self.draw_following_videos_section(ui);
+                    ui.add_space(18.0);
+                    self.draw_following_schedule_section(ui);
+                    ui.add_space(12.0);
+                });
+            });
+    }
+
+    /// Cabecera de «Canales en directo» con el contador y el botón de actualizar.
+    fn following_live_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(widgets::heading("En directo", 22.0));
+            ui.label(widgets::heading("Canales en directo", 22.0));
             widgets::tag(
                 ui,
                 &self.followed_live.len().to_string(),
@@ -284,27 +348,172 @@ impl App {
                 self.refresh_visible_following_extra();
             }
         });
-        ui.add_space(8.0);
         if let Some(e) = &self.followed_error {
             ui.label(RichText::new(e).color(style::WARN));
         }
+        ui.add_space(8.0);
+    }
+
+    /// Directos seguidos en una rejilla plegada a `rows` filas con «Mostrar todo».
+    fn following_live_rows(&mut self, ui: &mut egui::Ui, rows: usize) {
         let live = self.followed_live.clone();
+        let mut expanded = self.following_live_expanded;
+        let mut open = None;
+        let mut mosaic = None;
+        widgets::expandable_grid_rows(
+            ui,
+            280.0,
+            6,
+            live.len(),
+            usize::MAX,
+            rows,
+            "Mostrar todo ▾",
+            &mut expanded,
+            |ui, i, w| {
+                let s = &live[i];
+                let favorite = self.is_favorite(&s.user_login);
+                match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
+                    CardClick::Open => open = Some(s.user_login.clone()),
+                    CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+                    CardClick::None => {}
+                }
+            },
+        );
+        self.following_live_expanded = expanded;
+        self.handle_stream_card_actions(open, mosaic);
+    }
+
+    /// Pestaña «En directo»: todos los canales seguidos que están emitiendo.
+    fn following_live_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if live.is_empty() {
-                    widgets::empty_state(
-                        ui,
-                        "🌙",
-                        "Ninguno de tus canales está en directo",
-                        "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
-                    );
-                } else {
-                    self.stream_grid(ui, &live, true);
-                }
-                self.continue_watching(ui);
-                self.draw_following_extra(ui);
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    self.following_live_header(ui);
+                    let live = self.followed_live.clone();
+                    if live.is_empty() {
+                        widgets::empty_state(
+                            ui,
+                            "🌙",
+                            "Ninguno de tus canales está en directo",
+                            "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
+                        );
+                    } else {
+                        self.stream_grid(ui, &live, true);
+                    }
+                });
             });
+    }
+
+    fn following_videos_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    self.draw_following_videos_section(ui);
+                });
+            });
+    }
+
+    /// Pestaña «Canales»: la lista de seguidos ya cargada, virtualizada por filas.
+    fn following_channels_tab(&mut self, ui: &mut egui::Ui) {
+        const ROW_H: f32 = 54.0;
+        if self.followed_ver == 0 {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    widgets::centered(ui, style::CONTENT_MAX_W, widgets::loading);
+                });
+            return;
+        }
+        if self.followed.is_empty() {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                        widgets::empty_state(
+                            ui,
+                            "👥",
+                            "Aún no sigues a ningún canal",
+                            "Los canales que sigas aparecerán aquí.",
+                        );
+                    });
+                });
+            return;
+        }
+        let list = self.followed.clone();
+        let mut open = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_H, list.len(), |ui, range| {
+                // Filas de alto exacto para que el rango visible que calcula el ScrollArea cuadre.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for i in range {
+                    let ch = &list[i];
+                    let avail = ui.available_width();
+                    let width = avail.min(style::CONTENT_MAX_W);
+                    let pad = ((avail - width) / 2.0).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(pad);
+                        let row = ui.vertical(|ui| {
+                            ui.set_width(width);
+                            ui.set_min_height(ROW_H);
+                            ui.add_space(7.0);
+                            let is_live = self
+                                .followed_live
+                                .iter()
+                                .any(|s| s.user_id == ch.broadcaster_id);
+                            let avatar = self
+                                .avatars
+                                .get(&ch.broadcaster_id)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            ui.horizontal_centered(|ui| {
+                                widgets::avatar(
+                                    ui,
+                                    &mut self.images,
+                                    avatar,
+                                    &ch.broadcaster_name,
+                                    36.0,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        egui::Label::new(widgets::heading(
+                                            &ch.broadcaster_name,
+                                            15.0,
+                                        ))
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            widgets::faint(&ch.broadcaster_login).size(12.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                if is_live {
+                                    widgets::live_pill(ui, "EN DIRECTO");
+                                }
+                            });
+                        });
+                        if ui
+                            .interact(
+                                row.response.rect,
+                                egui::Id::unique(("following_channel", &ch.broadcaster_id)),
+                                Sense::click(),
+                            )
+                            .clicked()
+                        {
+                            open = Some(ch.broadcaster_login.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(login) = open {
+            self.navigate(Page::Channel(login));
+        }
     }
 
     /// Vídeos empezados: clic para seguir donde se dejó, clic derecho para quitarlo.
@@ -321,7 +530,7 @@ impl App {
         widgets::section_title(ui, "Continuar viendo");
         let mut open = None;
         let mut forget = None;
-        widgets::grid(ui, 260.0, items.len(), |ui, i, w| {
+        widgets::grid(ui, 260.0, 6, items.len(), |ui, i, w| {
             let (e, pos) = &items[i];
             let thumb = e
                 .thumbnail_url
@@ -343,6 +552,7 @@ impl App {
                 avatar: None,
                 progress: total.map(|t| (pos / t).clamp(0.0, 1.0) as f32),
                 favorite: false,
+                tags: &[],
             };
             match widgets::card(ui, &mut self.images, w, &d) {
                 CardClick::Open => open = Some(e.to_video()),
@@ -367,7 +577,7 @@ impl App {
     fn stream_grid(&mut self, ui: &mut egui::Ui, streams: &[helix::Stream], show_favorites: bool) {
         let mut open = None;
         let mut mosaic = None;
-        widgets::grid(ui, 280.0, streams.len(), |ui, i, w| {
+        widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
             let s = &streams[i];
             let favorite = show_favorites && self.is_favorite(&s.user_login);
             match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
@@ -409,7 +619,13 @@ impl App {
     }
 
     /// Desplegable de filtro de idioma; al cambiar persiste la preferencia y carga la nueva clave.
-    fn explore_language_combo(&mut self, ui: &mut egui::Ui, id_salt: &str, game_id: Option<&str>) {
+    fn explore_language_combo(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        game_id: Option<&str>,
+        reload: bool,
+    ) {
         let mut changed = false;
         let selected_text = explore_language_text(self.cfg.explore_language.as_deref());
         egui::ComboBox::from_id_salt(id_salt)
@@ -434,47 +650,53 @@ impl App {
             });
         if changed {
             self.mark_dirty();
-            self.ensure_streams_loaded(game_id, Instant::now());
+            // En «Categorías» sólo se guarda el idioma: no hay directos que recargar.
+            if reload {
+                self.ensure_streams_loaded(game_id, Instant::now());
+            }
         }
     }
 
     pub(super) fn page_explore(&mut self, ui: &mut egui::Ui) {
         if !self.logged_in() {
-            self.login_required(ui, "explorar categorías y directos populares");
+            self.login_required(ui, "explorar categorías y canales en directo");
             return;
         }
-        let mut explore_tabs = widgets::TabGroup::new(egui::Id::unique("explore_tabs"));
-        ui.horizontal(|ui| {
-            for (label, tab) in [
-                ("Categorías", ExploreTab::Categories),
-                ("Directos populares", ExploreTab::Streams),
-            ] {
-                if widgets::nav_tab(ui, &mut explore_tabs, label, self.explore_tab == tab, 15.0)
-                    .clicked()
-                {
-                    self.explore_tab = tab;
-                    if tab == ExploreTab::Streams {
-                        self.ensure_streams_loaded(None, Instant::now());
+        let reload_language = self.explore_tab == ExploreTab::Streams;
+        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+            ui.label(widgets::heading("Explorar", 28.0));
+            ui.add_space(6.0);
+            let mut explore_tabs = widgets::TabGroup::new(egui::Id::unique("explore_tabs"));
+            ui.horizontal(|ui| {
+                for (label, tab) in [
+                    ("Categorías", ExploreTab::Categories),
+                    ("Canales en directo", ExploreTab::Streams),
+                ] {
+                    if widgets::nav_tab(ui, &mut explore_tabs, label, self.explore_tab == tab, 15.0)
+                        .clicked()
+                    {
+                        self.explore_tab = tab;
+                        if tab == ExploreTab::Streams {
+                            self.ensure_streams_loaded(None, Instant::now());
+                        }
                     }
                 }
-            }
-            if ui
-                .add(widgets::ghost_button("⟳", 15.0))
-                .on_hover_text("Actualizar")
-                .clicked()
-            {
-                self.load_top_games();
-                let lang = self.cfg.explore_language.clone();
-                let key = super::feeds::streams_cache_key(None, lang.as_deref());
-                self.load_streams(key, None, lang);
-            }
-            if self.explore_tab == ExploreTab::Streams {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.explore_language_combo(ui, "explore_language", None);
+                    self.explore_language_combo(ui, "explore_language", None, reload_language);
+                    if ui
+                        .add(widgets::ghost_button("⟳", 15.0))
+                        .on_hover_text("Actualizar")
+                        .clicked()
+                    {
+                        self.load_top_games();
+                        let lang = self.cfg.explore_language.clone();
+                        let key = super::feeds::streams_cache_key(None, lang.as_deref());
+                        self.load_streams(key, None, lang);
+                    }
                 });
-            }
+            });
+            explore_tabs.finish(ui);
         });
-        explore_tabs.finish(ui);
         ui.add_space(10.0);
         match self.explore_tab {
             ExploreTab::Categories => {
@@ -493,15 +715,17 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        widgets::grid(ui, 150.0, games.len(), |ui, i, w| {
-                            let g = &games[i];
-                            let url = g.box_art(188, 250);
-                            if widgets::box_art(ui, &mut self.images, &url, &g.name, w) {
-                                go = Some(Page::Category {
-                                    id: g.id.clone(),
-                                    name: g.name.clone(),
-                                });
-                            }
+                        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                            widgets::grid(ui, 150.0, 12, games.len(), |ui, i, w| {
+                                let g = &games[i];
+                                let url = g.box_art(188, 250);
+                                if widgets::box_art(ui, &mut self.images, &url, &g.name, w) {
+                                    go = Some(Page::Category {
+                                        id: g.id.clone(),
+                                        name: g.name.clone(),
+                                    });
+                                }
+                            });
                         });
                     });
                 if let Some(p) = go {
@@ -530,7 +754,11 @@ impl App {
                 }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.stream_grid(ui, &streams, false));
+                    .show(ui, |ui| {
+                        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                            self.stream_grid(ui, &streams, false)
+                        });
+                    });
             }
         }
     }
@@ -540,15 +768,17 @@ impl App {
             self.login_required(ui, "ver categorías");
             return;
         }
-        ui.horizontal(|ui| {
-            widgets::section_title(ui, name);
-            if ui.button("⟳").clicked() {
-                let lang = self.cfg.explore_language.clone();
-                let key = super::feeds::streams_cache_key(Some(id), lang.as_deref());
-                self.load_streams(key, Some(id.to_string()), lang);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.explore_language_combo(ui, "category_language", Some(id));
+        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+            ui.horizontal(|ui| {
+                widgets::section_title(ui, name);
+                if ui.button("⟳").clicked() {
+                    let lang = self.cfg.explore_language.clone();
+                    let key = super::feeds::streams_cache_key(Some(id), lang.as_deref());
+                    self.load_streams(key, Some(id.to_string()), lang);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.explore_language_combo(ui, "category_language", Some(id), true);
+                });
             });
         });
         let key = super::feeds::streams_cache_key(Some(id), self.cfg.explore_language.as_deref());
@@ -570,25 +800,37 @@ impl App {
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| self.stream_grid(ui, &streams, false));
+            .show(ui, |ui| {
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    self.stream_grid(ui, &streams, false)
+                });
+            });
     }
 
     pub(super) fn page_search(&mut self, ui: &mut egui::Ui, query: &str) {
-        widgets::section_title(ui, &format!("Resultados para «{query}»"));
-        if let Some(login) = super::tile::parse_channel(query)
-            && ui
-                .add(widgets::accent_button(&format!(
-                    "▶ Abrir directamente el canal «{login}»"
-                )))
-                .clicked()
-        {
+        let mut direct = None;
+        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+            widgets::section_title(ui, &format!("Resultados para «{query}»"));
+            if let Some(login) = super::tile::parse_channel(query)
+                && ui
+                    .add(widgets::accent_button(&format!(
+                        "▶ Abrir directamente el canal «{login}»"
+                    )))
+                    .clicked()
+            {
+                direct = Some(login);
+            }
+        });
+        if let Some(login) = direct {
             self.open_live(None, &login);
             return;
         }
         if !self.logged_in() {
-            ui.label(widgets::dim(
-                "Inicia sesión para buscar canales por nombre parcial, juego o título.",
-            ));
+            widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                ui.label(widgets::dim(
+                    "Inicia sesión para buscar canales por nombre parcial, juego o título.",
+                ));
+            });
             return;
         }
         let results = match &self.search.1 {
@@ -608,60 +850,62 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for r in &results {
-                    let row = ui.horizontal(|ui| {
-                        widgets::image(
-                            ui,
-                            &mut self.images,
-                            &r.thumbnail_url,
-                            ImgKind::Avatar,
-                            egui::vec2(44.0, 44.0),
-                            22,
-                        );
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&r.display_name)
-                                        .family(style::bold())
-                                        .size(15.0),
-                                );
-                                if r.is_live {
-                                    widgets::live_pill(ui, "EN DIRECTO");
-                                }
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    for r in &results {
+                        let row = ui.horizontal(|ui| {
+                            widgets::image(
+                                ui,
+                                &mut self.images,
+                                &r.thumbnail_url,
+                                ImgKind::Avatar,
+                                egui::vec2(44.0, 44.0),
+                                22,
+                            );
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&r.display_name)
+                                            .family(style::bold())
+                                            .size(15.0),
+                                    );
+                                    if r.is_live {
+                                        widgets::live_pill(ui, "EN DIRECTO");
+                                    }
+                                });
+                                let sub = if r.game_name.is_empty() {
+                                    r.title.clone()
+                                } else {
+                                    format!("{} · {}", r.game_name, r.title)
+                                };
+                                ui.add(egui::Label::new(widgets::dim(sub)).truncate());
                             });
-                            let sub = if r.game_name.is_empty() {
-                                r.title.clone()
-                            } else {
-                                format!("{} · {}", r.game_name, r.title)
-                            };
-                            ui.add(egui::Label::new(widgets::dim(sub)).truncate());
                         });
-                    });
-                    let resp = ui.interact(
-                        row.response.rect,
-                        egui::Id::unique(("search_row", &r.id)),
-                        Sense::click(),
-                    );
-                    if resp.hovered() {
-                        ui.painter().rect_stroke(
-                            row.response.rect.expand(2.0),
-                            4,
-                            egui::Stroke::new(1.0, style::accent()),
-                            egui::StrokeKind::Outside,
+                        let resp = ui.interact(
+                            row.response.rect,
+                            egui::Id::unique(("search_row", &r.id)),
+                            Sense::click(),
                         );
-                    }
-                    if resp.clicked() {
-                        if r.is_live {
-                            open = Some(r.broadcaster_login.clone());
-                        } else {
-                            channel = Some(r.broadcaster_login.clone());
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                row.response.rect.expand(2.0),
+                                4,
+                                egui::Stroke::new(1.0, style::accent()),
+                                egui::StrokeKind::Outside,
+                            );
                         }
+                        if resp.clicked() {
+                            if r.is_live {
+                                open = Some(r.broadcaster_login.clone());
+                            } else {
+                                channel = Some(r.broadcaster_login.clone());
+                            }
+                        }
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(6.0);
-                }
-                if results.is_empty() {
-                    ui.label(widgets::dim("Sin resultados."));
-                }
+                    if results.is_empty() {
+                        ui.label(widgets::dim("Sin resultados."));
+                    }
+                });
             });
         if let Some(c) = open {
             self.open_live(None, &c);
@@ -801,7 +1045,7 @@ impl App {
                 if data.videos.is_empty() {
                     ui.label(widgets::dim("Este canal no tiene vídeos guardados."));
                 }
-                widgets::grid(ui, 260.0, data.videos.len(), |ui, i, w| {
+                widgets::grid(ui, 260.0, usize::MAX, data.videos.len(), |ui, i, w| {
                     let v = &data.videos[i];
                     let thumb = v.thumbnail(384, 216);
                     let date = v.created_at.get(..10).unwrap_or("").to_string();
@@ -825,6 +1069,7 @@ impl App {
                         avatar: None,
                         progress,
                         favorite: false,
+                        tags: &[],
                     };
                     if let CardClick::Open = widgets::card(ui, &mut self.images, w, &d) {
                         vod = Some(v.clone());
@@ -835,7 +1080,7 @@ impl App {
                 if data.clips.is_empty() {
                     ui.label(widgets::dim("Sin clips recientes."));
                 }
-                widgets::grid(ui, 220.0, data.clips.len(), |ui, i, w| {
+                widgets::grid(ui, 220.0, usize::MAX, data.clips.len(), |ui, i, w| {
                     let c = &data.clips[i];
                     let line1 = format!(
                         "👁 {} · por {}",
@@ -854,6 +1099,7 @@ impl App {
                         avatar: None,
                         progress: None,
                         favorite: false,
+                        tags: &[],
                     };
                     if let CardClick::Open = widgets::card(ui, &mut self.images, w, &d) {
                         clip = Some(c.clone());
@@ -911,6 +1157,7 @@ pub(super) fn stream_card_click(
         avatar: Some((&avatar, &s.user_name)),
         progress: None,
         favorite,
+        tags: &s.tags,
     };
     widgets::card(ui, images, width, &d)
 }
