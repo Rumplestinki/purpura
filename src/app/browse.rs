@@ -6,7 +6,7 @@ use std::time::Instant;
 use eframe::egui::{self, RichText, Sense};
 
 use super::widgets::{self, CardClick, CardData};
-use super::{App, ExploreTab, FollowingTab, Loadable, Page, style};
+use super::{App, ExploreTab, Loadable, Page, style};
 use crate::config;
 use crate::helix;
 use crate::images::{ImageCache, ImgKind};
@@ -261,261 +261,6 @@ impl App {
             });
     }
 
-    pub(super) fn page_following(&mut self, ui: &mut egui::Ui) {
-        if !self.logged_in() {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    widgets::centered(ui, style::CONTENT_MAX_W, |ui| self.guest_hero(ui));
-                });
-            return;
-        }
-        widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
-            ui.label(widgets::heading("Siguiendo", 28.0));
-            ui.add_space(6.0);
-            let mut tabs = widgets::TabGroup::new(egui::Id::unique("following_tabs"));
-            ui.horizontal(|ui| {
-                for (label, tab) in [
-                    ("Resumen", FollowingTab::Summary),
-                    ("En directo", FollowingTab::Live),
-                    ("Vídeos", FollowingTab::Videos),
-                    ("Canales", FollowingTab::Channels),
-                ] {
-                    if widgets::nav_tab(ui, &mut tabs, label, self.following_tab == tab, 15.0)
-                        .clicked()
-                    {
-                        self.following_tab = tab;
-                    }
-                }
-            });
-            tabs.finish(ui);
-        });
-        ui.add_space(10.0);
-        match self.following_tab {
-            FollowingTab::Summary => self.following_summary(ui),
-            FollowingTab::Live => self.following_live_tab(ui),
-            FollowingTab::Videos => self.following_videos_tab(ui),
-            FollowingTab::Channels => self.following_channels_tab(ui),
-        }
-    }
-
-    /// «Resumen»: dos filas de directos con «Mostrar todo» y debajo el resto de secciones.
-    fn following_summary(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
-                    self.following_live_header(ui);
-                    if self.followed_live.is_empty() {
-                        widgets::empty_state(
-                            ui,
-                            "🌙",
-                            "Ninguno de tus canales está en directo",
-                            "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
-                        );
-                    } else {
-                        self.following_live_rows(ui, 2);
-                    }
-                    self.continue_watching(ui);
-                    ui.add_space(18.0);
-                    self.draw_following_recommended_section(ui);
-                    ui.add_space(18.0);
-                    self.draw_following_videos_section(ui);
-                    ui.add_space(18.0);
-                    self.draw_following_schedule_section(ui);
-                    ui.add_space(12.0);
-                });
-            });
-    }
-
-    /// Cabecera de «Canales en directo» con el contador y el botón de actualizar.
-    fn following_live_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(widgets::heading("Canales en directo", 22.0));
-            widgets::tag(
-                ui,
-                &self.followed_live.len().to_string(),
-                egui::Color32::WHITE,
-                style::LIVE,
-            );
-            ui.label(widgets::dim("de los canales que sigues"));
-            if ui
-                .add(widgets::ghost_button("⟳", 15.0))
-                .on_hover_text("Actualizar")
-                .clicked()
-            {
-                self.poll_followed(true);
-                self.refresh_visible_following_extra();
-            }
-        });
-        if let Some(e) = &self.followed_error {
-            ui.label(RichText::new(e).color(style::WARN));
-        }
-        ui.add_space(8.0);
-    }
-
-    /// Directos seguidos en una rejilla plegada a `rows` filas con «Mostrar todo».
-    fn following_live_rows(&mut self, ui: &mut egui::Ui, rows: usize) {
-        let live = self.followed_live.clone();
-        let mut expanded = self.following_live_expanded;
-        let mut open = None;
-        let mut mosaic = None;
-        widgets::expandable_grid_rows(
-            ui,
-            280.0,
-            6,
-            live.len(),
-            usize::MAX,
-            rows,
-            "Mostrar todo ▾",
-            &mut expanded,
-            |ui, i, w| {
-                let s = &live[i];
-                let favorite = self.is_favorite(&s.user_login);
-                match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
-                    CardClick::Open => open = Some(s.user_login.clone()),
-                    CardClick::Secondary => mosaic = Some(s.user_login.clone()),
-                    CardClick::None => {}
-                }
-            },
-        );
-        self.following_live_expanded = expanded;
-        self.handle_stream_card_actions(open, mosaic);
-    }
-
-    /// Pestaña «En directo»: todos los canales seguidos que están emitiendo.
-    fn following_live_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
-                    self.following_live_header(ui);
-                    let live = self.followed_live.clone();
-                    if live.is_empty() {
-                        widgets::empty_state(
-                            ui,
-                            "🌙",
-                            "Ninguno de tus canales está en directo",
-                            "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
-                        );
-                    } else {
-                        self.stream_grid(ui, &live, true);
-                    }
-                });
-            });
-    }
-
-    fn following_videos_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
-                    self.draw_following_videos_section(ui);
-                });
-            });
-    }
-
-    /// Pestaña «Canales»: la lista de seguidos ya cargada, virtualizada por filas.
-    fn following_channels_tab(&mut self, ui: &mut egui::Ui) {
-        const ROW_H: f32 = 54.0;
-        if self.followed_ver == 0 {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    widgets::centered(ui, style::CONTENT_MAX_W, widgets::loading);
-                });
-            return;
-        }
-        if self.followed.is_empty() {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
-                        widgets::empty_state(
-                            ui,
-                            "👥",
-                            "Aún no sigues a ningún canal",
-                            "Los canales que sigas aparecerán aquí.",
-                        );
-                    });
-                });
-            return;
-        }
-        let list = self.followed.clone();
-        let mut open = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_H, list.len(), |ui, range| {
-                // Filas de alto exacto para que el rango visible que calcula el ScrollArea cuadre.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for i in range {
-                    let ch = &list[i];
-                    let avail = ui.available_width();
-                    let width = avail.min(style::CONTENT_MAX_W);
-                    let pad = ((avail - width) / 2.0).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(pad);
-                        let row = ui.vertical(|ui| {
-                            ui.set_width(width);
-                            ui.set_min_height(ROW_H);
-                            ui.add_space(7.0);
-                            let is_live = self
-                                .followed_live
-                                .iter()
-                                .any(|s| s.user_id == ch.broadcaster_id);
-                            let avatar = self
-                                .avatars
-                                .get(&ch.broadcaster_id)
-                                .map(String::as_str)
-                                .unwrap_or("");
-                            ui.horizontal_centered(|ui| {
-                                widgets::avatar(
-                                    ui,
-                                    &mut self.images,
-                                    avatar,
-                                    &ch.broadcaster_name,
-                                    36.0,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.add(
-                                        egui::Label::new(widgets::heading(
-                                            &ch.broadcaster_name,
-                                            15.0,
-                                        ))
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            widgets::faint(&ch.broadcaster_login).size(12.5),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                if is_live {
-                                    widgets::live_pill(ui, "EN DIRECTO");
-                                }
-                            });
-                        });
-                        if ui
-                            .interact(
-                                row.response.rect,
-                                egui::Id::unique(("following_channel", &ch.broadcaster_id)),
-                                Sense::click(),
-                            )
-                            .clicked()
-                        {
-                            open = Some(ch.broadcaster_login.clone());
-                        }
-                    });
-                }
-            });
-        if let Some(login) = open {
-            self.navigate(Page::Channel(login));
-        }
-    }
-
     /// Vídeos empezados: clic para seguir donde se dejó, clic derecho para quitarlo.
     pub(super) fn continue_watching(&mut self, ui: &mut egui::Ui) {
         let items: Vec<(crate::history::VodEntry, f64)> =
@@ -574,7 +319,12 @@ impl App {
         }
     }
 
-    fn stream_grid(&mut self, ui: &mut egui::Ui, streams: &[helix::Stream], show_favorites: bool) {
+    pub(super) fn stream_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        streams: &[helix::Stream],
+        show_favorites: bool,
+    ) {
         let mut open = None;
         let mut mosaic = None;
         widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
@@ -662,7 +412,6 @@ impl App {
             self.login_required(ui, "explorar categorías y canales en directo");
             return;
         }
-        let reload_language = self.explore_tab == ExploreTab::Streams;
         widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
             ui.label(widgets::heading("Explorar", 28.0));
             ui.add_space(6.0);
@@ -682,7 +431,10 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.explore_language_combo(ui, "explore_language", None, reload_language);
+                    // El idioma sólo filtra directos: en «Categorías» no hay nada que filtrar.
+                    if self.explore_tab == ExploreTab::Streams {
+                        self.explore_language_combo(ui, "explore_language", None, true);
+                    }
                     if ui
                         .add(widgets::ghost_button("⟳", 15.0))
                         .on_hover_text("Actualizar")

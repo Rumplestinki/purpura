@@ -795,11 +795,14 @@ pub fn centered(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui)) 
     let avail = ui.available_width();
     let width = avail.min(max_w);
     let left = ((avail - width) / 2.0).max(0.0);
+    let spacing = ui.spacing().item_spacing.x;
     ui.horizontal_top(|ui| {
-        // Sin separación: el margen izquierdo es exactamente el del centrado.
+        // Aquí, sin separación: el margen izquierdo tiene que ser exactamente el del centrado.
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(left);
         ui.vertical(|ui| {
+            // Lo de dentro conserva la separación normal entre widgets.
+            ui.spacing_mut().item_spacing.x = spacing;
             ui.set_width(width);
             add(ui);
         });
@@ -968,6 +971,9 @@ pub fn box_art(
     clicked
 }
 
+/// Separación horizontal entre celdas de una rejilla.
+pub(super) const GRID_GAP: f32 = 16.0;
+
 /// Calcula `(columnas, ancho_por_tarjeta)` para repartir tarjetas en `avail` con separación
 /// `gap`, sin pasar de `max_cols` columnas (`usize::MAX` para no limitar).
 fn grid_layout(avail: f32, min_width: f32, gap: f32, max_cols: usize) -> (usize, f32) {
@@ -1010,9 +1016,13 @@ pub fn grid(
     count: usize,
     item: impl FnMut(&mut egui::Ui, usize, f32),
 ) {
-    let gap = 16.0;
-    let (cols, width) = grid_layout(ui.available_width(), min_width, gap, max_cols);
-    grid_rows(ui, cols, width, gap, count, item);
+    let (cols, width) = grid_layout(ui.available_width(), min_width, GRID_GAP, max_cols);
+    grid_rows(ui, cols, width, GRID_GAP, count, item);
+}
+
+/// Columnas y ancho de celda que usaría una [`grid`] con `avail` px de contenido.
+pub fn grid_geometry(avail: f32, min_width: f32, max_cols: usize) -> (usize, f32) {
+    grid_layout(avail, min_width, GRID_GAP, max_cols)
 }
 
 /// Rejilla truncada a una fila por defecto; si hay más elementos (hasta `max_expanded`),
@@ -1053,8 +1063,7 @@ pub fn expandable_grid_rows(
     expanded: &mut bool,
     item: impl FnMut(&mut egui::Ui, usize, f32),
 ) {
-    let gap = 16.0;
-    let (cols, width) = grid_layout(ui.available_width(), min_width, gap, max_cols);
+    let (cols, width) = grid_layout(ui.available_width(), min_width, GRID_GAP, max_cols);
     let capped_total = total.min(max_expanded);
     let collapsed = cols.saturating_mul(collapsed_rows.max(1));
     let shown = if *expanded {
@@ -1062,7 +1071,7 @@ pub fn expandable_grid_rows(
     } else {
         capped_total.min(collapsed)
     };
-    grid_rows(ui, cols, width, gap, shown, item);
+    grid_rows(ui, cols, width, GRID_GAP, shown, item);
     if capped_total <= collapsed {
         return;
     }
