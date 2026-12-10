@@ -667,6 +667,8 @@ pub struct CardData<'a> {
     pub progress: Option<f32>,
     /// Muestra una estrella pequeña junto a `line1` (canales favoritos en Siguiendo).
     pub favorite: bool,
+    /// Etiquetas del directo (las `tags` de Twitch), como píldoras bajo la categoría.
+    pub tags: &'a [String],
 }
 
 /// Desplazamiento de la miniatura al pasar el ratón (deja ver el color de acento detrás).
@@ -732,6 +734,9 @@ pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData
                 if !d.line2.is_empty() {
                     ui.add(egui::Label::new(faint(d.line2).size(12.0)).truncate());
                 }
+                if !d.tags.is_empty() {
+                    card_tags(ui, d.tags, ui.available_width().min(width));
+                }
             });
         });
         let info = ui.interact(info.response.rect, resp.id.with("info"), Sense::click());
@@ -748,6 +753,60 @@ pub fn card(ui: &mut egui::Ui, images: &mut ImageCache, width: f32, d: &CardData
         });
     });
     click
+}
+
+/// Etiquetas del directo bajo la categoría: como mucho 3, sin salirse del ancho de la tarjeta.
+fn card_tags(ui: &mut egui::Ui, tags: &[String], max_w: f32) {
+    ui.add_space(2.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(max_w, 17.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let font = style::bold_font(10.5);
+    let mut x = rect.left();
+    for tag in tags.iter().take(3) {
+        let galley = painter.layout_no_wrap(tag.clone(), font.clone(), style::TEXT_DIM);
+        let pill_w = galley.size().x + 12.0;
+        let w = pill_w.min(rect.right() - x);
+        if w < 34.0 {
+            break;
+        }
+        let pill = egui::Rect::from_min_size(egui::pos2(x, rect.top() + 0.5), egui::vec2(w, 16.0));
+        painter.rect_filled(pill, CornerRadius::same(style::R_TAG), style::panel_hi());
+        painter
+            .with_clip_rect(pill.shrink2(egui::vec2(5.0, 0.0)))
+            .galley(
+                egui::pos2(
+                    pill.left() + 6.0,
+                    (pill.center().y - galley.size().y / 2.0).round(),
+                ),
+                galley,
+                style::TEXT_DIM,
+            );
+        x = pill.right() + 4.0;
+        if rect.right() - x < 40.0 {
+            break;
+        }
+    }
+}
+
+/// Dibuja `add` en una columna de como mucho `max_w` px, centrada en el ancho disponible.
+/// Se llama dentro de cada `ScrollArea` para que la barra de scroll quede en el borde de la
+/// ventana y no en el del contenido.
+pub fn centered(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let avail = ui.available_width();
+    let width = avail.min(max_w);
+    let left = ((avail - width) / 2.0).max(0.0);
+    let spacing = ui.spacing().item_spacing.x;
+    ui.horizontal_top(|ui| {
+        // Aquí, sin separación: el margen izquierdo tiene que ser exactamente el del centrado.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(left);
+        ui.vertical(|ui| {
+            // Lo de dentro conserva la separación normal entre widgets.
+            ui.spacing_mut().item_spacing.x = spacing;
+            ui.set_width(width);
+            add(ui);
+        });
+    });
 }
 
 fn paint_lifted_thumb(
@@ -912,9 +971,14 @@ pub fn box_art(
     clicked
 }
 
-/// Calcula `(columnas, ancho_por_tarjeta)` para repartir tarjetas en `avail` con separación `gap`.
-fn grid_layout(avail: f32, min_width: f32, gap: f32) -> (usize, f32) {
-    let cols = ((avail + gap) / (min_width + gap)).floor().max(1.0) as usize;
+/// Separación horizontal entre celdas de una rejilla.
+pub(super) const GRID_GAP: f32 = 16.0;
+
+/// Calcula `(columnas, ancho_por_tarjeta)` para repartir tarjetas en `avail` con separación
+/// `gap`, sin pasar de `max_cols` columnas (`usize::MAX` para no limitar).
+fn grid_layout(avail: f32, min_width: f32, gap: f32, max_cols: usize) -> (usize, f32) {
+    let fit = ((avail + gap) / (min_width + gap)).floor().max(1.0) as usize;
+    let cols = fit.min(max_cols.max(1));
     let width = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     (cols, width)
 }
@@ -943,44 +1007,78 @@ fn grid_rows(
     }
 }
 
-/// Reparte `count` elementos en una cuadrícula de columnas del ancho disponible.
+/// Reparte `count` elementos en una cuadrícula de columnas del ancho disponible, sin pasar de
+/// `max_cols` columnas (`usize::MAX` para no limitar).
 pub fn grid(
     ui: &mut egui::Ui,
     min_width: f32,
+    max_cols: usize,
     count: usize,
     item: impl FnMut(&mut egui::Ui, usize, f32),
 ) {
-    let gap = 16.0;
-    let (cols, width) = grid_layout(ui.available_width(), min_width, gap);
-    grid_rows(ui, cols, width, gap, count, item);
+    let (cols, width) = grid_layout(ui.available_width(), min_width, GRID_GAP, max_cols);
+    grid_rows(ui, cols, width, GRID_GAP, count, item);
 }
 
-/// Rejilla truncada a una sola fila por defecto; si hay más elementos (hasta `max_expanded`),
+/// Columnas y ancho de celda que usaría una [`grid`] con `avail` px de contenido.
+pub fn grid_geometry(avail: f32, min_width: f32, max_cols: usize) -> (usize, f32) {
+    grid_layout(avail, min_width, GRID_GAP, max_cols)
+}
+
+/// Rejilla truncada a una fila por defecto; si hay más elementos (hasta `max_expanded`),
 /// muestra debajo un separador centrado con «Mostrar más ▾» / «Mostrar menos ▴».
 pub fn expandable_grid(
     ui: &mut egui::Ui,
     min_width: f32,
+    max_cols: usize,
     total: usize,
     max_expanded: usize,
     expanded: &mut bool,
     item: impl FnMut(&mut egui::Ui, usize, f32),
 ) {
-    let gap = 16.0;
-    let (cols, width) = grid_layout(ui.available_width(), min_width, gap);
+    expandable_grid_rows(
+        ui,
+        min_width,
+        max_cols,
+        total,
+        max_expanded,
+        1,
+        "Mostrar más ▾",
+        expanded,
+        item,
+    );
+}
+
+/// Como [`expandable_grid`], con `collapsed_rows` filas a la vista cuando está plegada y el
+/// texto `more_label` del botón que la despliega.
+#[allow(clippy::too_many_arguments)]
+pub fn expandable_grid_rows(
+    ui: &mut egui::Ui,
+    min_width: f32,
+    max_cols: usize,
+    total: usize,
+    max_expanded: usize,
+    collapsed_rows: usize,
+    more_label: &str,
+    expanded: &mut bool,
+    item: impl FnMut(&mut egui::Ui, usize, f32),
+) {
+    let (cols, width) = grid_layout(ui.available_width(), min_width, GRID_GAP, max_cols);
     let capped_total = total.min(max_expanded);
+    let collapsed = cols.saturating_mul(collapsed_rows.max(1));
     let shown = if *expanded {
         capped_total
     } else {
-        capped_total.min(cols)
+        capped_total.min(collapsed)
     };
-    grid_rows(ui, cols, width, gap, shown, item);
-    if capped_total <= cols {
+    grid_rows(ui, cols, width, GRID_GAP, shown, item);
+    if capped_total <= collapsed {
         return;
     }
     let label = if *expanded {
         "Mostrar menos ▴"
     } else {
-        "Mostrar más ▾"
+        more_label
     };
     let row = ui.vertical_centered(|ui| {
         ui.add(
@@ -1514,5 +1612,35 @@ mod tests {
             fade_frame(&ctx, 1.0, url, Some(tex.id()), dur),
             (1.0, Duration::MAX)
         );
+    }
+
+    #[test]
+    fn grid_layout_caps_columns_and_fits_the_center_width() {
+        let gap = 16.0;
+        // A 2000 px: 6 tarjetas de 320 y 12 portadas de 152, como Twitch.
+        assert_eq!(grid_layout(2000.0, 280.0, gap, 6), (6, 320.0));
+        assert_eq!(grid_layout(2000.0, 150.0, gap, 12), (12, 152.0));
+        // Los vídeos (mínimo 260) no pasan de 6 aunque quepan 7.
+        assert_eq!(grid_layout(2000.0, 260.0, gap, 6), (6, 320.0));
+        for (avail, cols) in [
+            (1760.0, 6),
+            (1464.0, 5),
+            (1168.0, 4),
+            (872.0, 3),
+            (576.0, 2),
+            (575.0, 1),
+        ] {
+            assert_eq!(grid_layout(avail, 280.0, gap, 6).0, cols, "con {avail}");
+        }
+        assert_eq!(grid_layout(1976.0, 150.0, gap, 12).0, 12);
+        assert_eq!(grid_layout(1975.0, 150.0, gap, 12).0, 11);
+    }
+
+    #[test]
+    fn grid_layout_on_narrow_windows_and_without_cap() {
+        assert_eq!(grid_layout(600.0, 280.0, 16.0, 6), (2, 292.0));
+        assert_eq!(grid_layout(100.0, 280.0, 16.0, 6), (1, 100.0));
+        // Sin tope, como la página de canal, manda el ancho mínimo.
+        assert_eq!(grid_layout(2278.0, 260.0, 16.0, usize::MAX), (8, 270.0));
     }
 }

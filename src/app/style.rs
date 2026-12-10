@@ -210,6 +210,10 @@ pub const R_CARD: u8 = 10;
 pub const R_CONTROL: u8 = 8;
 pub const R_TAG: u8 = 5;
 
+/// Ancho máximo del contenido de las páginas de navegación: 6 tarjetas de 320 px con 16 de
+/// separación, como Twitch en una ventana de 2560. Si no cabe, manda el ancho disponible.
+pub const CONTENT_MAX_W: f32 = 2000.0;
+
 const SEMIBOLD: &str = "semibold";
 
 /// Fuente seminegrita (Segoe UI Semibold) para títulos y nombres.

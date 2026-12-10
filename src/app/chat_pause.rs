@@ -544,6 +544,8 @@ pub(super) mod test_support {
             page_epoch: 0,
             back_stack: Vec::new(),
             explore_tab: super::super::ExploreTab::Categories,
+            following_tab: super::super::FollowingTab::Summary,
+            following_live_expanded: false,
             followed_live: Vec::new(),
             followed_live_ver: 0,
             followed: Vec::new(),

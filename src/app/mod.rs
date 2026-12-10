@@ -16,6 +16,7 @@ mod feeds;
 mod first_run;
 mod following_extra;
 mod following_extra_view;
+mod following_page;
 mod home;
 mod input_preview;
 mod install_ui;
@@ -95,6 +96,15 @@ pub enum Page {
 pub enum ExploreTab {
     Categories,
     Streams,
+}
+
+/// Pestañas de «Siguiendo», como en Twitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowingTab {
+    Summary,
+    Live,
+    Videos,
+    Channels,
 }
 
 /// Dato que se carga en segundo plano.
@@ -252,6 +262,9 @@ pub struct App {
     pub(super) page_epoch: u64,
     back_stack: Vec<Page>,
     pub explore_tab: ExploreTab,
+    pub following_tab: FollowingTab,
+    /// Estado de «Mostrar todo» de los directos en el resumen de Siguiendo.
+    following_live_expanded: bool,
 
     pub followed_live: Vec<helix::Stream>,
     followed_live_ver: u64,
@@ -431,6 +444,8 @@ impl App {
             page_epoch: 0,
             back_stack: Vec::new(),
             explore_tab: ExploreTab::Categories,
+            following_tab: FollowingTab::Summary,
+            following_live_expanded: false,
             followed_live: Vec::new(),
             followed_live_ver: 0,
             followed: Vec::new(),
