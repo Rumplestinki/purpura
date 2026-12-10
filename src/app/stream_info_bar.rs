@@ -36,6 +36,13 @@ const PILL_GAP: f32 = 6.0;
 const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// Espera antes de volver a pedir los usuarios de un lote que falló.
 const CHANNEL_USERS_RETRY: Duration = Duration::from_secs(5 * 60);
+/// Tamaño del tiempo en directo y de los espectadores (antes 13 px).
+const LIVE_STATS_FONT: f32 = 15.0;
+/// Lo que crece la fila de datos al pasar de 13 a 15 px. [`InfoFit`] lo suma a sus umbrales
+/// para que «Compartir» y el tiempo no se corten con la franja estrecha.
+const LIVE_STATS_GROWTH: f32 = 18.0;
+/// Cuánto se confirma en el botón que el enlace se copió («✓ Copiado»).
+const SHARE_CONFIRM: Duration = Duration::from_millis(1_500);
 
 /// Qué se está viendo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,8 +122,8 @@ struct InfoFit {
 impl InfoFit {
     fn for_width(width: f32) -> Self {
         Self {
-            labels: width >= 900.0,
-            clock: width >= 560.0,
+            labels: width >= 900.0 + LIVE_STATS_GROWTH,
+            clock: width >= 560.0 + LIVE_STATS_GROWTH,
         }
     }
 }
@@ -335,6 +342,9 @@ impl App {
         about_fits: bool,
         action: &mut Option<InfoAction>,
     ) -> f32 {
+        let share_copied = self
+            .share_copied_at
+            .is_some_and(|at| at.elapsed() < SHARE_CONFIRM);
         let mut col = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
@@ -353,7 +363,7 @@ impl App {
         });
         let bottom = col.allocate_ui_with_layout(row_size, row, |ui| {
             ui.set_height(ROW_H);
-            bottom_row(ui, d, fit, action);
+            bottom_row(ui, d, fit, share_copied, action);
         });
         top.response.rect.left().min(bottom.response.rect.left())
     }
@@ -372,8 +382,14 @@ impl App {
                 let _ = open::that(category_web_url(&name));
             }
             InfoAction::Share => {
-                ctx.copy_text(d.share_url.clone());
-                self.notice("Enlace copiado");
+                if super::clipboard::copy_text(ctx, &d.share_url) {
+                    // Confirmación en el propio botón: no depende del aviso flotante, que
+                    // puede quedar tapado por el vídeo.
+                    self.share_copied_at = Some(Instant::now());
+                    ctx.request_repaint_after(SHARE_CONFIRM);
+                } else {
+                    self.notice("No se pudo copiar el enlace");
+                }
             }
             InfoAction::OpenTwitch => {
                 let _ = open::that(streamlink::channel_url(&d.login));
@@ -451,14 +467,24 @@ fn following_badge(ui: &mut egui::Ui, label: bool) {
 
 /// Fila de abajo a la derecha: «⋮», Compartir y, en directo, tiempo y espectadores (en VOD y
 /// clips, duración y fecha).
-fn bottom_row(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit, action: &mut Option<InfoAction>) {
+fn bottom_row(
+    ui: &mut egui::Ui,
+    d: &InfoData,
+    fit: InfoFit,
+    share_copied: bool,
+    action: &mut Option<InfoAction>,
+) {
     if let Some(a) = more_menu(ui, d) {
         *action = Some(a);
     }
-    let share = if fit.labels { "🔗 Compartir" } else { "🔗" };
+    let share = share_label(share_copied, fit.labels);
     if ui
         .add(widgets::ghost_button(share, 13.0))
-        .on_hover_text("Copiar el enlace")
+        .on_hover_text(if share_copied {
+            "Enlace copiado"
+        } else {
+            "Copiar el enlace"
+        })
         .clicked()
     {
         *action = Some(InfoAction::Share);
@@ -471,6 +497,17 @@ fn bottom_row(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit, action: &mut Option
     }
 }
 
+/// Texto de «Compartir»: normal, o la confirmación de que se copió (sólo el icono si la
+/// franja es estrecha).
+fn share_label(copied: bool, labels: bool) -> &'static str {
+    match (copied, labels) {
+        (true, true) => "✓ Copiado",
+        (true, false) => "✓",
+        (false, true) => "🔗 Compartir",
+        (false, false) => "🔗",
+    }
+}
+
 fn live_stats(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit) {
     let clock = d
         .started_at
@@ -479,7 +516,7 @@ fn live_stats(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit) {
     if let Some(secs) = clock.filter(|_| fit.clock) {
         ui.label(
             RichText::new(live_clock(secs))
-                .size(13.0)
+                .size(LIVE_STATS_FONT)
                 .color(style::TEXT),
         )
         .on_hover_text("Tiempo en directo");
@@ -488,7 +525,7 @@ fn live_stats(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit) {
         ui.label(
             RichText::new(format!("👤 {}", crate::helix::compact_number(v)))
                 .family(style::bold())
-                .size(13.0)
+                .size(LIVE_STATS_FONT)
                 .color(style::LIVE),
         )
         .on_hover_text(format!("{v} espectadores"));
@@ -813,6 +850,19 @@ mod tests {
         assert!(!narrow.labels && !narrow.clock);
     }
 
+    #[test]
+    fn share_button_confirms_the_copy_and_info_fit_counts_the_bigger_stats() {
+        assert_eq!(share_label(false, true), "🔗 Compartir");
+        assert_eq!(share_label(true, true), "✓ Copiado");
+        assert_eq!(share_label(false, false), "🔗");
+        assert_eq!(share_label(true, false), "✓");
+        // La fila de datos es más ancha a 15 px: los umbrales suben con ella.
+        assert!(!InfoFit::for_width(900.0).labels);
+        assert!(InfoFit::for_width(920.0).labels);
+        assert!(!InfoFit::for_width(570.0).clock);
+        assert!(InfoFit::for_width(580.0).clock);
+    }
+
     fn partner(login: &str, kind: &str) -> helix::User {
         serde_json::from_value(serde_json::json!({
             "id": format!("id-{login}"),
@@ -986,7 +1036,7 @@ mod tests {
             "EN DIRECTO",
         ];
         let wide = ["ℹ Acerca de", "♥ Siguiendo", "🔗 Compartir"];
-        for (width, labels) in [(1178.0, &wide[..]), (640.0, &[][..])] {
+        for (width, labels) in [(1178.0, &wide[..]), (950.0, &wide[..]), (640.0, &[][..])] {
             let mut app = app_with_full_strip();
             let (inner, texts) = strip_texts(&mut app, width);
             let expected = always

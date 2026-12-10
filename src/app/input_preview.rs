@@ -7,7 +7,7 @@ use std::sync::Arc;
 use eframe::egui::{self, RichText};
 
 use super::chat_store::ChannelChat;
-use super::chat_view::draw_tokens;
+use super::chat_view::{ChatInputHelp, chat_input_help, draw_tokens};
 use super::moderation::{ChatCommand, normalize_me, parse_command};
 use super::reply::{draw_reply_banner, prepare_outgoing_chat, should_cancel_reply_on_escape};
 use super::{App, style, widgets};
@@ -314,17 +314,23 @@ impl App {
         }
     }
 
-    fn chat_input_hint(&self, chat: &ChannelChat, logged: bool) -> String {
+    fn chat_input_hint(&self, chat: &ChannelChat, logged: bool) -> ChatInputHelp {
         if !logged {
-            return "Inicia sesión para escribir".to_string();
+            return ChatInputHelp {
+                hint: "Inicia sesión para escribir".to_string(),
+                tooltip: None,
+            };
         }
-        if self.combined_chat_active() {
-            return format!(
+        let combined = self.combined_chat_active();
+        let base = if combined {
+            format!(
                 "Enviar a {} (el canal con sonido)",
                 self.display_name(&chat.login)
-            );
-        }
-        "Enviar un mensaje (Tab completa emotes y nombres)".to_string()
+            )
+        } else {
+            "Enviar un mensaje (Tab completa emotes y nombres)".to_string()
+        };
+        chat_input_help(chat, &base, combined)
     }
 
     fn draw_chat_input_row(
@@ -333,7 +339,7 @@ impl App {
         chat: &mut ChannelChat,
         input_id: egui::Id,
         logged: bool,
-        hint: String,
+        hint: ChatInputHelp,
     ) -> InputRowOutput {
         let mut picker_button: Option<egui::Rect> = None;
         let row = ui.allocate_ui_with_layout(
@@ -348,15 +354,21 @@ impl App {
                     }
                     picker_button = Some(r.rect);
                 }
-                ui.add_enabled(
+                let field = ui.add_enabled(
                     logged,
                     egui::TextEdit::singleline(&mut chat.input)
                         .id(input_id)
-                        .hint_text(hint)
+                        .hint_text(hint.hint)
                         .desired_width(ui.available_width())
                         .lock_focus(true)
                         .char_limit(500),
-                )
+                );
+                // La descripción completa de los modos, al pasar el ratón por la caja.
+                if let Some(tip) = hint.tooltip {
+                    field.on_hover_text(tip)
+                } else {
+                    field
+                }
             },
         );
         InputRowOutput {
