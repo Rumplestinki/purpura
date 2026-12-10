@@ -17,6 +17,28 @@ pub(super) const CACHE_END_MARGIN_SECS: f64 = 1.0;
 /// Margen desde el final del búfer al volver al directo (`go_live` o clic en el borde).
 pub(super) const GO_LIVE_MARGIN_SECS: f64 = 1.5;
 
+/// Con el retroceso apagado, pausa a partir de la que al reanudar se recarga el directo; por
+/// debajo basta saltar al final del búfer.
+const LIVE_RESUME_SEEK_MAX_PAUSE: Duration = Duration::from_secs(30);
+
+/// Cómo volver al directo al reanudar con el retroceso apagado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveResume {
+    SeekToEnd,
+    Reload,
+}
+
+/// Con una pausa corta el final del búfer es el directo; si fue larga, no se sabe cuánto duró o
+/// el búfer hacia delante se llenó (mpv dejó de leer), hay que recargar.
+fn live_resume_action(paused_for: Option<Duration>, forward_bytes: u64) -> LiveResume {
+    let short = paused_for.is_some_and(|d| d < LIVE_RESUME_SEEK_MAX_PAUSE);
+    if short && forward_bytes < crate::mpv::FORWARD_FULL_BYTES {
+        LiveResume::SeekToEnd
+    } else {
+        LiveResume::Reload
+    }
+}
+
 /// Espera tras un clic en el vídeo antes de pausar: algo más que el tiempo de doble clic de
 /// Windows, para que un doble clic sólo cambie la pantalla completa.
 fn click_delay() -> Duration {
@@ -213,6 +235,7 @@ impl App {
         let cur_props = t.props();
         match key {
             "space" => {
+                let resuming = cur_props.pause;
                 if let Some(m) = t.mpv() {
                     m.command(json!(["cycle", "pause"]));
                 }
@@ -220,6 +243,7 @@ impl App {
                     let cur = swap.target_pause.unwrap_or(cur_props.pause);
                     swap.target_pause = Some(!cur);
                 }
+                self.after_pause_toggle(idx, resuming);
             }
             "m" => {
                 if let Some(m) = t.mpv() {
@@ -240,7 +264,39 @@ impl App {
         }
     }
 
+    /// Anota cuándo se pausó y, con el retroceso apagado, devuelve al directo al reanudarlo.
+    fn after_pause_toggle(&mut self, idx: usize, resuming: bool) {
+        let rewind = self.cfg.rewind_enabled;
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
+        if !resuming {
+            t.paused_since = Some(Instant::now());
+            return;
+        }
+        let paused_for = t.paused_since.take().map(|at| at.elapsed());
+        if rewind || t.live_login().is_none() || t.status != TileStatus::Playing {
+            return;
+        }
+        match live_resume_action(paused_for, t.props().forward_bytes) {
+            LiveResume::SeekToEnd => self.seek_to_live_edge(idx),
+            LiveResume::Reload => self.reload_live(idx),
+        }
+    }
+
+    /// Un directo sin retroceso no se puede recorrer.
+    fn seek_blocked(&self, idx: usize) -> bool {
+        !self.cfg.rewind_enabled
+            && self
+                .tiles
+                .get(idx)
+                .is_some_and(|t| t.live_login().is_some())
+    }
+
     pub fn seek_relative(&mut self, idx: usize, secs: f64) {
+        if self.seek_blocked(idx) {
+            return;
+        }
         let Some(t) = self.tiles.get(idx) else { return };
         let p = t.props();
         if let (Some(m), Some(pos)) = (t.mpv(), p.time_pos) {
@@ -257,12 +313,28 @@ impl App {
     }
 
     pub fn seek_absolute(&mut self, idx: usize, target: f64) {
+        if self.seek_blocked(idx) {
+            return;
+        }
         if let Some(m) = self.tiles.get(idx).and_then(|t| t.mpv()) {
             m.command(json!(["seek", target, "absolute"]));
         }
     }
 
     pub fn go_live(&mut self, idx: usize) {
+        // En pausa y sin retroceso, el final del búfer puede no ser ya el directo.
+        if self.seek_blocked(idx) && self.tiles[idx].props().pause {
+            let ctx = self.bridge.ctx.clone();
+            return self.player_key(Some(idx), "space", &ctx);
+        }
+        if let Some(t) = self.tiles.get_mut(idx) {
+            t.paused_since = None;
+        }
+        self.seek_to_live_edge(idx);
+    }
+
+    /// Salta al final del búfer y quita la pausa.
+    fn seek_to_live_edge(&mut self, idx: usize) {
         let Some(t) = self.tiles.get(idx) else { return };
         if let (Some(m), Some((start, end))) = (t.mpv(), t.props().cache) {
             m.command(json!([
@@ -276,6 +348,10 @@ impl App {
 
     /// Guarda un clip local desde la caché: los últimos N segundos, o alrededor de `around`.
     pub fn save_clip(&mut self, idx: usize, around: Option<f64>) {
+        if !self.cfg.rewind_enabled {
+            self.notice(crate::config::REWIND_OFF_HINT);
+            return;
+        }
         let Some(t) = self.tiles.get(idx) else { return };
         let p = t.props();
         let Some((cs, ce)) = p.cache else {
@@ -396,11 +472,69 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use eframe::egui;
+
+    use super::{LIVE_RESUME_SEEK_MAX_PAUSE, LiveResume, live_resume_action};
 
     use crate::app::chat_pause::test_support::test_app;
     use crate::app::tile::tests::new_for_test as test_live_tile;
     use crate::win::VideoMouse;
+
+    #[test]
+    fn live_resume_seeks_on_short_pauses_and_reloads_on_long_ones_or_a_full_buffer() {
+        let full = crate::mpv::FORWARD_FULL_BYTES;
+        let just_under = LIVE_RESUME_SEEK_MAX_PAUSE - Duration::from_millis(1);
+        assert_eq!(LIVE_RESUME_SEEK_MAX_PAUSE, Duration::from_secs(30));
+        assert_eq!(
+            live_resume_action(Some(just_under), full - 1),
+            LiveResume::SeekToEnd
+        );
+        assert_eq!(
+            live_resume_action(Some(LIVE_RESUME_SEEK_MAX_PAUSE), 0),
+            LiveResume::Reload
+        );
+        // Búfer hacia delante lleno: mpv dejó de leer aunque la pausa fuera corta.
+        assert_eq!(
+            live_resume_action(Some(Duration::from_secs(1)), full),
+            LiveResume::Reload
+        );
+        // Sin saber desde cuándo estaba en pausa, mejor recargar.
+        assert_eq!(live_resume_action(None, 0), LiveResume::Reload);
+    }
+
+    #[test]
+    fn pausing_remembers_when_and_resuming_forgets_it() {
+        let mut app = test_app();
+        let ctx = app.bridge.ctx.clone();
+        app.cfg.rewind_enabled = true;
+        app.tiles.push(test_live_tile(1, "ibai"));
+
+        app.player_key(Some(0), "space", &ctx);
+        assert!(app.tiles[0].paused_since.is_some());
+
+        app.tiles[0].props.lock().expect("props").pause = true;
+        app.player_key(Some(0), "space", &ctx);
+        assert!(app.tiles[0].paused_since.is_none());
+    }
+
+    #[test]
+    fn rewind_off_gives_no_disk_cache_and_no_clips() {
+        let mut app = test_app();
+        app.tiles.push(test_live_tile(1, "ibai"));
+        assert!(!app.cfg.rewind_enabled);
+        assert!(!app.tile_wants_disk_cache(0));
+        app.save_clip(0, None);
+        assert!(
+            app.notices
+                .iter()
+                .any(|(_, text)| text == crate::config::REWIND_OFF_HINT),
+            "guardar un clip sin retroceso avisa de cómo activarlo"
+        );
+        app.cfg.rewind_enabled = true;
+        assert!(app.tile_wants_disk_cache(0));
+    }
 
     #[test]
     fn clicking_video_with_open_menu_closes_menu_without_toggling_pause() {

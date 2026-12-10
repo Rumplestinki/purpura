@@ -75,30 +75,49 @@ const PRIMARY_BACK_MIB_PER_MIN: u32 = 64;
 const MAX_PRIMARY_BACK_MIB: u32 = 4096;
 /// Búfer de retroceso en RAM para reproductores secundarios del mosaico sin caché en disco.
 const SECONDARY_DEMUXER_BACK_MIB: u32 = 16;
+/// Búfer de retroceso en RAM con el retroceso apagado: basta para el último grupo de
+/// fotogramas, que hace falta al saltar hacia delante para volver al directo.
+const NO_REWIND_BACK_MIB: u32 = 4;
+/// Búfer hacia delante de mpv. Lleno, deja de leer del directo.
+const FORWARD_BUFFER_MIB: u32 = 48;
+/// A partir de aquí (95 %) el búfer hacia delante se da por lleno.
+pub const FORWARD_FULL_BYTES: u64 = FORWARD_BUFFER_MIB as u64 * 1024 * 1024 / 20 * 19;
 
 /// Configuración de caché de mpv derivada del papel del reproductor (principal o secundario).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheConfig {
     pub disk_cache: bool,
     pub max_back_mib: u32,
+    /// `demuxer-donate-buffer`: con él, mpv presta al búfer de atrás lo que no use el de delante.
+    pub donate_buffer: bool,
 }
 
-/// Decide los parámetros de caché de mpv según si el reproductor usa caché en disco
-/// (principal) o sólo un búfer reducido en RAM (secundario del mosaico).
-pub fn cache_config_for_role(disk_cache: bool, rewind_minutes: u32) -> CacheConfig {
-    if disk_cache {
-        let max_back_mib =
-            (rewind_minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB);
-        CacheConfig {
-            disk_cache: true,
-            max_back_mib,
-        }
-    } else {
-        CacheConfig {
+/// Decide la caché de mpv de cualquier reproductor en todos los momentos (al arrancar, antes
+/// de cargar y en caliente por IPC). `disk_cache` es el papel: principal (caché en disco) o
+/// secundario del mosaico (búfer reducido en RAM). Con `rewind_minutes` en `None` (retroceso
+/// apagado) ninguno usa disco ni guarda apenas nada hacia atrás.
+pub fn cache_config_for_role(disk_cache: bool, rewind_minutes: Option<u32>) -> CacheConfig {
+    let Some(minutes) = rewind_minutes else {
+        return CacheConfig {
             disk_cache: false,
-            max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
-        }
+            max_back_mib: NO_REWIND_BACK_MIB,
+            donate_buffer: false,
+        };
+    };
+    let max_back_mib = if disk_cache {
+        (minutes.max(1) * PRIMARY_BACK_MIB_PER_MIN).min(MAX_PRIMARY_BACK_MIB)
+    } else {
+        SECONDARY_DEMUXER_BACK_MIB
+    };
+    CacheConfig {
+        disk_cache,
+        max_back_mib,
+        donate_buffer: true,
     }
+}
+
+fn yes_no(on: bool) -> &'static str {
+    if on { "yes" } else { "no" }
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +128,8 @@ pub struct MpvOptions {
     pub volume: f64,
     pub muted: bool,
     pub hwdec: bool,
-    pub rewind_minutes: u32,
+    /// Minutos de retroceso, o `None` si el retroceso del directo está apagado.
+    pub rewind_minutes: Option<u32>,
     /// Usar caché de retroceso en disco (`true` en principal; `false` en secundarios del mosaico).
     pub disk_cache: bool,
     pub input_conf: PathBuf,
@@ -334,11 +354,7 @@ impl MpvHandle {
             "demuxer-max-back-bytes",
             format!("{}MiB", config.max_back_mib)
         ]);
-        let disk_flag = json!([
-            "set_property",
-            "cache-on-disk",
-            if config.disk_cache { "yes" } else { "no" }
-        ]);
+        let disk_flag = json!(["set_property", "cache-on-disk", yes_no(config.disk_cache)]);
         if config.disk_cache {
             self.request_with_timeout(max_back, timeout)
                 .await
@@ -354,20 +370,26 @@ impl MpvHandle {
                 .await
                 .context("ajustar demuxer-max-back-bytes")?;
         }
+        let donate = json!([
+            "set_property",
+            "demuxer-donate-buffer",
+            yes_no(config.donate_buffer)
+        ]);
+        self.request_with_timeout(donate, timeout)
+            .await
+            .context("ajustar demuxer-donate-buffer")?;
         Ok(())
     }
 
     /// Aplica las propiedades de caché del papel actual justo antes de cargar un flujo.
     pub fn apply_cache_config(&self, config: &CacheConfig, cache_dir: &std::path::Path) {
         self.set("demuxer-cache-dir", cache_dir.display().to_string());
-        self.set(
-            "cache-on-disk",
-            if config.disk_cache { "yes" } else { "no" },
-        );
+        self.set("cache-on-disk", yes_no(config.disk_cache));
         self.set(
             "demuxer-max-back-bytes",
             format!("{}MiB", config.max_back_mib),
         );
+        self.set("demuxer-donate-buffer", yes_no(config.donate_buffer));
     }
 
     /// Carga una URL. `options` son opciones por archivo (p. ej. `start=120`).
@@ -417,9 +439,10 @@ fn push_cache_args(args: &mut Vec<String>, opts: &MpvOptions) {
         "--demuxer-max-back-bytes={}MiB",
         cache.max_back_mib
     ));
+    args.push(format!("--cache-on-disk={}", yes_no(cache.disk_cache)));
     args.push(format!(
-        "--cache-on-disk={}",
-        if cache.disk_cache { "yes" } else { "no" }
+        "--demuxer-donate-buffer={}",
+        yes_no(cache.donate_buffer)
     ));
     // Siempre apuntamos a `mpv-cache` incluso en secundarios: si se promocionan después
     // activando `cache-on-disk` por IPC, mpv escribirá en nuestra carpeta y nunca en `~~cache`.
@@ -471,7 +494,7 @@ fn build_args_with_video(opts: &MpvOptions, pipe: &str, video_enabled: bool) -> 
         "--network-timeout=20".into(),
         "--cache=yes".into(),
         "--demuxer-seekable-cache=yes".into(),
-        "--demuxer-max-bytes=48MiB".into(),
+        format!("--demuxer-max-bytes={FORWARD_BUFFER_MIB}MiB"),
         "--volume-max=130".into(),
         format!("--volume={:.0}", opts.volume.clamp(0.0, 130.0)),
         format!("--mute={}", if opts.muted { "yes" } else { "no" }),
@@ -737,6 +760,14 @@ pub fn seekable_range(cache_state: &Value) -> Option<(f64, f64)> {
     (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
 }
 
+/// Bytes ya leídos por delante de la posición actual (`fw-bytes` de `demuxer-cache-state`).
+pub fn forward_bytes(cache_state: &Value) -> u64 {
+    cache_state
+        .get("fw-bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// Borra restos de la caché de vídeo de ejecuciones anteriores (los archivos en uso se ignoran).
 pub fn clean_video_cache() {
     let dir = crate::paths::video_cache_dir();
@@ -814,7 +845,7 @@ mod tests {
             volume: 50.0,
             muted: false,
             hwdec: true,
-            rewind_minutes: 5,
+            rewind_minutes: Some(5),
             disk_cache: true,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
@@ -844,7 +875,7 @@ mod tests {
             volume: TEST_VOLUME,
             muted: true,
             hwdec: true,
-            rewind_minutes: TEST_REWIND_MINUTES,
+            rewind_minutes: Some(TEST_REWIND_MINUTES),
             disk_cache: false,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
@@ -871,29 +902,78 @@ mod tests {
         /// Cero minutos debe acotarse a un mínimo de un minuto en el principal.
         const REWIND_ZERO_MIN: u32 = 0;
 
-        let primary = cache_config_for_role(true, REWIND_FIVE_MIN);
+        let primary = cache_config_for_role(true, Some(REWIND_FIVE_MIN));
         assert_eq!(
             primary,
             CacheConfig {
                 disk_cache: true,
                 max_back_mib: REWIND_FIVE_MIN * PRIMARY_BACK_MIB_PER_MIN,
+                donate_buffer: true,
             }
         );
 
-        let min_primary = cache_config_for_role(true, REWIND_ZERO_MIN);
+        let min_primary = cache_config_for_role(true, Some(REWIND_ZERO_MIN));
         assert_eq!(min_primary.max_back_mib, PRIMARY_BACK_MIB_PER_MIN);
 
-        let capped = cache_config_for_role(true, REWIND_EXCESSIVE_MIN);
+        let capped = cache_config_for_role(true, Some(REWIND_EXCESSIVE_MIN));
         assert_eq!(capped.max_back_mib, MAX_PRIMARY_BACK_MIB);
 
-        let secondary = cache_config_for_role(false, REWIND_FIVE_MIN);
+        let secondary = cache_config_for_role(false, Some(REWIND_FIVE_MIN));
         assert_eq!(
             secondary,
             CacheConfig {
                 disk_cache: false,
                 max_back_mib: SECONDARY_DEMUXER_BACK_MIB,
+                donate_buffer: true,
             }
         );
+    }
+
+    #[test]
+    fn rewind_off_uses_no_disk_and_minimal_back_buffer_for_every_role() {
+        let off = CacheConfig {
+            disk_cache: false,
+            max_back_mib: NO_REWIND_BACK_MIB,
+            donate_buffer: false,
+        };
+        // Principal y secundarios del mosaico reciben lo mismo.
+        assert_eq!(cache_config_for_role(true, None), off);
+        assert_eq!(cache_config_for_role(false, None), off);
+        let secondary_on = cache_config_for_role(false, Some(5));
+        assert!(
+            off.max_back_mib <= secondary_on.max_back_mib,
+            "apagado nunca retiene más que un secundario"
+        );
+
+        let opts = MpvOptions {
+            exe: PathBuf::from("mpv.exe"),
+            wid: Some(1),
+            volume: 50.0,
+            muted: false,
+            hwdec: true,
+            rewind_minutes: None,
+            disk_cache: true,
+            input_conf: PathBuf::from("input.conf"),
+            log_file: None,
+            no_media_controls: false,
+        };
+        let args = build_args_with_video(&opts, r"\\.\pipe\off", true);
+        for expected in [
+            "--cache-on-disk=no",
+            "--demuxer-max-back-bytes=4MiB",
+            "--demuxer-donate-buffer=no",
+            "--demuxer-max-bytes=48MiB",
+        ] {
+            assert!(args.contains(&expected.to_string()), "falta {expected}");
+        }
+        assert!(!args.contains(&"--cache-on-disk=yes".to_string()));
+    }
+
+    #[test]
+    fn forward_bytes_reads_the_demuxer_cache_state() {
+        assert_eq!(forward_bytes(&json!({"fw-bytes": 1234})), 1234);
+        assert_eq!(forward_bytes(&json!({"seekable-ranges": []})), 0);
+        assert!(FORWARD_FULL_BYTES < u64::from(FORWARD_BUFFER_MIB) * 1024 * 1024);
     }
 
     #[test]
@@ -1083,7 +1163,7 @@ mod tests {
             volume: TEST_VOLUME,
             muted: false,
             hwdec: true,
-            rewind_minutes: TEST_REWIND_MIN,
+            rewind_minutes: Some(TEST_REWIND_MIN),
             disk_cache: true,
             input_conf: PathBuf::from("input.conf"),
             log_file: None,
@@ -1163,7 +1243,7 @@ mod tests {
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .expect("escribir respuesta");
-                if commands.len() == 4 {
+                if commands.len() == 6 {
                     break;
                 }
             }
@@ -1171,13 +1251,19 @@ mod tests {
         });
 
         handle
-            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_secs(1))
+            .set_disk_cache_with_timeout(
+                cache_config_for_role(true, Some(5)),
+                Duration::from_secs(1),
+            )
             .await
-            .expect("debe confirmar ambos set_property al activar");
+            .expect("debe confirmar los set_property al activar");
         handle
-            .set_disk_cache_with_timeout(cache_config_for_role(false, 5), Duration::from_secs(1))
+            .set_disk_cache_with_timeout(
+                cache_config_for_role(false, Some(5)),
+                Duration::from_secs(1),
+            )
             .await
-            .expect("debe confirmar ambos set_property al desactivar");
+            .expect("debe confirmar los set_property al desactivar");
 
         let commands = server_task.await.expect("tarea servidor");
         assert_eq!(
@@ -1185,8 +1271,10 @@ mod tests {
             vec![
                 json!(["set_property", "demuxer-max-back-bytes", "320MiB"]),
                 json!(["set_property", "cache-on-disk", "yes"]),
+                json!(["set_property", "demuxer-donate-buffer", "yes"]),
                 json!(["set_property", "cache-on-disk", "no"]),
                 json!(["set_property", "demuxer-max-back-bytes", "16MiB"]),
+                json!(["set_property", "demuxer-donate-buffer", "yes"]),
             ]
         );
         drop(handle);
@@ -1206,7 +1294,10 @@ mod tests {
             next_id: Arc::new(AtomicU64::new(1)),
         };
         let err = timeout_handle
-            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_millis(20))
+            .set_disk_cache_with_timeout(
+                cache_config_for_role(true, Some(5)),
+                Duration::from_millis(20),
+            )
             .await
             .expect_err("sin respuesta debe agotar espera");
         assert!(format!("{err:#}").contains("no respondió"), "{err:#}");
@@ -1249,7 +1340,10 @@ mod tests {
             }
         });
         let err = err_handle
-            .set_disk_cache_with_timeout(cache_config_for_role(true, 5), Duration::from_secs(1))
+            .set_disk_cache_with_timeout(
+                cache_config_for_role(true, Some(5)),
+                Duration::from_secs(1),
+            )
             .await
             .expect_err("debe propagar el rechazo de mpv al activar");
         let full = format!("{err:#}");
@@ -1258,7 +1352,10 @@ mod tests {
             "{full}"
         );
         let err_off = err_handle
-            .set_disk_cache_with_timeout(cache_config_for_role(false, 5), Duration::from_secs(1))
+            .set_disk_cache_with_timeout(
+                cache_config_for_role(false, Some(5)),
+                Duration::from_secs(1),
+            )
             .await
             .expect_err("debe propagar el rechazo de mpv al desactivar");
         let full_off = format!("{err_off:#}");

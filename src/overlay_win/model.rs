@@ -57,6 +57,13 @@ pub struct TimelineState {
     pub badge_or_clock: String,
 }
 
+impl TimelineState {
+    /// Directo sin retroceso: no hay tramo que recorrer y la barra va llena.
+    pub(super) fn is_fixed_line(&self) -> bool {
+        self.live && self.hi <= self.lo && self.pos_frac >= 1.0
+    }
+}
+
 impl Default for TimelineState {
     fn default() -> Self {
         Self {
@@ -89,6 +96,8 @@ pub struct OverlayViewState {
     pub show_skip: bool,
     pub show_volume: bool,
     pub show_clip: bool,
+    /// «Guardar clip» necesita el retroceso encendido: apagado se ve atenuado y no responde.
+    pub clip_enabled: bool,
     pub show_speed: bool,
     pub show_pip: bool,
     pub show_listen: bool,
@@ -130,6 +139,7 @@ impl Default for OverlayViewState {
             show_skip: true,
             show_volume: true,
             show_clip: true,
+            clip_enabled: true,
             show_speed: false,
             show_pip: true,
             show_listen: false,

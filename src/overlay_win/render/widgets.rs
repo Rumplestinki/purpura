@@ -20,7 +20,9 @@ impl D2dSurface {
     ) {
         let s = layout.ppp;
         let sr = layout.seek_rect;
-        let active = hovered == Some(ControlHit::SeekBar) || dragging == Some(ControlHit::SeekBar);
+        let fixed = timeline.is_fixed_line();
+        let active = !fixed
+            && (hovered == Some(ControlHit::SeekBar) || dragging == Some(ControlHit::SeekBar));
         let track_h = if active { 6.0 * s } else { 3.5 * s };
         let cy = (sr.top + sr.bottom) * 0.5;
         let track_y = cy - track_h * 0.5;
@@ -43,7 +45,11 @@ impl D2dSurface {
                     radiusX: radius,
                     radiusY: radius,
                 },
-                &self.brushes.track,
+                if fixed {
+                    &self.brushes.accent
+                } else {
+                    &self.brushes.track
+                },
             );
         }
 
@@ -108,7 +114,8 @@ impl D2dSurface {
         hovered: Option<ControlHit>,
         dragging: Option<ControlHit>,
     ) {
-        let is_hover = hovered == Some(hit) && hit != ControlHit::VolumeSlider;
+        let disabled = hit == ControlHit::Clip && !state.clip_enabled;
+        let is_hover = hovered == Some(hit) && hit != ControlHit::VolumeSlider && !disabled;
         let is_on = match hit {
             ControlHit::Theater => state.theater,
             ControlHit::Chat => state.chat_shown && state.chat_fits,
@@ -137,7 +144,7 @@ impl D2dSurface {
                 );
             }
 
-            let fg = if hit == ControlHit::Chat && !state.chat_fits {
+            let fg = if disabled || (hit == ControlHit::Chat && !state.chat_fits) {
                 &self.brushes.faint
             } else if is_on && !is_hover {
                 &self.brushes.accent_soft

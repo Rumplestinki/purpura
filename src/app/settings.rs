@@ -6,6 +6,11 @@ use super::settings_lists::{ListField, edit_list_field};
 use super::{App, LoginState, style, widgets};
 use crate::alerts::AlertRule;
 use crate::auth;
+use crate::config::Config;
+
+/// Ayuda de la fila «Retroceso del directo».
+const REWIND_HELP: &str = "Graba en disco los últimos minutos para volver atrás, ir a los momentos \
+                           y guardar clips. Apagado no graba nada";
 
 const QUALITIES: &[(&str, &str)] = &[
     ("best", "Automática (la mejor)"),
@@ -177,43 +182,52 @@ impl App {
         let mut changed = false;
         let mut secondary_changed = false;
         let preferred_before = self.cfg.preferred_quality.clone();
+        let rewind_before = self.cfg.rewind_enabled;
         group(ui, "Reproducción", |ui| {
-            egui::Grid::new("play_grid").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                ui.label("Calidad preferida");
-                changed |= combo(ui, "q_pref", &mut self.cfg.preferred_quality, QUALITIES);
-                ui.end_row();
-                ui.label("Calidad de los demás en el mosaico");
-                if combo(ui, "q_sec", &mut self.cfg.secondary_quality, QUALITIES) {
-                    changed = true;
-                    secondary_changed = true;
-                }
-                ui.end_row();
-                ui.label("Códecs de vídeo");
-                changed |= combo(ui, "codecs", &mut self.cfg.codecs, CODECS);
-                ui.end_row();
-                ui.label("Retroceso del directo");
-                changed |= widgets::slider(ui,egui::Slider::new(&mut self.cfg.rewind_minutes, 1..=30).suffix(" min"))
-                    .on_hover_text("Se guarda en disco, no en RAM. Permite volver atrás, ir a los momentos y guardar clips.")
-                    .changed();
-                ui.end_row();
-                ui.label("Duración de los clips");
-                changed |= widgets::slider(ui,egui::Slider::new(&mut self.cfg.clip_seconds, 5..=180).suffix(" s")).changed();
-                ui.end_row();
-                ui.label("Carpeta de clips");
-                ui.horizontal(|ui| {
-                    let mut dir = self.cfg.clips_dir().display().to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut dir).desired_width(300.0)).changed() {
-                        self.cfg.clips_dir = dir;
+            egui::Grid::new("play_grid")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Calidad preferida");
+                    changed |= combo(ui, "q_pref", &mut self.cfg.preferred_quality, QUALITIES);
+                    ui.end_row();
+                    ui.label("Calidad de los demás en el mosaico");
+                    if combo(ui, "q_sec", &mut self.cfg.secondary_quality, QUALITIES) {
                         changed = true;
+                        secondary_changed = true;
                     }
-                    if ui.button("Abrir").clicked() {
-                        let d = self.cfg.clips_dir();
-                        let _ = std::fs::create_dir_all(&d);
-                        let _ = open::that(d);
-                    }
+                    ui.end_row();
+                    ui.label("Códecs de vídeo");
+                    changed |= combo(ui, "codecs", &mut self.cfg.codecs, CODECS);
+                    ui.end_row();
+                    ui.label("Retroceso del directo");
+                    changed |= rewind_controls(ui, &mut self.cfg);
+                    ui.end_row();
+                    ui.label("Duración de los clips");
+                    changed |= widgets::slider(
+                        ui,
+                        egui::Slider::new(&mut self.cfg.clip_seconds, 5..=180).suffix(" s"),
+                    )
+                    .changed();
+                    ui.end_row();
+                    ui.label("Carpeta de clips");
+                    ui.horizontal(|ui| {
+                        let mut dir = self.cfg.clips_dir().display().to_string();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut dir).desired_width(300.0))
+                            .changed()
+                        {
+                            self.cfg.clips_dir = dir;
+                            changed = true;
+                        }
+                        if ui.button("Abrir").clicked() {
+                            let d = self.cfg.clips_dir();
+                            let _ = std::fs::create_dir_all(&d);
+                            let _ = open::that(d);
+                        }
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-            });
             changed |= ui
                 .checkbox(
                     &mut self.cfg.low_latency,
@@ -243,7 +257,7 @@ impl App {
                 .changed();
             ui.label(
                 widgets::dim(
-                    "Los cambios de retroceso se aplican en la siguiente carga y los de GPU al abrir un reproductor nuevo.",
+                    "Activar o apagar el retroceso vale al momento; los minutos, en la siguiente carga, y la GPU, al abrir un reproductor nuevo.",
                 )
                 .size(11.0),
             );
@@ -254,6 +268,9 @@ impl App {
         // Los directos que ya se están viendo cambian a la nueva calidad.
         if secondary_changed || self.cfg.preferred_quality != preferred_before {
             self.apply_roles();
+        }
+        if self.cfg.rewind_enabled != rewind_before {
+            self.apply_rewind_setting();
         }
     }
 
@@ -913,6 +930,25 @@ fn draw_moderation_checkbox(
         .size(11.0),
     );
     resp
+}
+
+/// Casilla «Activado» y, sólo con ella, el deslizador de minutos. Devuelve si algo cambió.
+fn rewind_controls(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
+    ui.horizontal(|ui| {
+        let mut changed = ui
+            .checkbox(&mut cfg.rewind_enabled, "Activado")
+            .on_hover_text(REWIND_HELP)
+            .changed();
+        ui.add_enabled_ui(cfg.rewind_enabled, |ui| {
+            let minutes = egui::Slider::new(&mut cfg.rewind_minutes, 1..=30).suffix(" min");
+            changed |= widgets::slider(ui, minutes)
+                .on_hover_text(REWIND_HELP)
+                .on_disabled_hover_text(REWIND_HELP)
+                .changed();
+        });
+        changed
+    })
+    .inner
 }
 
 fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, &str)]) -> bool {

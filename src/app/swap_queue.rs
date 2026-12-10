@@ -22,6 +22,8 @@ pub(super) struct SwapRequest {
     pub prev: TileSwapSnapshot,
     pub start: Option<f64>,
     pub keep_probe: bool,
+    /// Recarga a la calidad que ya suena (volver al directo): no se descarta por ser la misma.
+    pub reload: bool,
 }
 
 impl SwapRequest {
@@ -63,7 +65,7 @@ impl SwapScheduler {
         if let Some(pos) = self.queued.iter().position(|q| q.tile_id == req.tile_id) {
             return self.enqueue_over_queued(pos, req);
         }
-        if req.quality == req.prev_quality {
+        if req.quality == req.prev_quality && !req.reload {
             return QueueDecision::Deduplicated;
         }
         if self.active.len() < MAX_CONCURRENT_SWAPS {
@@ -179,6 +181,7 @@ pub(super) mod tests {
             prev: TileSwapSnapshot::default(),
             start: None,
             keep_probe: true,
+            reload: false,
         }
     }
 
@@ -270,6 +273,26 @@ pub(super) mod tests {
         assert_eq!(sched.active_len(), 0);
         sched.clear();
         assert_eq!(sched.queued_len(), 0);
+    }
+
+    #[test]
+    fn reload_at_the_playing_quality_is_not_deduplicated() {
+        let mut sched = SwapScheduler::default();
+        assert_eq!(
+            sched.enqueue(req(1, "best", "best")),
+            QueueDecision::Deduplicated
+        );
+        let reload = SwapRequest {
+            reload: true,
+            ..req(1, "best", "best")
+        };
+        assert!(matches!(
+            sched.enqueue(reload),
+            QueueDecision::StartNow {
+                replaced_active: None,
+                ..
+            }
+        ));
     }
 
     #[test]

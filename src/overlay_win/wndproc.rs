@@ -102,8 +102,10 @@ extern "system" fn overlay_wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 && !inner.suspended
             {
                 let want_hand = inner.dragging.is_some()
-                    || inner.hovered.is_some_and(|hit| {
-                        hit != ControlHit::SeekBar || inner.timeline.hi > inner.timeline.lo
+                    || inner.hovered.is_some_and(|hit| match hit {
+                        ControlHit::SeekBar => inner.timeline.hi > inner.timeline.lo,
+                        ControlHit::Clip => inner.state.clip_enabled,
+                        _ => true,
                     });
                 let cursor_id = if want_hand { IDC_HAND } else { IDC_ARROW };
                 // SAFETY: `LoadCursorW(None, ...)` devuelve un cursor estándar del sistema.

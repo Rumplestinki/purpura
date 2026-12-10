@@ -11,6 +11,7 @@ use super::player_actions::{CACHE_START_MARGIN_SECS, GO_LIVE_MARGIN_SECS};
 use super::quality_menu::{self, MenuPlace, QualityMenu, QualityMenuAction};
 use super::tile::{Props, Source, TileStatus};
 use super::{App, Page, layout, modes, style, widgets};
+use crate::config::REWIND_OFF_HINT;
 
 pub(super) use super::quality_menu::seen_quality_label;
 
@@ -77,6 +78,11 @@ enum SeekAction {
 }
 
 impl Timeline {
+    /// Directo sin retroceso: línea fija, sin tirador, clic ni tooltip.
+    fn is_fixed_line(&self) -> bool {
+        self.live && self.hi <= self.lo
+    }
+
     fn empty() -> Self {
         Self {
             lo: 0.0,
@@ -117,13 +123,31 @@ impl Timeline {
     }
 }
 
-fn compute_live_timeline(p: &Props, rewind_minutes: u32) -> Timeline {
+/// Línea de un directo con el retroceso apagado: no hay tramo que recorrer (`lo == hi`), pero
+/// se sigue sabiendo si va al día.
+fn fixed_live_line(cache_end: f64, pos: f64) -> Timeline {
+    Timeline {
+        lo: cache_end,
+        hi: cache_end,
+        buf_lo: cache_end,
+        pos,
+        buf_start_frac: 0.0,
+        pos_frac: 1.0,
+        at_live: cache_end - pos < LIVE_EDGE_MARGIN_SECS,
+        live: true,
+    }
+}
+
+fn compute_live_timeline(p: &Props, rewind_minutes: Option<u32>) -> Timeline {
     let (Some((cache_start, cache_end)), Some(pos)) = (p.cache, p.time_pos) else {
         return Timeline::empty();
     };
     if cache_end <= 0.0 || cache_end < cache_start {
         return Timeline::empty();
     }
+    let Some(rewind_minutes) = rewind_minutes else {
+        return fixed_live_line(cache_end, pos);
+    };
     let window = f64::from(rewind_minutes.max(1)) * 60.0;
     let hi = cache_end;
     let lo = cache_start.min(hi - window);
@@ -170,8 +194,9 @@ fn compute_vod_timeline(p: &Props) -> Timeline {
 }
 
 /// Límites y posición de la línea de tiempo: en directo, al menos `rewind_minutes` y todo el
-/// búfer accesible cuando supera la ventana; en VOD y clips, de `0` a `duration`.
-pub(super) fn compute_timeline(p: &Props, live: bool, rewind_minutes: u32) -> Timeline {
+/// búfer accesible cuando supera la ventana (con `None`, una línea fija); en VOD y clips, de
+/// `0` a `duration`.
+pub(super) fn compute_timeline(p: &Props, live: bool, rewind_minutes: Option<u32>) -> Timeline {
     if live {
         compute_live_timeline(p, rewind_minutes)
     } else {
@@ -192,6 +217,8 @@ fn seek_tooltip(tl: &Timeline, frac: f32) -> String {
 /// Qué se puede hacer con el reproductor, calculado antes de dibujar.
 struct Bar {
     idx: usize,
+    /// Retroceso del directo encendido.
+    rewind: bool,
     /// Hay algo reproduciéndose (o a punto). Sin vídeo (desconectado, error) sólo quedan
     /// los botones de distribución: ni «EN DIRECTO», ni tiempo, ni calidad.
     active: bool,
@@ -225,7 +252,7 @@ impl Bar {
             .with(Control::Speed, on && self.speed.is_some())
             .with(Control::Clip, on && self.live)
             .with(Control::Volume, on)
-            .with(Control::Skip, on)
+            .with(Control::Skip, on && (self.rewind || !self.live))
     }
 
     fn shows(&self, c: Control) -> bool {
@@ -240,6 +267,7 @@ impl Bar {
             listening: self.listening,
             speed: self.speed,
             volume: self.props.volume,
+            clip_enabled: self.rewind,
         }
     }
 }
@@ -250,6 +278,7 @@ impl App {
         let listening = t.quality == modes::AUDIO_ONLY;
         let mut bar = Bar {
             idx,
+            rewind: self.cfg.rewind_enabled,
             active: matches!(t.status, TileStatus::Playing | TileStatus::Starting),
             props: t.props(),
             live: matches!(t.source, Some(Source::Live { .. })),
@@ -282,7 +311,7 @@ impl App {
         let qualities = self.tiles[idx].qualities.clone();
         let mut act: Vec<Deferred> = Vec::new();
         let tl = if bar.active {
-            compute_timeline(&bar.props, bar.live, self.cfg.rewind_minutes)
+            compute_timeline(&bar.props, bar.live, self.cfg.rewind_window())
         } else {
             Timeline::empty()
         };
@@ -315,6 +344,9 @@ impl App {
 fn paint_seek_track(ui: &egui::Ui, track: egui::Rect, tl: Timeline, live: bool, grow: f32) {
     let painter = ui.painter();
     painter.rect_filled(track, 3, style::panel_hi());
+    if tl.is_fixed_line() {
+        painter.rect_filled(track, 3, style::accent());
+    }
     if tl.hi <= tl.lo {
         return;
     }
@@ -340,13 +372,15 @@ fn paint_seek_track(ui: &egui::Ui, track: egui::Rect, tl: Timeline, live: bool, 
 
 fn seek_bar(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred>) {
     let idx = bar.idx;
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), SEEK_H),
-        Sense::click_and_drag(),
-    );
+    let sense = if tl.is_fixed_line() {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SEEK_H), sense);
     let grow = ui.ctx().animate_bool_with_time(
         resp.id.with("grow"),
-        resp.hovered() || resp.dragged(),
+        !tl.is_fixed_line() && (resp.hovered() || resp.dragged()),
         style::motion(0.1),
     );
     // Margen para que el tirador no se salga por los lados.
@@ -583,8 +617,9 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Ve
     group_separator(ui);
     if bar.shows(Control::Clip)
         && ui
-            .add(widgets::ghost_button("🎬", 14.0))
+            .add_enabled(bar.rewind, widgets::ghost_button("🎬", 14.0))
             .on_hover_text("Guardar clip local (C)")
+            .on_disabled_hover_text(REWIND_OFF_HINT)
             .clicked()
     {
         act.push(control_action(idx, Control::Clip));
@@ -649,7 +684,7 @@ mod tests {
             time_pos: Some(398.5),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, true, 5);
+        let tl = compute_timeline(&p, true, Some(5));
         assert_eq!(tl.pos_frac, 1.0);
         assert!(tl.at_live);
         assert_eq!(tl.lo, 100.0);
@@ -664,7 +699,7 @@ mod tests {
             time_pos: Some(28.5),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, true, 5);
+        let tl = compute_timeline(&p, true, Some(5));
         assert_eq!(tl.pos_frac, 1.0);
         assert!(tl.at_live);
         assert_eq!(tl.lo, -270.0);
@@ -683,7 +718,7 @@ mod tests {
             time_pos: Some(340.0),
             ..Props::default()
         };
-        let tl = compute_timeline(&p_full, true, 5);
+        let tl = compute_timeline(&p_full, true, Some(5));
         assert!(!tl.at_live);
         assert!((tl.pos_frac - 0.8).abs() < 1e-5, "got {}", tl.pos_frac);
         assert_eq!(tl.buf_start_frac, 0.0);
@@ -694,7 +729,7 @@ mod tests {
             time_pos: Some(60.0),
             ..Props::default()
         };
-        let tl_partial = compute_timeline(&p_partial, true, 5);
+        let tl_partial = compute_timeline(&p_partial, true, Some(5));
         assert!(!tl_partial.at_live);
         assert!((tl_partial.buf_start_frac - 0.6).abs() < 1e-5);
         assert!((tl_partial.pos_frac - 0.8).abs() < 1e-5);
@@ -707,7 +742,7 @@ mod tests {
             time_pos: Some(30.0),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, true, 5);
+        let tl = compute_timeline(&p, true, Some(5));
         assert_eq!(tl.lo, 0.0);
         assert_eq!(tl.hi, 480.0);
         assert_eq!(tl.buf_start_frac, 0.0);
@@ -733,7 +768,7 @@ mod tests {
             time_pos: Some(478.5),
             ..Props::default()
         };
-        let tl_edge = compute_timeline(&edge, true, 5);
+        let tl_edge = compute_timeline(&edge, true, Some(5));
         assert!(tl_edge.at_live);
         assert_eq!(tl_edge.pos_frac, 1.0);
     }
@@ -745,7 +780,7 @@ mod tests {
             time_pos: Some(39.0),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, true, 5);
+        let tl = compute_timeline(&p, true, Some(5));
         // Ventana [-260, 40], búfer [10, 40]: márgenes 10.5 ..= 38.5.
         assert_eq!(tl.seek_target(0.0), 10.5);
         assert_eq!(tl.seek_target(0.2), 10.5);
@@ -768,7 +803,7 @@ mod tests {
                 ..Props::default()
             },
             true,
-            0,
+            Some(0),
         );
         assert_eq!(min_win.lo, -30.0);
 
@@ -779,7 +814,7 @@ mod tests {
                 ..Props::default()
             },
             true,
-            60,
+            Some(60),
         );
         assert_eq!(hour_win.lo, -3570.0);
 
@@ -790,7 +825,7 @@ mod tests {
                 ..Props::default()
             },
             true,
-            5,
+            Some(5),
         );
         assert_eq!(inverted, Timeline::empty());
 
@@ -801,10 +836,62 @@ mod tests {
                 ..Props::default()
             },
             true,
-            5,
+            Some(5),
         );
         assert!(ahead.at_live);
         assert_eq!(ahead.pos_frac, 1.0);
+    }
+
+    #[test]
+    fn live_timeline_without_rewind_is_a_fixed_line_that_cannot_go_back() {
+        let at_edge = Props {
+            cache: Some((10.0, 400.0)),
+            time_pos: Some(398.0),
+            ..Props::default()
+        };
+        let tl = compute_timeline(&at_edge, true, None);
+        assert!(tl.is_fixed_line() && tl.at_live);
+        assert_eq!(tl.pos_frac, 1.0);
+        assert_eq!(tl.buf_lo, tl.hi, "no hay tramo hacia atrás");
+
+        // Atrasado tras un corte: se sigue viendo que va por detrás.
+        let behind = Props {
+            time_pos: Some(370.0),
+            ..at_edge
+        };
+        let tl = compute_timeline(&behind, true, None);
+        assert!(tl.is_fixed_line() && !tl.at_live);
+        assert_eq!(widgets::clock(tl.hi - tl.pos), "00:30");
+
+        // VOD y clips no cambian.
+        let vod = Props {
+            duration: Some(120.0),
+            time_pos: Some(30.0),
+            ..Props::default()
+        };
+        assert_eq!(
+            compute_timeline(&vod, false, None),
+            compute_timeline(&vod, false, Some(5))
+        );
+    }
+
+    #[test]
+    fn live_bar_only_offers_skips_with_rewind_on() {
+        let mut app = crate::app::chat_pause::test_support::test_app();
+        app.tiles
+            .push(crate::app::tile::tests::new_for_test(1, "ibai"));
+        for rewind in [false, true] {
+            app.cfg.rewind_enabled = rewind;
+            egui::__run_test_ui(|ui| {
+                let bar = app.build_bar(ui, 0).expect("barra");
+                assert_eq!(bar.present().has(Control::Skip), rewind);
+                assert!(
+                    bar.present().has(Control::Clip),
+                    "el botón sale desactivado"
+                );
+                assert_eq!(bar.overflow_state().clip_enabled, rewind);
+            });
+        }
     }
 
     #[test]
@@ -814,7 +901,7 @@ mod tests {
             time_pos: Some(30.0),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, false, 5);
+        let tl = compute_timeline(&p, false, Some(5));
         assert_eq!(tl.lo, 0.0);
         assert_eq!(tl.hi, 120.0);
         assert_eq!(tl.buf_start_frac, 0.0);
@@ -832,7 +919,7 @@ mod tests {
             time_pos: Some(10.0),
             ..Props::default()
         };
-        let tl = compute_timeline(&p, true, 5);
+        let tl = compute_timeline(&p, true, Some(5));
         assert!(tl.hi <= tl.lo);
         assert!(tl.at_live);
     }

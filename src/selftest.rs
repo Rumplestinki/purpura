@@ -391,7 +391,7 @@ async fn mpv_checks(r: &mut Report, rt: &tokio::runtime::Handle, exe: &std::path
         volume: 0.0,
         muted: true,
         hwdec: false,
-        rewind_minutes: 1,
+        rewind_minutes: Some(1),
         disk_cache: true,
         input_conf,
         log_file: Some(paths::logs_dir().join("mpv-selftest.log")),

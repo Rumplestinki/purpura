@@ -184,10 +184,13 @@ quedó a medias (clic derecho para quitarlo).
   del vídeo al mover el ratón y se oculta sola tras unos segundos sin actividad (se mantiene
   visible al pausar, arrastrar o abrir un menú). Si la ventana es estrecha y no caben todos
   los botones, los demás pasan al menú **«⋯»** con su atajo.
-- **Retroceder el directo** hasta 30 min (caché en disco, no en RAM) y volver al directo con `L`.
-- **Clips locales al instante** con `C`: guarda los últimos N segundos en `Videos\Purpura`.
-- **Momentos destacados:** detecta picos del chat (risas, jugadas) y te deja volver a ese
-  instante del vídeo o guardarlo como clip.
+- **Retroceder el directo** (opcional, apagado de serie: se activa en Ajustes) hasta 30 min, con
+  caché en disco, no en RAM, y volver al directo con `L`. Apagado no graba nada y, al reanudar
+  una pausa, vuelves al directo como en Twitch.
+- **Clips locales al instante** con `C` (con el retroceso activado): guarda los últimos N segundos
+  en `Videos\Purpura`.
+- **Momentos destacados:** detecta picos del chat (risas, jugadas) y, con el retroceso activado,
+  te deja volver a ese instante del vídeo o guardarlo como clip.
 - **Mosaico** de hasta 6 directos; el enfocado tiene el audio, el chat y tu calidad
   preferida (al cambiar de directo, el nuevo sube y el anterior baja a la de los demás). Modo ligero
   para los secundarios (sin un proceso de Streamlink cada uno). Se reparten en filas según

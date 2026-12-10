@@ -59,6 +59,8 @@ pub struct Props {
     pub time_pos: Option<f64>,
     pub duration: Option<f64>,
     pub cache: Option<(f64, f64)>,
+    /// Bytes ya leídos por delante de la posición actual.
+    pub forward_bytes: u64,
     pub buffering: bool,
     pub video: Option<(u32, u32)>,
     pub idle: bool,
@@ -74,6 +76,7 @@ pub(super) fn apply_prop(p: &mut Props, name: &str, v: &Value) -> bool {
         }
         "demuxer-cache-state" => {
             p.cache = crate::mpv::seekable_range(v);
+            p.forward_bytes = crate::mpv::forward_bytes(v);
             false
         }
         "duration" => {
@@ -186,6 +189,8 @@ pub struct Tile {
     pub(super) mpv_gen: u64,
     /// Arranque diferido hasta la primera pasada de `draw_tiles` (multi-canal).
     pub(super) pending_start: bool,
+    /// Desde cuándo está en pausa el flujo cargado (para volver al directo al reanudar).
+    pub(super) paused_since: Option<Instant>,
 }
 
 impl Tile {
@@ -224,6 +229,7 @@ impl Tile {
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,
+            paused_since: None,
         }
     }
 
@@ -291,6 +297,7 @@ impl Tile {
         self.mpv_gen += 1;
         self.disk_cache_pending = None;
         self.pending_start = false;
+        self.paused_since = None;
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
@@ -299,6 +306,7 @@ impl Tile {
             p.pause = false;
             p.time_pos = None;
             p.cache = None;
+            p.forward_bytes = 0;
             p.duration = None;
             p.video = None;
             p.buffering = false;
@@ -408,6 +416,7 @@ pub(super) mod tests {
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,
+            paused_since: None,
         }
     }
 

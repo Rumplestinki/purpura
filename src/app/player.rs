@@ -22,7 +22,7 @@ const SINGLE_TILE_COUNT: usize = 1;
 
 impl App {
     pub(super) fn tile_wants_disk_cache(&self, idx: usize) -> bool {
-        tile_uses_disk_cache(idx, self.focused, self.tiles.len())
+        self.cfg.rewind_enabled && tile_uses_disk_cache(idx, self.focused, self.tiles.len())
     }
 
     pub(super) fn stream_opts(&self) -> StreamOpts {
@@ -58,7 +58,7 @@ impl App {
             volume,
             muted,
             hwdec: self.cfg.hwdec,
-            rewind_minutes: self.cfg.rewind_minutes,
+            rewind_minutes: self.cfg.rewind_window(),
             disk_cache,
             input_conf,
             // El registro de mpv es muy detallado: sólo se activa para diagnosticar problemas.
@@ -110,6 +110,7 @@ impl App {
         }
         let parent = self.main_hwnd.ok_or("La ventana aún no está lista.")?;
         let host = win::create_video_host(parent).map_err(|e| format!("{e:#}"))?;
+        let disk_cache = disk_cache && self.cfg.rewind_enabled;
         let id = self.next_tile_id;
         self.next_tile_id += 1;
         let slot = self.free_log_slot();
@@ -517,9 +518,12 @@ impl App {
         if let Ok(mut p) = tile.props.lock() {
             p.time_pos = None;
             p.cache = None;
+            p.forward_bytes = 0;
             p.duration = None;
             p.video = None;
         }
+        // La pausa de mpv sigue tras cargar otro flujo: el nuevo lleva en pausa desde ahora.
+        tile.paused_since = tile.paused_since.map(|_| Instant::now());
         tile.source = Some(source);
         tile.status = TileStatus::Starting;
         if tile.speed != 1.0 {
@@ -820,18 +824,27 @@ impl App {
     /// difiere del de su papel (`tile_wants_disk_cache`), sin recargar nunca el directo.
     pub(super) fn sync_tile_disk_cache(&mut self, idx: usize) {
         let want = self.tile_wants_disk_cache(idx);
-        let Some(t) = self.tiles.get_mut(idx) else {
+        let Some(t) = self.tiles.get(idx) else {
             return;
         };
         if t.disk_cache == want || t.disk_cache_pending.is_some_and(|(e, _)| e == t.epoch) {
             return;
         }
+        self.send_tile_cache(idx);
+    }
+
+    /// Manda por IPC al mpv del recuadro `idx` la caché que le toca ahora.
+    fn send_tile_cache(&mut self, idx: usize) {
+        let want = self.tile_wants_disk_cache(idx);
+        let cache = crate::mpv::cache_config_for_role(want, self.cfg.rewind_window());
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
         let Some(handle) = t.mpv().map(|m| m.handle()) else {
             return;
         };
         let (tile_id, epoch) = (t.id, t.epoch);
         t.disk_cache_pending = Some((epoch, want));
-        let cache = crate::mpv::cache_config_for_role(want, self.cfg.rewind_minutes);
         let b = self.bridge.clone();
         self.bridge.spawn(async move {
             let result = handle
@@ -847,6 +860,23 @@ impl App {
                 },
             });
         });
+    }
+
+    /// El retroceso del directo se encendió o apagó con directos abiertos: la caché nueva vale
+    /// al momento, también en los reproductores de un cambio de calidad en curso.
+    pub(super) fn apply_rewind_setting(&mut self) {
+        let rewind = self.cfg.rewind_window();
+        for idx in 0..self.tiles.len() {
+            self.send_tile_cache(idx);
+            let (tile_id, want) = (self.tiles[idx].id, self.tile_wants_disk_cache(idx));
+            if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+                swap.disk_cache = want;
+                if let Some(m) = &swap.mpv {
+                    let cache = crate::mpv::cache_config_for_role(want, rewind);
+                    m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
+                }
+            }
+        }
     }
 
     /// Pasa `idx` al primer puesto (el grande con «poner en principal») y le da el foco.
@@ -1031,6 +1061,7 @@ mod tests {
         use crate::app::tile::tests::new_for_test as test_live_tile;
 
         let mut app = test_app();
+        app.cfg.rewind_enabled = true;
         let mut t0 = test_live_tile(1, "ibai");
         t0.quality = "best".into();
         t0.disk_cache = true;
