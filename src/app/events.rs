@@ -11,7 +11,7 @@ use super::home::HomeEvent;
 use super::install_ui::InstallEvent;
 use super::updates::UpdateEvent;
 use super::{
-    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, Page, PlayerEv, feeds, open_channel,
+    App, BadgeMap, ChannelPageData, DesktopCmd, Loadable, Page, PlayerEv, feeds, search_suggest,
     session, user_card,
 };
 use crate::alerts::{self, LiveSnapshot};
@@ -112,10 +112,10 @@ pub enum Event {
         query: String,
         result: Result<Vec<helix::ChannelResult>, String>,
     },
-    /// Sugerencias del campo «Abrir canal» para el texto `query`.
-    OpenSuggestions {
+    /// Sugerencias del buscador de arriba para el texto `query`.
+    SearchSuggestions {
         query: String,
-        result: Result<Vec<open_channel::Suggestion>, String>,
+        result: Result<Vec<search_suggest::Suggestion>, String>,
     },
     ChannelPage {
         login: String,
@@ -299,7 +299,9 @@ impl App {
                     };
                 }
             }
-            Event::OpenSuggestions { query, result } => self.handle_open_suggestions(query, result),
+            Event::SearchSuggestions { query, result } => {
+                self.handle_search_suggestions(query, result)
+            }
             Event::ChannelPage { login, result } => self.handle_channel_page_loaded(login, result),
             Event::StreamInfo { login, stream } => match stream {
                 Some(s) => {

@@ -1,7 +1,7 @@
 //! Barra lateral reducida a avatares (ventanas estrechas o por elección del usuario) y menú
 //! de los canales de la barra lateral.
 
-use eframe::egui::{self, RichText, Sense};
+use eframe::egui::{self, Sense};
 
 use super::layout::RAIL_W;
 use super::{App, Page, style, widgets};
@@ -80,14 +80,8 @@ impl App {
 
     pub(super) fn apply_side_action(&mut self, action: SideAction) {
         match action {
-            SideAction::Open(c) => {
-                self.clear_open_input();
-                self.open_live(None, &c);
-            }
-            SideAction::Mosaic(c) => {
-                self.clear_open_input();
-                self.add_to_mosaic(&c);
-            }
+            SideAction::Open(c) => self.open_live(None, &c),
+            SideAction::Mosaic(c) => self.add_to_mosaic(&c),
             SideAction::Channel(c) => self.navigate(Page::Channel(c.to_lowercase())),
             SideAction::ToggleFavorite(c) => self.toggle_favorite(&c),
             SideAction::ToggleMute(c) => {
@@ -122,7 +116,6 @@ impl App {
                     {
                         self.set_sidebar_collapsed(false);
                     }
-                    self.rail_open_button(ui);
                     ui.add_space(4.0);
                     let sep = ui.available_rect_before_wrap();
                     ui.painter().hline(
@@ -137,43 +130,6 @@ impl App {
                         .show(ui, |ui| self.rail_channels(ui));
                 });
             });
-    }
-
-    /// Botón «#» que despliega el campo para abrir un canal por nombre.
-    fn rail_open_button(&mut self, ui: &mut egui::Ui) {
-        let mut open = None;
-        // Se cierra sólo al pulsar fuera: dentro hay un cuadro de texto y sugerencias.
-        let config = egui::containers::menu::MenuConfig::new()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        let (r, _) = egui::containers::menu::MenuButton::new(
-            RichText::new("#").size(17.0).family(style::bold()),
-        )
-        .config(config)
-        .ui(ui, |ui| {
-            ui.set_min_width(260.0);
-            ui.label(widgets::overline("ABRIR CANAL"));
-            let field = self.open_channel_field(ui, 260.0, 260.0);
-            field.response.request_focus();
-            self.open_channel_hint(ui);
-            if let Some(c) = field.chosen {
-                open = Some(SideAction::Open(c));
-                ui.close();
-            }
-            ui.horizontal(|ui| {
-                if ui.add(widgets::accent_button("▶ Ver")).clicked() {
-                    open = Some(SideAction::Open(self.open_channel_target()));
-                    ui.close();
-                }
-                if ui.button("⊞ Añadir al mosaico").clicked() {
-                    open = Some(SideAction::Mosaic(self.open_channel_target()));
-                    ui.close();
-                }
-            });
-        });
-        r.on_hover_text("Abrir un canal por nombre");
-        if let Some(a) = open {
-            self.apply_side_action(a);
-        }
     }
 
     fn rail_channels(&mut self, ui: &mut egui::Ui) {

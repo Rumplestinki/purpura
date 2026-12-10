@@ -27,7 +27,6 @@ mod moderation;
 mod modes;
 mod mosaic;
 mod notice_card;
-mod open_channel;
 mod park;
 mod player;
 mod player_actions;
@@ -38,6 +37,8 @@ mod power;
 mod quality_menu;
 mod rail;
 mod reply;
+mod search_box;
+mod search_suggest;
 mod session;
 mod settings;
 mod settings_about;
@@ -49,6 +50,7 @@ mod stream_info_bar;
 mod style;
 mod swap_queue;
 mod tile;
+mod top_bar;
 mod tray;
 mod updates;
 mod user_card;
@@ -355,8 +357,8 @@ pub struct App {
     chat_window_framed: bool,
 
     pub open_input: String,
-    /// Sugerencias del campo «Abrir canal».
-    open_suggest: open_channel::OpenSuggest,
+    /// Sugerencias del buscador de arriba.
+    search_suggest: search_suggest::SearchSuggest,
     pub search_input: String,
     pub notices: VecDeque<(Instant, String)>,
     pending_channel: Option<String>,
@@ -521,7 +523,7 @@ impl App {
             chat_window: false,
             chat_window_framed: false,
             open_input: String::new(),
-            open_suggest: Default::default(),
+            search_suggest: Default::default(),
             search_input: String::new(),
             notices: VecDeque::new(),
             pending_channel_since: open_channel.as_ref().map(|_| Instant::now()),
@@ -644,10 +646,6 @@ impl App {
             self.page_epoch = self.page_epoch.wrapping_add(1);
             self.on_page_enter();
         }
-    }
-
-    pub fn can_go_back(&self) -> bool {
-        !self.back_stack.is_empty()
     }
 
     // ------------------------------------------------------------ bucle
