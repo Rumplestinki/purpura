@@ -187,8 +187,8 @@ quedó a medias (clic derecho para quitarlo).
 - **Retroceder el directo** (opcional, apagado de serie: se activa en Ajustes) hasta 30 min, con
   caché en disco, no en RAM, y volver al directo con `L`. Apagado no graba nada y, al reanudar
   una pausa, vuelves al directo como en Twitch.
-- **Clips locales al instante** con `C` (con el retroceso activado): guarda los últimos N segundos
-  en `Videos\Purpura`.
+- **Clips locales al instante** con `C` (en directo, con el retroceso activado): guarda los
+  últimos N segundos en `Videos\Purpura`.
 - **Momentos destacados:** detecta picos del chat (risas, jugadas) y, con el retroceso activado,
   te deja volver a ese instante del vídeo o guardarlo como clip.
 - **Mosaico** de hasta 6 directos; el enfocado tiene el audio, el chat y tu calidad

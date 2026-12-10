@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::player::{MpvSpawnCfg, StreamTaskTarget};
 use super::swap_queue::{MAX_CONCURRENT_SWAPS, QueueDecision, SwapRequest, SwapScheduler};
-use super::tile::{MAX_TILES, Meta, PlayerEv, Props, Source, TileStatus};
+use super::tile::{MAX_TILES, Meta, PlayerEv, Props, Source, TileStatus, rewind_for};
 use super::{App, Event};
 use crate::mpv::{Mpv, MpvEvent};
 use crate::streamlink::{self, DirectCacheKey, ProbeError};
@@ -561,6 +561,7 @@ impl App {
             muted: true,
             slot: self.free_log_slot(),
             disk_cache: self.tile_wants_disk_cache(idx),
+            rewind_minutes: rewind_for(&self.cfg, Some(&req.source)),
             video_enabled: self
                 .power
                 .tile_should_enable_video(self.cfg.audio_only_when_minimized, t.id),
@@ -712,7 +713,7 @@ impl App {
             return;
         }
         let disk_cache = swap.disk_cache;
-        let rewind = self.cfg.rewind_window();
+        let rewind = rewind_for(&self.cfg, Some(&swap.req.source));
         match result {
             Ok(server) => {
                 let cache = crate::mpv::cache_config_for_role(disk_cache, rewind);
@@ -742,7 +743,6 @@ impl App {
         store_in_cache: bool,
     ) {
         let stream_opts = self.stream_opts();
-        let rewind = self.cfg.rewind_window();
         let Some(swap) = self.swaps.active_by_id_mut(swap_id) else {
             return;
         };
@@ -768,6 +768,7 @@ impl App {
                     None
                 };
                 swap.probe_result = Some(direct.probe);
+                let rewind = rewind_for(&self.cfg, Some(&swap.req.source));
                 let cache = crate::mpv::cache_config_for_role(swap.disk_cache, rewind);
                 if let Some(m) = &swap.mpv {
                     m.apply_cache_config(&cache, &crate::paths::video_cache_dir());

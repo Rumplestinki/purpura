@@ -75,7 +75,7 @@ impl App {
         result: Result<streamlink::LiveServer, String>,
     ) {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
-        let rewind = self.cfg.rewind_window();
+        let rewind = self.tile_rewind(idx);
         let tile = &mut self.tiles[idx];
         if tile.epoch != epoch || tile.status == TileStatus::Offline {
             return; // el servidor sobrante se mata al soltarlo
@@ -154,7 +154,7 @@ impl App {
         /// Umbral mínimo en segundos para reanudar un vídeo desde la posición guardada.
         const MIN_RESUME_SECS: f64 = 5.0;
         let want_disk_cache = self.tile_wants_disk_cache(idx);
-        let rewind = self.cfg.rewind_window();
+        let rewind = self.tile_rewind(idx);
         let stream_opts = self.stream_opts();
         let tile = &mut self.tiles[idx];
         if should_ignore_direct_result(tile.epoch, epoch, tile.source.as_ref(), &tile.status) {

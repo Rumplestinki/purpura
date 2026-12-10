@@ -217,7 +217,7 @@ fn seek_tooltip(tl: &Timeline, frac: f32) -> String {
 /// Qué se puede hacer con el reproductor, calculado antes de dibujar.
 struct Bar {
     idx: usize,
-    /// Retroceso del directo encendido.
+    /// Se puede recorrer: siempre en vídeos y clips; en directos, con el retroceso encendido.
     rewind: bool,
     /// Hay algo reproduciéndose (o a punto). Sin vídeo (desconectado, error) sólo quedan
     /// los botones de distribución: ni «EN DIRECTO», ni tiempo, ni calidad.
@@ -252,7 +252,7 @@ impl Bar {
             .with(Control::Speed, on && self.speed.is_some())
             .with(Control::Clip, on && self.live)
             .with(Control::Volume, on)
-            .with(Control::Skip, on && (self.rewind || !self.live))
+            .with(Control::Skip, on && self.rewind)
     }
 
     fn shows(&self, c: Control) -> bool {
@@ -278,7 +278,7 @@ impl App {
         let listening = t.quality == modes::AUDIO_ONLY;
         let mut bar = Bar {
             idx,
-            rewind: self.cfg.rewind_enabled,
+            rewind: self.tile_rewind(idx).is_some(),
             active: matches!(t.status, TileStatus::Playing | TileStatus::Starting),
             props: t.props(),
             live: matches!(t.source, Some(Source::Live { .. })),
@@ -311,7 +311,7 @@ impl App {
         let qualities = self.tiles[idx].qualities.clone();
         let mut act: Vec<Deferred> = Vec::new();
         let tl = if bar.active {
-            compute_timeline(&bar.props, bar.live, self.cfg.rewind_window())
+            compute_timeline(&bar.props, bar.live, self.tile_rewind(idx))
         } else {
             Timeline::empty()
         };
@@ -892,6 +892,23 @@ mod tests {
                 assert_eq!(bar.overflow_state().clip_enabled, rewind);
             });
         }
+    }
+
+    #[test]
+    fn video_bar_keeps_its_skips_with_rewind_off() {
+        let mut app = crate::app::chat_pause::test_support::test_app();
+        let mut tile = crate::app::tile::tests::new_for_test(1, "ibai");
+        tile.source = Some(Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        });
+        app.tiles.push(tile);
+        assert!(!app.cfg.rewind_enabled);
+        egui::__run_test_ui(|ui| {
+            let bar = app.build_bar(ui, 0).expect("barra");
+            assert!(bar.present().has(Control::Skip));
+        });
     }
 
     #[test]

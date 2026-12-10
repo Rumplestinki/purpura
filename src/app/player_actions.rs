@@ -266,7 +266,7 @@ impl App {
 
     /// Anota cuándo se pausó y, con el retroceso apagado, devuelve al directo al reanudarlo.
     fn after_pause_toggle(&mut self, idx: usize, resuming: bool) {
-        let rewind = self.cfg.rewind_enabled;
+        let rewind = self.tile_rewind(idx).is_some();
         let Some(t) = self.tiles.get_mut(idx) else {
             return;
         };
@@ -275,7 +275,7 @@ impl App {
             return;
         }
         let paused_for = t.paused_since.take().map(|at| at.elapsed());
-        if rewind || t.live_login().is_none() || t.status != TileStatus::Playing {
+        if rewind || t.status != TileStatus::Playing {
             return;
         }
         match live_resume_action(paused_for, t.props().forward_bytes) {
@@ -284,17 +284,13 @@ impl App {
         }
     }
 
-    /// Un directo sin retroceso no se puede recorrer.
-    fn seek_blocked(&self, idx: usize) -> bool {
-        !self.cfg.rewind_enabled
-            && self
-                .tiles
-                .get(idx)
-                .is_some_and(|t| t.live_login().is_some())
+    /// Un directo con el retroceso apagado: ni se recorre ni guarda clips.
+    fn without_rewind(&self, idx: usize) -> bool {
+        idx < self.tiles.len() && self.tile_rewind(idx).is_none()
     }
 
     pub fn seek_relative(&mut self, idx: usize, secs: f64) {
-        if self.seek_blocked(idx) {
+        if self.without_rewind(idx) {
             return;
         }
         let Some(t) = self.tiles.get(idx) else { return };
@@ -313,7 +309,7 @@ impl App {
     }
 
     pub fn seek_absolute(&mut self, idx: usize, target: f64) {
-        if self.seek_blocked(idx) {
+        if self.without_rewind(idx) {
             return;
         }
         if let Some(m) = self.tiles.get(idx).and_then(|t| t.mpv()) {
@@ -323,7 +319,7 @@ impl App {
 
     pub fn go_live(&mut self, idx: usize) {
         // En pausa y sin retroceso, el final del búfer puede no ser ya el directo.
-        if self.seek_blocked(idx) && self.tiles[idx].props().pause {
+        if self.without_rewind(idx) && self.tiles[idx].props().pause {
             let ctx = self.bridge.ctx.clone();
             return self.player_key(Some(idx), "space", &ctx);
         }
@@ -348,7 +344,7 @@ impl App {
 
     /// Guarda un clip local desde la caché: los últimos N segundos, o alrededor de `around`.
     pub fn save_clip(&mut self, idx: usize, around: Option<f64>) {
-        if !self.cfg.rewind_enabled {
+        if self.without_rewind(idx) {
             self.notice(crate::config::REWIND_OFF_HINT);
             return;
         }
@@ -479,6 +475,7 @@ mod tests {
     use super::{LIVE_RESUME_SEEK_MAX_PAUSE, LiveResume, live_resume_action};
 
     use crate::app::chat_pause::test_support::test_app;
+    use crate::app::tile::Source;
     use crate::app::tile::tests::new_for_test as test_live_tile;
     use crate::win::VideoMouse;
 
@@ -534,6 +531,38 @@ mod tests {
         );
         app.cfg.rewind_enabled = true;
         assert!(app.tile_wants_disk_cache(0));
+    }
+
+    #[test]
+    fn rewind_off_leaves_videos_and_clips_as_they_were() {
+        let sources = [
+            Source::Vod {
+                id: "123".into(),
+                login: "ibai".into(),
+                title: "VOD".into(),
+            },
+            Source::Clip {
+                url: "https://clips.twitch.tv/Ejemplo".into(),
+                login: "ibai".into(),
+                title: "Jugada".into(),
+            },
+        ];
+        for source in sources {
+            let mut app = test_app();
+            let mut tile = test_live_tile(1, "ibai");
+            tile.source = Some(source);
+            app.tiles.push(tile);
+            assert!(!app.cfg.rewind_enabled);
+            assert_eq!(app.tile_rewind(0), Some(app.cfg.rewind_minutes));
+            assert!(app.tile_wants_disk_cache(0), "conservan la caché en disco");
+            app.save_clip(0, None);
+            assert!(
+                !app.notices
+                    .iter()
+                    .any(|(_, text)| text == crate::config::REWIND_OFF_HINT),
+                "la tecla C sigue guardando clips"
+            );
+        }
     }
 
     #[test]

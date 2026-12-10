@@ -261,7 +261,7 @@ impl App {
             matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. })).then_some(t.speed);
         let listening = t.quality == modes::AUDIO_ONLY;
         let qlabel = seen_quality_label(&t.quality, &t.qualities);
-        let rewind_minutes = self.cfg.rewind_window();
+        let rewind_minutes = self.tile_rewind(focused);
 
         let chat_button = !self.fullscreen && self.focused_chat_login().is_some();
         let chat_shown = !self.cfg.chat_hidden;
@@ -279,7 +279,7 @@ impl App {
             .with(Control::Speed, speed.is_some())
             .with(Control::Clip, live)
             .with(Control::Volume, true)
-            .with(Control::Skip, !live || rewind_minutes.is_some());
+            .with(Control::Skip, rewind_minutes.is_some());
         let logical_w = (ov_px.w as f32 / ppp).max(1.0);
         let set = ControlSet::for_width(logical_w, present, true, !self.quality_in_tile_header());
 
