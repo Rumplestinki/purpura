@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, RichText, Sense};
 
+use super::events::is_favorite;
 use super::search_suggest::channel_pick;
 use super::widgets::{self, CardClick, CardData};
 use super::{App, ExploreTab, Loadable, Page, style};
@@ -153,16 +154,9 @@ impl App {
         streams: &[helix::Stream],
         show_favorites: bool,
     ) {
-        let mut open = None;
-        let mut mosaic = None;
-        widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
-            let s = &streams[i];
-            let favorite = show_favorites && self.is_favorite(&s.user_login);
-            match stream_card_click(ui, &mut self.images, &self.avatars, s, w, favorite) {
-                CardClick::Open => open = Some(s.user_login.clone()),
-                CardClick::Secondary => mosaic = Some(s.user_login.clone()),
-                CardClick::None => {}
-            }
+        let favorites = &self.cfg.favorite_channels;
+        let (open, mosaic) = stream_cards(ui, &mut self.images, &self.avatars, streams, |s| {
+            show_favorites && is_favorite(&s.user_login, favorites)
         });
         self.handle_stream_card_actions(open, mosaic);
     }
@@ -271,6 +265,7 @@ impl App {
                         .clicked()
                     {
                         self.load_top_games();
+                        self.categories.reload_search();
                         let lang = self.cfg.explore_language.clone();
                         let key = super::feeds::streams_cache_key(None, lang.as_deref());
                         self.load_streams(key, None, lang);
@@ -286,35 +281,7 @@ impl App {
         // desplazamiento sigue en el borde de la ventana (el `centered` va dentro del
         // `ScrollArea`).
         match self.explore_tab {
-            ExploreTab::Categories => {
-                let top_games = self.top_games.clone();
-                let mut go = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        widgets::centered(ui, style::CONTENT_MAX_W, |ui| match &top_games {
-                            Loadable::Ready(games) => {
-                                widgets::grid(ui, 150.0, 12, games.len(), |ui, i, w| {
-                                    let g = &games[i];
-                                    let url = g.box_art(188, 250);
-                                    if widgets::box_art(ui, &mut self.images, &url, &g.name, w) {
-                                        go = Some(Page::Category {
-                                            id: g.id.clone(),
-                                            name: g.name.clone(),
-                                        });
-                                    }
-                                });
-                            }
-                            Loadable::Failed(e) => {
-                                ui.label(RichText::new(e).color(style::WARN));
-                            }
-                            Loadable::Loading | Loadable::Idle => widgets::loading(ui),
-                        });
-                    });
-                if let Some(p) = go {
-                    self.navigate(p);
-                }
-            }
+            ExploreTab::Categories => self.categories_tab(ui),
             ExploreTab::Streams => {
                 let key =
                     super::feeds::streams_cache_key(None, self.cfg.explore_language.as_deref());
@@ -365,26 +332,8 @@ impl App {
         // Igual que en Explorar: el cuerpo (cargando, error, vacío y la rejilla) va dentro de la
         // columna centrada de la cabecera, y el desplazamiento queda en el borde de la ventana.
         let key = super::feeds::streams_cache_key(Some(id), self.cfg.explore_language.as_deref());
-        let streams = self.streams.get(&key).cloned();
         let empty_msg = empty_streams_message(true, self.cfg.explore_language.as_deref());
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                widgets::centered(ui, style::CONTENT_MAX_W, |ui| match &streams {
-                    Some(Loadable::Ready(list)) => {
-                        if list.is_empty()
-                            && let Some(msg) = empty_msg
-                        {
-                            ui.label(widgets::dim(msg));
-                        }
-                        self.stream_grid(ui, list, false);
-                    }
-                    Some(Loadable::Failed(e)) => {
-                        ui.label(RichText::new(e).color(style::WARN));
-                    }
-                    _ => widgets::loading(ui),
-                });
-            });
+        self.category_stream_list(ui, id, &key, empty_msg);
     }
 
     pub(super) fn page_search(&mut self, ui: &mut egui::Ui, query: &str) {
@@ -706,6 +655,27 @@ impl App {
             self.open_clip(&c, login);
         }
     }
+}
+
+/// Rejilla de directos; devuelve el canal pulsado para verlo y el pedido para el mosaico.
+pub(super) fn stream_cards(
+    ui: &mut egui::Ui,
+    images: &mut ImageCache,
+    avatars: &HashMap<String, String>,
+    streams: &[helix::Stream],
+    is_favorite: impl Fn(&helix::Stream) -> bool,
+) -> (Option<String>, Option<String>) {
+    let mut open = None;
+    let mut mosaic = None;
+    widgets::grid(ui, 280.0, 6, streams.len(), |ui, i, w| {
+        let s = &streams[i];
+        match stream_card_click(ui, images, avatars, s, w, is_favorite(s)) {
+            CardClick::Open => open = Some(s.user_login.clone()),
+            CardClick::Secondary => mosaic = Some(s.user_login.clone()),
+            CardClick::None => {}
+        }
+    });
+    (open, mosaic)
 }
 
 /// Dibuja la tarjeta de un directo y devuelve el clic realizado.

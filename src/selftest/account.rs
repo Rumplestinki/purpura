@@ -114,13 +114,17 @@ async fn check_following(r: &mut Report, helix: &Helix) {
 }
 
 async fn check_explore(r: &mut Report, helix: &Helix) -> Vec<Stream> {
-    let games = r.check("Explorar: categorías", helix.top_games().await, |g| {
-        format!(
-            "{} categorías, la primera «{}»",
-            g.len(),
-            first_name(g.first().map(|g| &g.name))
-        )
-    });
+    let games = r.check(
+        "Explorar: categorías",
+        helix.top_games(None).await.map(|p| p.items),
+        |g| {
+            format!(
+                "{} categorías, la primera «{}»",
+                g.len(),
+                first_name(g.first().map(|g| &g.name))
+            )
+        },
+    );
     if let Some(game) = games.as_ref().and_then(|g| g.first()) {
         r.check(
             "Explorar: directos de una categoría",

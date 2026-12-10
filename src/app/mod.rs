@@ -3,6 +3,7 @@
 mod about;
 mod background;
 mod browse;
+mod categories;
 mod chat_list;
 mod chat_pause;
 mod chat_store;
@@ -27,6 +28,7 @@ mod moderation;
 mod modes;
 mod mosaic;
 mod notice_card;
+mod paging;
 mod park;
 mod player;
 mod player_actions;
@@ -282,6 +284,7 @@ pub struct App {
     alert_state: alerts::AlertState,
     pub followed_error: Option<String>,
     pub top_games: Loadable<Vec<helix::Game>>,
+    categories: categories::Categories,
     home: home::HomeState,
     following_extra: following_extra::FollowingExtra,
     pub streams: HashMap<String, Loadable<Vec<helix::Stream>>>,
@@ -471,6 +474,7 @@ impl App {
             alert_state: alerts::AlertState::new(),
             followed_error: None,
             top_games: Loadable::Idle,
+            categories: Default::default(),
             home: home::HomeState::default(),
             following_extra: following_extra::FollowingExtra::default(),
             streams: HashMap::new(),
