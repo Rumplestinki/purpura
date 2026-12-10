@@ -7,6 +7,7 @@ mod chat_list;
 mod chat_pause;
 mod chat_store;
 mod chat_view;
+mod clipboard;
 mod controls;
 mod controls_overflow;
 mod deps_card;
@@ -361,6 +362,8 @@ pub struct App {
     search_suggest: search_suggest::SearchSuggest,
     pub search_input: String,
     pub notices: VecDeque<(Instant, String)>,
+    /// Cuándo se copió el enlace con «Compartir», para confirmarlo en el propio botón.
+    pub(super) share_copied_at: Option<Instant>,
     pending_channel: Option<String>,
     /// Instante desde el que espera `pending_channel` a que concluya la detección de `--media-controls`.
     pending_channel_since: Option<Instant>,
@@ -526,6 +529,7 @@ impl App {
             search_suggest: Default::default(),
             search_input: String::new(),
             notices: VecDeque::new(),
+            share_copied_at: None,
             pending_channel_since: open_channel.as_ref().map(|_| Instant::now()),
             pending_channel: open_channel,
             mini_rect: None,

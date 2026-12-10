@@ -64,6 +64,15 @@ impl App {
         }
     }
 
+    /// Muestra la confirmación de «Copiar código» (o el fallo) en la página de Ajustes.
+    fn report_copied_code(&mut self, copied: Option<bool>) {
+        match copied {
+            Some(true) => self.notice("Código copiado"),
+            Some(false) => self.notice("No se pudo copiar el código"),
+            None => {}
+        }
+    }
+
     pub(super) fn page_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -137,7 +146,14 @@ impl App {
                 }
                 if !matches!(self.login_state, LoginState::Idle) {
                     ui.add_space(6.0);
-                    draw_login_actions(ui, &self.login_state, false, &mut start_login, &mut cancel);
+                    let copied = draw_login_actions(
+                        ui,
+                        &self.login_state,
+                        false,
+                        &mut start_login,
+                        &mut cancel,
+                    );
+                    self.report_copied_code(copied);
                 }
             } else {
                 let mut mod_enabled = self.moderation_enabled();
@@ -162,6 +178,7 @@ impl App {
                 if actions.paste_client_id {
                     self.paste_client_id();
                 }
+                self.report_copied_code(actions.copied_code);
                 start_login = actions.start_login;
                 cancel = actions.cancel_login;
             }
@@ -713,6 +730,8 @@ struct DisconnectedAccountActions {
     paste_client_id: bool,
     mode_changed: bool,
     moderation_changed: bool,
+    /// `Some(true/false)` si se pulsó «Copiar código» y si se pudo copiar.
+    copied_code: Option<bool>,
 }
 
 fn draw_disconnected_account(
@@ -726,7 +745,7 @@ fn draw_disconnected_account(
 ) -> DisconnectedAccountActions {
     let mut actions = DisconnectedAccountActions::default();
     if has_bundled {
-        draw_login_actions(
+        actions.copied_code = draw_login_actions(
             ui,
             login_state,
             true,
@@ -754,7 +773,7 @@ fn draw_disconnected_account(
         actions.moderation_changed =
             draw_moderation_checkbox(ui, mod_enabled, in_progress).changed();
         ui.add_space(6.0);
-        draw_login_actions(
+        actions.copied_code = draw_login_actions(
             ui,
             login_state,
             true,
@@ -848,7 +867,8 @@ fn draw_login_actions(
     show_login_button: bool,
     start_login: &mut bool,
     cancel: &mut bool,
-) {
+) -> Option<bool> {
+    let mut copied = None;
     match login_state {
         LoginState::Idle | LoginState::Failed(_) => {
             if let LoginState::Failed(e) = login_state {
@@ -884,7 +904,7 @@ fn draw_login_actions(
                     let _ = open::that(&code.verification_uri);
                 }
                 if ui.button("Copiar código").clicked() {
-                    ui.ctx().copy_text(code.user_code.clone());
+                    copied = Some(super::clipboard::copy_text(ui.ctx(), &code.user_code));
                 }
                 if ui.button("Cancelar").clicked() {
                     *cancel = true;
@@ -894,6 +914,7 @@ fn draw_login_actions(
             });
         }
     }
+    copied
 }
 
 fn draw_moderation_checkbox(

@@ -625,6 +625,7 @@ pub(super) mod test_support {
             search_suggest: Default::default(),
             search_input: String::new(),
             notices: std::collections::VecDeque::new(),
+            share_copied_at: None,
             pending_channel: None,
             pending_channel_since: None,
             mini_rect: None,
