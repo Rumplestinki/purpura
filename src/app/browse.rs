@@ -416,11 +416,13 @@ impl App {
         let results = match &self.search.1 {
             Loadable::Ready(r) => r.clone(),
             Loadable::Failed(e) => {
-                ui.label(RichText::new(e).color(style::WARN));
+                widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
+                    ui.label(RichText::new(e).color(style::WARN));
+                });
                 return;
             }
             Loadable::Loading => {
-                widgets::loading(ui);
+                widgets::centered(ui, style::CONTENT_MAX_W, widgets::loading);
                 return;
             }
             Loadable::Idle => return,
