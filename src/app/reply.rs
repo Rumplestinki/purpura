@@ -24,6 +24,7 @@ pub(super) enum LineAction {
     Unban(String),
     Reply(ReplyTarget),
     Mention(String),
+    CopyMessage(String),
     Delete(String),
     Timeout(String, String, u32),
     Ban(String, String),
@@ -273,7 +274,7 @@ pub(super) fn draw_line_context_menu(
         ui.close();
     }
     if ui.button("📋 Copiar mensaje").clicked() {
-        ui.ctx().copy_text(line.text.clone());
+        *action = LineAction::CopyMessage(line.text.clone());
         ui.close();
     }
     if ui.button("🚫 Ignorar a este usuario").clicked() {
@@ -313,6 +314,14 @@ impl App {
                     chat.input.push(' ');
                 }
                 chat.input.push_str(&format!("@{name} "));
+            }
+            LineAction::CopyMessage(text) => {
+                let ctx = self.bridge.ctx.clone();
+                if super::clipboard::copy_text(&ctx, &text) {
+                    self.notice("Mensaje copiado");
+                } else {
+                    self.notice("No se pudo copiar el mensaje");
+                }
             }
             LineAction::Delete(id) => {
                 self.moderate(chat, super::moderation::Moderation::Delete(id))

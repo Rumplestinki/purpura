@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::player::{MpvSpawnCfg, StreamTaskTarget};
 use super::swap_queue::{MAX_CONCURRENT_SWAPS, QueueDecision, SwapRequest, SwapScheduler};
-use super::tile::{MAX_TILES, Meta, PlayerEv, Props, Source, TileStatus};
+use super::tile::{MAX_TILES, Meta, PlayerEv, Props, Source, TileStatus, rewind_for};
 use super::{App, Event};
 use crate::mpv::{Mpv, MpvEvent};
 use crate::streamlink::{self, DirectCacheKey, ProbeError};
@@ -283,6 +283,26 @@ impl Drop for PendingSwap {
     }
 }
 
+/// Principio del aviso cuando falla un cambio en curso.
+fn swap_failed_prefix(req: &SwapRequest) -> String {
+    let login = req.source.login();
+    if req.reload {
+        format!("No se pudo volver al directo de {login}")
+    } else {
+        format!("No se pudo cambiar la calidad de {login}")
+    }
+}
+
+/// Aviso cuando un cambio en curso tarda más de `SWAP_TIMEOUT`.
+fn swap_timeout_notice(req: &SwapRequest) -> String {
+    let login = req.source.login();
+    if req.reload {
+        format!("Volver al directo de {login} tardó más de 15 s; sigue lo que se veía.")
+    } else {
+        format!("El cambio de calidad de {login} tardó más de 15 s; se mantiene el actual.")
+    }
+}
+
 /// Parámetros de solicitud de cambio de calidad (evita listas largas de argumentos).
 pub(super) struct QualityChangeArgs {
     pub idx: usize,
@@ -404,8 +424,41 @@ impl App {
             prev: snap,
             start,
             keep_probe,
+            reload: false,
         };
         self.enqueue_live_swap(req);
+    }
+
+    /// Vuelve al directo recargándolo a la calidad que suena, sin pantalla negra. Con un cambio
+    /// de calidad pendiente ya viene un flujo nuevo.
+    pub(super) fn reload_live(&mut self, idx: usize) {
+        let Some(t) = self.tiles.get(idx) else { return };
+        let Some(source @ Source::Live { .. }) = t.source.clone() else {
+            return;
+        };
+        let (tile_id, quality, keep_probe) = (t.id, t.quality.clone(), !t.qualities.is_empty());
+        let prev = TileSwapSnapshot::of(t);
+        if self.swaps.scheduler.pending(tile_id).is_some() {
+            return;
+        }
+        if !self.can_swap_live(idx, &source) {
+            self.start_source_inner(idx, source, quality, None, keep_probe);
+            return;
+        }
+        self.enqueue_live_swap(SwapRequest {
+            tile_id,
+            source,
+            prev_quality: quality.clone(),
+            quality,
+            prev,
+            start: None,
+            keep_probe,
+            reload: true,
+        });
+        // El reproductor nuevo no hereda la pausa que se está quitando.
+        if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+            swap.target_pause = Some(false);
+        }
     }
 
     fn can_swap_live(&self, idx: usize, source: &Source) -> bool {
@@ -508,6 +561,7 @@ impl App {
             muted: true,
             slot: self.free_log_slot(),
             disk_cache: self.tile_wants_disk_cache(idx),
+            rewind_minutes: rewind_for(&self.cfg, Some(&req.source)),
             video_enabled: self
                 .power
                 .tile_should_enable_video(self.cfg.audio_only_when_minimized, t.id),
@@ -595,10 +649,7 @@ impl App {
 
     fn fail_swap_before_start(&mut self, req: &SwapRequest, err: &str) {
         self.restore_tile_snapshot_from(req);
-        self.notice(format!(
-            "No se pudo cambiar la calidad de {}: {err}",
-            req.source.login()
-        ));
+        self.notice(format!("{}: {err}", swap_failed_prefix(req)));
         self.finish_swap_slot(req.tile_id);
     }
 
@@ -662,10 +713,10 @@ impl App {
             return;
         }
         let disk_cache = swap.disk_cache;
-        let rewind_minutes = self.cfg.rewind_minutes;
+        let rewind = rewind_for(&self.cfg, Some(&swap.req.source));
         match result {
             Ok(server) => {
-                let cache = crate::mpv::cache_config_for_role(disk_cache, rewind_minutes);
+                let cache = crate::mpv::cache_config_for_role(disk_cache, rewind);
                 if let Some(m) = &swap.mpv {
                     m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
                     m.load(&server.url, &[]);
@@ -674,11 +725,11 @@ impl App {
                 swap.on_stream_loaded();
             }
             Err(e) => {
-                let login = swap.req.source.login().to_string();
                 let msg = if e.contains("No playable streams") || e.contains("could not be found") {
+                    let login = swap.req.source.login();
                     format!("{login} dejó de estar en directo; se mantiene la emisión actual.")
                 } else {
-                    format!("No se pudo cambiar la calidad de {login}: {e}")
+                    format!("{}: {e}", swap_failed_prefix(&swap.req))
                 };
                 self.abort_swap(swap_id, Some(msg));
             }
@@ -692,7 +743,6 @@ impl App {
         store_in_cache: bool,
     ) {
         let stream_opts = self.stream_opts();
-        let rewind_minutes = self.cfg.rewind_minutes;
         let Some(swap) = self.swaps.active_by_id_mut(swap_id) else {
             return;
         };
@@ -718,7 +768,8 @@ impl App {
                     None
                 };
                 swap.probe_result = Some(direct.probe);
-                let cache = crate::mpv::cache_config_for_role(swap.disk_cache, rewind_minutes);
+                let rewind = rewind_for(&self.cfg, Some(&swap.req.source));
+                let cache = crate::mpv::cache_config_for_role(swap.disk_cache, rewind);
                 if let Some(m) = &swap.mpv {
                     m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
                     m.load(&direct.url, &[]);
@@ -763,8 +814,7 @@ impl App {
         let Some(swap) = self.swaps.active_by_id_mut(swap_id) else {
             return;
         };
-        let login = swap.req.source.login().to_string();
-        let msg = format!("No se pudo cambiar la calidad de {login}: {detail}");
+        let msg = format!("{}: {detail}", swap_failed_prefix(&swap.req));
         self.abort_swap(swap_id, Some(msg));
     }
 
@@ -773,13 +823,8 @@ impl App {
             return;
         };
         if swap.is_timed_out(Instant::now()) {
-            let login = swap.req.source.login().to_string();
-            self.abort_swap(
-                swap_id,
-                Some(format!(
-                    "El cambio de calidad de {login} tardó más de 15 s; se mantiene el actual."
-                )),
-            );
+            let msg = swap_timeout_notice(&swap.req);
+            self.abort_swap(swap_id, Some(msg));
         }
     }
 
@@ -789,15 +834,10 @@ impl App {
             .active
             .iter()
             .filter(|s| s.is_timed_out(now))
-            .map(|s| (s.swap_id, s.req.source.login().to_string()))
+            .map(|s| (s.swap_id, swap_timeout_notice(&s.req)))
             .collect();
-        for (swap_id, login) in timed_out {
-            self.abort_swap(
-                swap_id,
-                Some(format!(
-                    "El cambio de calidad de {login} tardó más de 15 s; se mantiene el actual."
-                )),
-            );
+        for (swap_id, msg) in timed_out {
+            self.abort_swap(swap_id, Some(msg));
         }
     }
 

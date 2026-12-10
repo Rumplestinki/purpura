@@ -7,6 +7,7 @@ use eframe::egui::{self, Color32, RichText, Sense};
 
 use super::layout::{Control, Controls};
 use super::{controls, quality_menu, style, widgets};
+use crate::config::REWIND_OFF_HINT;
 
 /// Ancho del contenido del menú.
 const MENU_W: f32 = 236.0;
@@ -28,6 +29,8 @@ pub(super) struct OverflowState {
     pub listening: bool,
     pub speed: Option<f64>,
     pub volume: f64,
+    /// «Guardar clip» necesita el retroceso encendido.
+    pub clip_enabled: bool,
 }
 
 /// Lo que se ha elegido en el menú.
@@ -53,7 +56,8 @@ pub(super) fn menu_row(
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    let fill = if resp.hovered() {
+    let hovered = resp.hovered() && ui.is_enabled();
+    let fill = if hovered {
         style::hover()
     } else if on {
         style::highlight_bg()
@@ -62,13 +66,7 @@ pub(super) fn menu_row(
     };
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same(style::R_TAG), fill);
-    paint_row_texts(
-        ui.painter(),
-        rect,
-        [icon, label, shortcut],
-        on,
-        resp.hovered(),
-    );
+    paint_row_texts(ui.painter(), rect, [icon, label, shortcut], on, hovered);
     resp
 }
 
@@ -209,7 +207,11 @@ fn control_rows(ui: &mut egui::Ui, c: Control, s: &OverflowState) -> Option<Over
         Control::Speed => s.speed.and_then(|v| speed_row(ui, v)),
         _ => {
             let (icon, label, key, on) = toggle_texts(c, s);
-            let mut resp = menu_row(ui, icon, label, key, on);
+            let enabled = c != Control::Clip || s.clip_enabled;
+            let mut resp = ui
+                .add_enabled_ui(enabled, |ui| menu_row(ui, icon, label, key, on))
+                .inner
+                .on_disabled_hover_text(REWIND_OFF_HINT);
             if c == Control::Chat && !s.chat_fits {
                 resp = resp.on_hover_text("La ventana es demasiado pequeña para el chat");
             }
@@ -291,6 +293,7 @@ mod tests {
             listening: false,
             speed: None,
             volume: 100.0,
+            clip_enabled: true,
         }
     }
 

@@ -75,14 +75,14 @@ impl App {
         result: Result<streamlink::LiveServer, String>,
     ) {
         let want_disk_cache = self.tile_wants_disk_cache(idx);
-        let rewind_minutes = self.cfg.rewind_minutes;
+        let rewind = self.tile_rewind(idx);
         let tile = &mut self.tiles[idx];
         if tile.epoch != epoch || tile.status == TileStatus::Offline {
             return; // el servidor sobrante se mata al soltarlo
         }
         match result {
             Ok(server) => {
-                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind);
                 if let Some(m) = tile.mpv() {
                     m.load(&server.url, &[]);
                 }
@@ -154,7 +154,7 @@ impl App {
         /// Umbral mínimo en segundos para reanudar un vídeo desde la posición guardada.
         const MIN_RESUME_SECS: f64 = 5.0;
         let want_disk_cache = self.tile_wants_disk_cache(idx);
-        let rewind_minutes = self.cfg.rewind_minutes;
+        let rewind = self.tile_rewind(idx);
         let stream_opts = self.stream_opts();
         let tile = &mut self.tiles[idx];
         if should_ignore_direct_result(tile.epoch, epoch, tile.source.as_ref(), &tile.status) {
@@ -185,7 +185,7 @@ impl App {
                     .filter(|s| *s > MIN_RESUME_SECS)
                     .map(|s| vec![("start", format!("{s:.1}"))])
                     .unwrap_or_default();
-                apply_tile_cache_before_load(tile, want_disk_cache, rewind_minutes);
+                apply_tile_cache_before_load(tile, want_disk_cache, rewind);
                 if let Some(m) = tile.mpv() {
                     m.load(&direct.url, &opts);
                 }
@@ -374,8 +374,8 @@ fn direct_error_status(source: Option<&Source>, err: ProbeError) -> TileStatus {
     }
 }
 
-fn apply_tile_cache_before_load(tile: &mut Tile, want_disk_cache: bool, rewind_minutes: u32) {
-    let cache = crate::mpv::cache_config_for_role(want_disk_cache, rewind_minutes);
+fn apply_tile_cache_before_load(tile: &mut Tile, want_disk_cache: bool, rewind: Option<u32>) {
+    let cache = crate::mpv::cache_config_for_role(want_disk_cache, rewind);
     if let Some(m) = tile.mpv() {
         m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
     }

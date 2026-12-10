@@ -154,7 +154,12 @@ impl OverlayInner {
             Some(ControlHit::QualityMenu) => self.queue_action(OverlayAction::ToggleQualityMenu),
             Some(ControlHit::MoreMenu) => self.queue_action(OverlayAction::ToggleMoreMenu),
             Some(ControlHit::Speed) => self.queue_action(OverlayAction::NextSpeed),
-            Some(ControlHit::Clip) => self.queue_action(OverlayAction::SaveClip),
+            Some(ControlHit::Clip) if self.state.clip_enabled => {
+                self.queue_action(OverlayAction::SaveClip)
+            }
+            // Ni el clip desactivado ni la línea fija hacen nada (tampoco pausar el vídeo).
+            Some(ControlHit::Clip) => {}
+            Some(ControlHit::SeekBar) if self.timeline.is_fixed_line() => {}
             Some(ControlHit::Pip) => self.queue_action(OverlayAction::TogglePip),
             Some(ControlHit::Listen) => self.queue_action(OverlayAction::ToggleListen),
             Some(ControlHit::Chat) => self.queue_action(OverlayAction::ToggleChat),

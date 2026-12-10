@@ -13,6 +13,7 @@ use super::reply::{
 };
 use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
 use crate::chat::{ChatLine, LineKind, Token};
+use crate::config::REWIND_OFF_HINT;
 use crate::images::{ImageCache, ImgKind};
 
 /// Alto base reservado para la fila de entrada (campo de texto + espaciado).
@@ -156,7 +157,6 @@ impl App {
     /// título o las pestañas y, a la derecha, herramientas y modos (el canal ya se ve bajo el
     /// vídeo: no hace falta repetirlo aquí).
     fn draw_chat_header(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
-        let modes = chat_modes(chat);
         let popped = self.chat_window;
         let mut tabs =
             widgets::TabGroup::new(ui.scope_id().with(("chat_tabs", chat.login.as_str())));
@@ -175,7 +175,6 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.chat_tools_row(ui, chat, popped);
-                mode_tags(ui, &modes);
             });
         });
         let line = ui.cursor().top() - 1.0;
@@ -263,13 +262,14 @@ impl App {
 
     fn draw_moments_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         chat.unread_moments = 0;
-        ui.label(
-            widgets::dim(format!(
-                "Picos de actividad del chat. Puedes volver a ellos mientras sigan en el búfer de retroceso ({} min).",
-                self.cfg.rewind_minutes
-            ))
-            .size(12.0),
-        );
+        let rewind = self.cfg.rewind_window();
+        let intro = match rewind {
+            Some(minutes) => format!(
+                "Picos de actividad del chat. Puedes volver a ellos mientras sigan en el búfer de retroceso ({minutes} min)."
+            ),
+            None => "Picos de actividad del chat. Para volver a ellos o guardarlos, activa el retroceso en Ajustes.".into(),
+        };
+        ui.label(widgets::dim(intro).size(12.0));
         if !self.cfg.moments_enabled {
             ui.label(RichText::new("La detección está desactivada en Ajustes.").color(style::WARN));
         }
@@ -326,25 +326,32 @@ impl App {
                                 });
                             }
                             let target = m.player_pos.map(|p| p - 8.0);
-                            let available = match (tile_idx, target, cache) {
-                                (Some(_), Some(t), Some((s, e))) => t >= s && t <= e,
-                                _ => false,
-                            };
+                            let available = rewind.is_some()
+                                && match (tile_idx, target, cache) {
+                                    (Some(_), Some(t), Some((s, e))) => t >= s && t <= e,
+                                    _ => false,
+                                };
                             ui.horizontal(|ui| {
-                                let ver = ui.add_enabled(available, egui::Button::new("▶ Ver"));
+                                let mut ver = ui.add_enabled(available, egui::Button::new("▶ Ver"));
+                                if rewind.is_none() {
+                                    ver = ver.on_disabled_hover_text(REWIND_OFF_HINT);
+                                }
                                 if ver.clicked()
                                     && let (Some(i), Some(t)) = (tile_idx, target)
                                 {
                                     seek = Some((i, t));
                                 }
-                                let c =
+                                let mut c =
                                     ui.add_enabled(available, egui::Button::new("🎬 Guardar clip"));
+                                if rewind.is_none() {
+                                    c = c.on_disabled_hover_text(REWIND_OFF_HINT);
+                                }
                                 if c.clicked()
                                     && let (Some(i), Some(t)) = (tile_idx, target)
                                 {
                                     clip = Some((i, t + 8.0));
                                 }
-                                if !available {
+                                if !available && rewind.is_some() {
                                     ui.label(widgets::dim("fuera del búfer").size(11.0));
                                 }
                             });
@@ -680,81 +687,102 @@ pub(super) fn author_label_job(
     job
 }
 
-/// Modos activos del chat como etiquetas cortas con su explicación.
-/// Modos del chat junto a las pestañas; si no caben todos, uno solo con la lista al pasar el
-/// ratón.
-fn mode_tags(ui: &mut egui::Ui, modes: &[(String, String)]) {
-    if modes.is_empty() {
-        return;
-    }
-    ui.add_space(4.0);
-    ui.spacing_mut().item_spacing.x = 4.0;
-    let needed: f32 = modes
-        .iter()
-        .map(|(text, _)| text.chars().count() as f32 * 7.0 + 18.0)
-        .sum();
-    if needed <= ui.available_width() - 8.0 {
-        for (text, tip) in modes {
-            widgets::tag(ui, text, style::TEXT_DIM, style::panel_hi()).on_hover_text(tip);
-        }
-        return;
-    }
-    let tip = modes
-        .iter()
-        .map(|(text, desc)| format!("{text} — {desc}"))
-        .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
-    widgets::tag(
-        ui,
-        &format!("🔒 {}", modes.len()),
-        style::TEXT_DIM,
-        style::panel_hi(),
-    )
-    .on_hover_text(tip);
+/// Un modo del chat que limita quién o cómo se escribe.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ChatMode {
+    /// Texto corto para el aviso de la caja de escribir («Solo seguidores (1 sem.)»).
+    pub short: String,
+    /// Descripción completa para el tooltip de la caja.
+    pub long: String,
 }
 
-fn chat_modes(chat: &ChannelChat) -> Vec<(String, String)> {
+/// Ayuda de la caja de escribir: el aviso visible y, si hay algo que contar, el tooltip.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ChatInputHelp {
+    pub hint: String,
+    pub tooltip: Option<String>,
+}
+
+/// Modos activos del chat, en el orden en que se cuentan en la ayuda de la caja.
+pub(super) fn chat_modes(chat: &ChannelChat) -> Vec<ChatMode> {
     let mut modes = Vec::new();
-    if let Some(s) = chat.slow_secs {
-        modes.push((
-            format!("🐢 {s} s"),
-            format!("Modo lento: un mensaje cada {s} s"),
-        ));
-    }
-    if chat.subs_only {
-        modes.push(("⭐ Subs".into(), "Sólo suscriptores pueden escribir".into()));
-    }
-    if chat.emote_only {
-        modes.push(("😀 Emotes".into(), "Sólo se permiten emotes".into()));
-    }
-    if chat.unique_chat {
-        modes.push((
-            "1× Únicos".into(),
-            "Mensajes únicos: no se puede repetir un mensaje reciente".into(),
-        ));
-    }
     if let Some(m) = chat.followers_mins {
-        let (tag, tip) = if m <= 0 {
-            (
-                "👥 Seguidores".to_string(),
-                "Sólo seguidores pueden escribir".to_string(),
-            )
+        if m <= 0 {
+            modes.push(ChatMode {
+                short: "Solo seguidores".into(),
+                long: "Solo pueden escribir los seguidores del canal".into(),
+            });
         } else {
             let span = minutes_text(m);
-            (
-                format!("👥 {span}"),
-                format!("Sólo seguidores con al menos {span} siguiendo el canal"),
-            )
-        };
-        modes.push((tag, tip));
+            modes.push(ChatMode {
+                short: format!("Solo seguidores ({span})"),
+                long: format!(
+                    "Solo pueden escribir los seguidores con al menos {span} siguiendo el canal"
+                ),
+            });
+        }
     }
-    if chat.is_mod {
-        modes.push(("🛡 Mod".into(), "Eres moderador en este canal".into()))
+    if let Some(s) = chat.slow_secs {
+        modes.push(ChatMode {
+            short: format!("Modo lento {s} s"),
+            long: format!("Modo lento: un mensaje cada {s} segundos"),
+        });
+    }
+    if chat.subs_only {
+        modes.push(ChatMode {
+            short: "Solo suscriptores".into(),
+            long: "Solo pueden escribir los suscriptores".into(),
+        });
+    }
+    if chat.emote_only {
+        modes.push(ChatMode {
+            short: "Solo emotes".into(),
+            long: "Solo se pueden enviar emotes".into(),
+        });
+    }
+    if chat.unique_chat {
+        modes.push(ChatMode {
+            short: "Mensajes únicos".into(),
+            long: "Mensajes únicos: no se puede repetir un mensaje reciente".into(),
+        });
     }
     modes
+}
+
+/// Texto de ayuda de la caja de escribir: los modos activos en lugar del texto de siempre.
+///
+/// Sin modos se mantiene `base`; si además eres moderador, se muestra «🛡 Mod» (cabe de
+/// sobra). Con varios modos el indicador de moderador no cabe en la línea y queda en el
+/// tooltip, junto con la descripción completa de cada modo.
+pub(super) fn chat_input_help(chat: &ChannelChat, base: &str, combined: bool) -> ChatInputHelp {
+    let modes = chat_modes(chat);
+    let mut lines: Vec<String> = modes
+        .iter()
+        .map(|m| format!("{} — {}", m.short, m.long))
+        .collect();
+    if chat.is_mod {
+        lines.push("🛡 Eres moderador en este canal".into());
+    }
+    let tooltip = (!lines.is_empty()).then(|| lines.join("\n"));
+    let hint = if modes.is_empty() {
+        if chat.is_mod {
+            "🛡 Mod".to_string()
+        } else {
+            base.to_string()
+        }
+    } else {
+        let list = modes
+            .iter()
+            .map(|m| m.short.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if combined {
+            format!("{base} · {list}")
+        } else {
+            list
+        }
+    };
+    ChatInputHelp { hint, tooltip }
 }
 
 /// Minutos en la unidad mayor exacta: 10080 → «1 sem.», 1440 → «1 día», 90 → «90 min».
@@ -916,6 +944,70 @@ mod tests {
         assert_eq!(minutes_text(60), "1 h");
         assert_eq!(minutes_text(90), "90 min");
         assert_eq!(minutes_text(10), "10 min");
+    }
+
+    #[test]
+    fn chat_input_help_shows_active_modes_and_keeps_moderator_in_the_tooltip() {
+        let base = "Enviar un mensaje (Tab completa emotes y nombres)";
+        let mut chat = ChannelChat::new("canal", 1.0);
+
+        // Sin modos: el texto de siempre y ninguna descripción.
+        let none = chat_input_help(&chat, base, false);
+        assert_eq!(none.hint, base);
+        assert_eq!(none.tooltip, None);
+
+        // Sólo moderador: el indicador cabe en el aviso y se explica al pasar el ratón.
+        chat.is_mod = true;
+        let moderation = chat_input_help(&chat, base, false);
+        assert_eq!(moderation.hint, "🛡 Mod");
+        assert!(
+            moderation
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("moderador")),
+            "{moderation:?}"
+        );
+        chat.is_mod = false;
+
+        // Un modo: el aviso lo cuenta y el tooltip lo describe entero.
+        chat.followers_mins = Some(10_080);
+        let one = chat_input_help(&chat, base, false);
+        assert_eq!(one.hint, "Solo seguidores (1 sem.)");
+        assert!(
+            one.tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("al menos 1 sem.")),
+            "{one:?}"
+        );
+
+        // Varios modos: se unen con « · » y el de moderador baja al tooltip.
+        chat.slow_secs = Some(30);
+        let several = chat_input_help(&chat, base, false);
+        assert_eq!(several.hint, "Solo seguidores (1 sem.) · Modo lento 30 s");
+        assert!(
+            several
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("un mensaje cada 30 segundos")),
+            "{several:?}"
+        );
+        chat.is_mod = true;
+        let with_mod = chat_input_help(&chat, base, false);
+        assert!(!with_mod.hint.contains("🛡"), "{with_mod:?}");
+        assert!(
+            with_mod
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("moderador")),
+            "{with_mod:?}"
+        );
+
+        // Chat combinado: no se pierde a qué canal se envía.
+        let combined = chat_input_help(&chat, "Enviar a Canal (el canal con sonido)", true);
+        assert_eq!(
+            combined.hint,
+            "Enviar a Canal (el canal con sonido) · Solo seguidores (1 sem.) · Modo lento 30 s"
+        );
     }
 
     #[test]

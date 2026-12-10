@@ -33,6 +33,8 @@ pub const MINI_MAX_W: f32 = 960.0;
 pub const MAX_CHANNEL_VOLUMES: usize = 200;
 /// Tope de canales favoritos guardados en `config.json`.
 pub const MAX_FAVORITE_CHANNELS: usize = 50;
+/// Ayuda de los controles que necesitan el retroceso del directo cuando está apagado.
+pub const REWIND_OFF_HINT: &str = "Activa el retroceso en Ajustes";
 
 /// Idiomas permitidos para filtrar directos en Explorar y categorías: `(código ISO, nombre)`.
 pub const EXPLORE_LANGUAGES: &[(&str, &str)] = &[
@@ -81,7 +83,11 @@ pub struct Config {
     pub low_latency: bool,
     /// Códecs aceptados por Streamlink. "h264" es el más compatible; añadir h265/av1 ahorra datos.
     pub codecs: String,
-    /// Minutos de directo que se pueden retroceder (caché en disco).
+    /// Retroceso del directo: volver atrás, ir a los momentos y guardar clips, con caché en
+    /// disco. Apagado por defecto, también en configuraciones guardadas antes de existir.
+    #[serde(default)]
+    pub rewind_enabled: bool,
+    /// Minutos de directo que se pueden retroceder con el retroceso encendido.
     pub rewind_minutes: u32,
     pub hwdec: bool,
     /// Mosaico ligero: los directos secundarios van por HLS directo a mpv (sin un proceso de
@@ -217,6 +223,7 @@ impl Default for Config {
             mosaic_featured: false,
             low_latency: true,
             codecs: "h264".into(),
+            rewind_enabled: false,
             rewind_minutes: 5,
             hwdec: true,
             light_mosaic: true,
@@ -378,6 +385,11 @@ impl Config {
         protected.push(login.as_str());
         protected.extend_from_slice(open);
         cap_channel_volumes(&mut self.channel_volumes, &protected);
+    }
+
+    /// Minutos de retroceso del directo, o `None` si está apagado.
+    pub fn rewind_window(&self) -> Option<u32> {
+        self.rewind_enabled.then_some(self.rewind_minutes)
     }
 
     pub fn clips_dir(&self) -> PathBuf {
@@ -542,6 +554,19 @@ mod tests {
         assert_eq!(cfg.client_id, "z");
         assert_eq!(cfg.preferred_quality, "best");
         assert!(!cfg.bot_names.is_empty());
+    }
+
+    #[test]
+    fn rewind_is_off_by_default_and_for_saved_configs() {
+        let fresh = Config::default();
+        assert!(!fresh.rewind_enabled && fresh.rewind_window().is_none());
+        // Un `config.json` anterior, con sus minutos elegidos pero sin el campo nuevo.
+        let legacy: Config = serde_json::from_str(r#"{"rewind_minutes":12}"#).expect("json");
+        assert!(!legacy.rewind_enabled && legacy.rewind_window().is_none());
+        assert_eq!(legacy.rewind_minutes, 12, "los minutos se conservan");
+        let on: Config =
+            serde_json::from_str(r#"{"rewind_enabled":true,"rewind_minutes":12}"#).expect("json");
+        assert_eq!(on.rewind_window(), Some(12));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::config::Config;
 use crate::mpv::{Mpv, MpvEvent};
 use crate::streamlink::{self, ProbeError};
 use crate::win::{self, PixelRect, RawHwnd};
@@ -59,6 +60,8 @@ pub struct Props {
     pub time_pos: Option<f64>,
     pub duration: Option<f64>,
     pub cache: Option<(f64, f64)>,
+    /// Bytes ya leídos por delante de la posición actual.
+    pub forward_bytes: u64,
     pub buffering: bool,
     pub video: Option<(u32, u32)>,
     pub idle: bool,
@@ -74,6 +77,7 @@ pub(super) fn apply_prop(p: &mut Props, name: &str, v: &Value) -> bool {
         }
         "demuxer-cache-state" => {
             p.cache = crate::mpv::seekable_range(v);
+            p.forward_bytes = crate::mpv::forward_bytes(v);
             false
         }
         "duration" => {
@@ -186,6 +190,8 @@ pub struct Tile {
     pub(super) mpv_gen: u64,
     /// Arranque diferido hasta la primera pasada de `draw_tiles` (multi-canal).
     pub(super) pending_start: bool,
+    /// Desde cuándo está en pausa el flujo cargado (para volver al directo al reanudar).
+    pub(super) paused_since: Option<Instant>,
 }
 
 impl Tile {
@@ -224,6 +230,7 @@ impl Tile {
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,
+            paused_since: None,
         }
     }
 
@@ -291,6 +298,7 @@ impl Tile {
         self.mpv_gen += 1;
         self.disk_cache_pending = None;
         self.pending_start = false;
+        self.paused_since = None;
         if let Some(mut s) = self.server.take() {
             let _ = s.start_kill();
         }
@@ -299,6 +307,7 @@ impl Tile {
             p.pause = false;
             p.time_pos = None;
             p.cache = None;
+            p.forward_bytes = 0;
             p.duration = None;
             p.video = None;
             p.buffering = false;
@@ -367,6 +376,16 @@ pub fn parse_channel(input: &str) -> Option<String> {
     valid.then_some(s)
 }
 
+/// Minutos de retroceso que valen en un recuadro según lo que reproduce (`None` = sin
+/// retroceso). El ajuste «Retroceso del directo» solo manda en los directos: los vídeos y
+/// clips usan siempre los minutos elegidos. Sin fuente todavía, las reglas del directo.
+pub(super) fn rewind_for(cfg: &Config, source: Option<&Source>) -> Option<u32> {
+    match source {
+        Some(Source::Vod { .. } | Source::Clip { .. }) => Some(cfg.rewind_minutes),
+        Some(Source::Live { .. }) | None => cfg.rewind_window(),
+    }
+}
+
 /// Decide si el reproductor `idx` debe usar caché de retroceso en disco (papel principal).
 pub(super) fn tile_uses_disk_cache(idx: usize, focused: usize, total: usize) -> bool {
     total <= 1 || idx == focused
@@ -408,6 +427,7 @@ pub(super) mod tests {
             disk_cache_pending: None,
             mpv_gen: 0,
             pending_start: false,
+            paused_since: None,
         }
     }
 
@@ -452,6 +472,34 @@ pub(super) mod tests {
             &json!({"seekable-ranges":[{"start":1.0,"end":9.0}]}),
         );
         assert_eq!(p.cache, Some((1.0, 9.0)));
+    }
+
+    #[test]
+    fn rewind_setting_only_rules_live_streams() {
+        let live = Source::Live {
+            login: "ibai".into(),
+        };
+        let vod = Source::Vod {
+            id: "123".into(),
+            login: "ibai".into(),
+            title: "VOD".into(),
+        };
+        let clip = Source::Clip {
+            url: "https://clips.twitch.tv/Ejemplo".into(),
+            login: "ibai".into(),
+            title: "Jugada".into(),
+        };
+        for (rewind_enabled, live_window) in [(false, None), (true, Some(12))] {
+            let cfg = Config {
+                rewind_enabled,
+                rewind_minutes: 12,
+                ..Config::default()
+            };
+            assert_eq!(rewind_for(&cfg, Some(&live)), live_window);
+            assert_eq!(rewind_for(&cfg, None), live_window);
+            assert_eq!(rewind_for(&cfg, Some(&vod)), Some(12));
+            assert_eq!(rewind_for(&cfg, Some(&clip)), Some(12));
+        }
     }
 
     #[test]

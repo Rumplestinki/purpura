@@ -2,6 +2,7 @@ use super::TRACK_PAD_X;
 use super::layout::format_seek_preview;
 use super::model::ControlHit;
 use super::state::OverlayInner;
+use crate::config::REWIND_OFF_HINT;
 
 impl OverlayInner {
     pub(super) fn active_tooltip(&self) -> Option<(String, f32)> {
@@ -76,7 +77,8 @@ impl OverlayInner {
             ControlHit::Speed => {
                 "Velocidad: clic para cambiar, clic derecho para volver a 1×".to_string()
             }
-            ControlHit::Clip => "Guardar clip local (C)".to_string(),
+            ControlHit::Clip if self.state.clip_enabled => "Guardar clip local (C)".to_string(),
+            ControlHit::Clip => REWIND_OFF_HINT.to_string(),
             ControlHit::Pip => "Ventana flotante siempre visible (P)".to_string(),
             ControlHit::Listen => {
                 if self.state.listening {
