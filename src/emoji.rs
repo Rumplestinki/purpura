@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
+    DWRITE_CLUSTER_METRICS, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFontFace,
     IDWriteTextLayout,
 };
@@ -35,6 +35,8 @@ use windows::core::{BOOL, PCWSTR, w};
 const FAMILY: PCWSTR = w!("Segoe UI Emoji");
 /// Lado máximo del lienzo: de sobra para el texto más grande de la interfaz.
 const MAX_SIDE: i32 = 512;
+/// Puntos de código de un grupo en color; la secuencia real más larga (un beso con tonos) tiene 10.
+const MAX_CHARS: usize = 10;
 
 /// Para `egui::Context::add_glyph_rasterizer`: pregunta antes que las fuentes y devuelve
 /// `None` (se pinta como siempre) para todo lo que no sea un emoji.
@@ -45,12 +47,67 @@ pub fn rasterizer() -> GlyphRasterizer {
     .with_priority(FontPriority::Highest)
 }
 
-/// Lo que se dibuja en color: lo que Unicode muestra como emoji (UTS #51). Los iconos de la
-/// interfaz llevan U+FE0E para seguir en blanco y negro; ⚙ ★ ✔ ❤ sin U+FE0F, igual.
+/// Lo que se intenta dibujar en color: lo que Unicode muestra como emoji (UTS #51) con la forma
+/// de una secuencia. Los iconos de la interfaz llevan U+FE0E para seguir en blanco y negro;
+/// ⚙ ★ ✔ ❤ sin U+FE0F, igual.
 fn is_color_cluster(cluster: &str) -> bool {
-    // Un U+FE0F suelto tras texto corriente («ok️») no lo hace emoji: en ASCII sólo las teclas.
-    let plain_text = cluster.starts_with(|c: char| c.is_ascii()) && !cluster.contains('\u{20E3}');
-    !plain_text && egui::has_emoji_presentation(cluster)
+    egui::has_emoji_presentation(cluster) && is_emoji_sequence(cluster)
+}
+
+/// Tecla (1️⃣), bandera o emojis unidos por ZWJ, cada uno con selector o tono como mucho.
+/// Cada grupo distinto que se dibuja cuesta unos milisegundos y sitio en el atlas: sin esto,
+/// desde el chat se inventan sin fin (etiquetas, uniones o selectores repetidos).
+fn is_emoji_sequence(cluster: &str) -> bool {
+    if cluster.chars().count() > MAX_CHARS {
+        return false;
+    }
+    if let Some(rest) = cluster.strip_prefix(|c: char| matches!(c, '0'..='9' | '#' | '*')) {
+        return matches!(rest, "\u{20E3}" | "\u{FE0F}\u{20E3}");
+    }
+    is_flag(cluster)
+        || cluster.split('\u{200D}').all(|element| {
+            let mut chars = element.chars();
+            chars.next().is_some_and(is_pictograph)
+                && matches!(
+                    (chars.next(), chars.next()),
+                    (None | Some('\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'), None)
+                )
+        })
+}
+
+/// Los bloques de símbolos y pictogramas donde están los emojis; ni marcas ni invisibles.
+fn is_pictograph(c: char) -> bool {
+    matches!(
+        c,
+        '©' | '®'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2100}'..='\u{2BFF}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+/// Dos letras regionales. Windows no tiene banderas: salen como «ES», dos dibujos.
+fn is_flag(cluster: &str) -> bool {
+    let regional = |c| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+    cluster.chars().count() == 2 && cluster.chars().all(regional)
+}
+
+/// ¿Lo convierte DirectWrite en un solo dibujo? Una combinación inventada (😀‍🐸) sale como
+/// varios. Cuentan los grupos con ancho: algunas secuencias reales (el apretón de manos con
+/// tonos) se componen con una pieza de ancho cero.
+fn is_single_glyph(layout: &IDWriteTextLayout) -> windows::core::Result<bool> {
+    // Con `MAX_CHARS` puntos de código no puede haber más grupos que unidades UTF-16.
+    let mut clusters = [DWRITE_CLUSTER_METRICS::default(); 2 * MAX_CHARS];
+    let mut count = 0;
+    // SAFETY: DirectWrite escribe como mucho `clusters.len()` elementos.
+    unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count)? };
+    let visible = clusters.iter().take(count as usize);
+    Ok(visible.filter(|c| c.width > 0.0).count() == 1)
 }
 
 fn draw(cluster: &str, size_px: f32) -> Option<RasterizedGlyph> {
@@ -141,13 +198,10 @@ impl Painter {
     fn supports(&self, cluster: &str) -> anyhow::Result<bool> {
         let codepoints: Vec<u32> = cluster
             .chars()
-            // Uniones, selectores de variación y etiquetas no tienen dibujo propio.
-            .filter(|c| !matches!(c, '\u{200D}' | '\u{FE0F}' | '\u{E0020}'..='\u{E007F}'))
+            // Las uniones y el selector de emoji no tienen dibujo propio.
+            .filter(|c| !matches!(c, '\u{200D}' | '\u{FE0F}'))
             .map(u32::from)
             .collect();
-        if codepoints.is_empty() {
-            return Ok(false);
-        }
         let mut glyphs = vec![0u16; codepoints.len()];
         // SAFETY: ambos búferes tienen `codepoints.len()` elementos.
         unsafe {
@@ -184,6 +238,9 @@ impl Painter {
             return Ok(None);
         }
         let layout = self.layout(cluster, size_px)?;
+        if !is_flag(cluster) && !is_single_glyph(&layout)? {
+            return Ok(None);
+        }
         let mut metrics = DWRITE_TEXT_METRICS::default();
         let mut lines = [DWRITE_LINE_METRICS::default()];
         let mut line_count = 0;
@@ -387,11 +444,62 @@ mod tests {
         );
     }
 
-    /// Un carácter que Segoe UI Emoji no tiene (aquí, de uso privado) no deja un hueco.
+    /// Un carácter que Segoe UI Emoji no tiene (aquí, sin asignar aún) no deja un hueco.
     #[test]
     fn what_the_emoji_font_lacks_is_left_to_the_other_fonts() {
-        assert!(is_color_cluster("\u{E000}\u{FE0F}"));
-        assert!(draw("\u{E000}\u{FE0F}", 20.0).is_none());
+        assert!(is_color_cluster("\u{1FAFF}\u{FE0F}"));
+        assert!(draw("\u{1FAFF}\u{FE0F}", 20.0).is_none());
+    }
+
+    #[test]
+    fn real_sequences_are_drawn_as_one_color_glyph() {
+        let single = draw("😀", 40.0).expect("cara").advance_px;
+        for cluster in [
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦",
+            "🐻\u{200D}❄\u{FE0F}",
+            "🐻\u{200D}❄",
+            "🏳\u{FE0F}\u{200D}🌈",
+            "👩🏽\u{200D}💻",
+            // Se componen con una pieza de ancho cero.
+            "🧑🏻\u{200D}❤\u{FE0F}\u{200D}💋\u{200D}🧑🏼",
+            "🫱🏻\u{200D}🫲🏿",
+            "👍🏽",
+            "1\u{FE0F}\u{20E3}",
+        ] {
+            let glyph = draw(cluster, 40.0).unwrap_or_else(|| panic!("{cluster:?}"));
+            assert!(glyph.bitmap.is_color, "{cluster:?}");
+            assert!(
+                glyph.advance_px <= single * 1.05,
+                "{cluster:?}: un solo dibujo"
+            );
+        }
+        // Windows no tiene banderas: dos letras, a propósito.
+        assert!(draw("🇪🇸", 40.0).is_some());
+    }
+
+    /// Lo que se puede inventar desde el chat se pinta como antes: ni se dibuja ni va al atlas.
+    #[test]
+    fn made_up_combinations_are_left_to_the_other_fonts() {
+        for cluster in [
+            // Uniones que no existen: DirectWrite las saca como varios dibujos.
+            "😀\u{200D}🐸",
+            "😀\u{200D}😀\u{200D}🐸",
+            "👦\u{200D}👨\u{200D}🐸",
+            "🐱\u{200D}👤",
+            // Un tono sobre algo que no lo admite.
+            "🐻🏽",
+            // Estas DirectWrite las dibujaría como una sola: las descarta su forma.
+            "😀\u{200D}",
+            "😀\u{200D}\u{200C}",
+            "😀\u{20E3}",
+            "👍🏽🏿",
+            "😀\u{FE0F}\u{FE0F}",
+            "🏴\u{E0061}\u{E0062}\u{E0063}\u{E007F}",
+            // Más larga que cualquier secuencia real.
+            "😀\u{200D}😀\u{200D}😀\u{200D}😀\u{200D}😀\u{200D}😀",
+        ] {
+            assert!(draw(cluster, 20.0).is_none(), "{cluster:?}");
+        }
     }
 
     #[test]
@@ -458,7 +566,24 @@ mod tests {
         };
         let first = pass("a ");
         let repeated = pass("b ");
-        println!("20 emojis la primera vez: {first:?}; repetidos: {repeated:?}");
+        assert_eq!(drawn.load(Ordering::Relaxed), EMOJI.len());
+
+        // Combinaciones inventadas, todas distintas: no se dibuja ni una.
+        let start = Instant::now();
+        for a in EMOJI {
+            for b in EMOJI {
+                fonts.with_pixels_per_point(1.25).layout_no_wrap(
+                    format!("{a}\u{200D}{b}\u{200D}🐸"),
+                    FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+        let made_up = start.elapsed();
+        println!(
+            "20 emojis la primera vez: {first:?}; repetidos: {repeated:?}; \
+             400 combinaciones inventadas: {made_up:?}"
+        );
         assert_eq!(drawn.load(Ordering::Relaxed), EMOJI.len());
     }
 
