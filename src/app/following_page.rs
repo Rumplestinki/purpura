@@ -191,30 +191,44 @@ impl App {
             return;
         }
         // Mismas columnas que las tarjetas, medidas sobre el ancho del contenido centrado.
-        let content_w = ui.available_width().min(style::CONTENT_MAX_W);
+        let page_w = ui.available_width();
+        let content_w = page_w.min(style::CONTENT_MAX_W);
         let (cols, cell_w) = widgets::grid_geometry(content_w, 280.0, 6);
         let used = cell_w * cols as f32 + widgets::GRID_GAP * cols.saturating_sub(1) as f32;
+        // El margen se mide fuera del ScrollArea, con el mismo ancho que la columna centrada.
+        let pad = ((page_w - used) / 2.0).max(0.0);
         // Hasta 1000 seguidos: la lista se aparta de la app mientras se dibuja, sin clonarla.
         let list = std::mem::take(&mut self.followed);
         let rows = list.len().div_ceil(cols);
         let mut open = None;
+        // Las filas miden exactamente CHANNEL_ROW_H: el ScrollArea cuenta su separación.
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, CHANNEL_ROW_H, rows, |ui, range| {
-                // Filas de alto exacto para que el rango visible que calcula el ScrollArea cuadre.
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for row in range {
-                    let pad = ((ui.available_width() - used) / 2.0).max(0.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = widgets::GRID_GAP;
+                        // Sin separación automática: el margen tiene que ser exacto y el hueco
+                        // entre celdas se pone a mano.
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space(pad);
                         for c in 0..cols {
                             let i = row * cols + c;
                             if i >= list.len() {
                                 break;
                             }
+                            if c > 0 {
+                                ui.add_space(widgets::GRID_GAP);
+                            }
+                            // La celda se dibuja con el ancho que pide su contenido: se completa
+                            // hasta `cell_w` para que la siguiente empiece en la columna exacta.
+                            let start = ui.cursor().min.x;
                             if self.following_channel_cell(ui, &list[i], cell_w) {
                                 open = Some(list[i].broadcaster_login.clone());
+                            }
+                            let used = ui.cursor().min.x - start;
+                            if used < cell_w {
+                                ui.add_space(cell_w - used);
                             }
                         }
                     });
@@ -233,15 +247,6 @@ impl App {
         ch: &helix::FollowedChannel,
         cell_w: f32,
     ) -> bool {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(cell_w, CHANNEL_ROW_H), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(
-                rect.shrink(3.0),
-                egui::CornerRadius::same(style::R_CARD),
-                style::hover(),
-            );
-        }
         let is_live = self
             .followed_live
             .iter()
@@ -251,35 +256,51 @@ impl App {
             .get(&ch.broadcaster_id)
             .cloned()
             .unwrap_or_default();
-        let inner = rect.shrink2(egui::vec2(10.0, 8.0));
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        let cell = ui.allocate_ui_with_layout(
+            egui::vec2(cell_w, CHANNEL_ROW_H),
+            egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 widgets::avatar(ui, &mut self.images, &avatar, &ch.broadcaster_name, 44.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(
-                        egui::Label::new(widgets::heading(&ch.broadcaster_name, 15.0)).truncate(),
-                    );
                     ui.horizontal(|ui| {
-                        // La píldora se queda dentro de la celda aunque el login sea largo.
-                        let pill_w = if is_live { 78.0 } else { 0.0 };
-                        let login_w = (ui.available_width() - pill_w - 8.0).max(60.0);
-                        ui.add_sized(
-                            [login_w, 16.0],
-                            egui::Label::new(widgets::faint(&ch.broadcaster_login).size(12.5))
-                                .truncate(),
-                        );
+                        // Nombre y píldora en la misma línea, como en los resultados de búsqueda;
+                        // el nombre se recorta antes de la píldora.
+                        let pill_w = if is_live { 90.0 } else { 8.0 };
+                        let name_max = (ui.available_width() - pill_w).max(40.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(name_max);
+                            ui.add(
+                                egui::Label::new(widgets::heading(&ch.broadcaster_name, 15.0))
+                                    .truncate(),
+                            );
+                        });
                         if is_live {
                             widgets::live_pill(ui, "EN DIRECTO");
                         }
                     });
+                    ui.add(
+                        egui::Label::new(widgets::faint(&ch.broadcaster_login).size(12.5))
+                            .truncate(),
+                    );
                 });
             },
         );
+        let rect = cell.response.rect;
+        let resp = ui.interact(
+            rect,
+            egui::Id::unique(("following_channel", &ch.broadcaster_id)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter().rect_stroke(
+                rect.shrink(2.0),
+                egui::CornerRadius::same(style::R_CARD),
+                egui::Stroke::new(1.0, style::border_hi()),
+                egui::StrokeKind::Inside,
+            );
+        }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
     }
