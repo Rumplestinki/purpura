@@ -197,6 +197,9 @@ pub const TEXT: Color32 = Color32::from_rgb(237, 236, 245);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(158, 157, 178);
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(112, 111, 132);
 
+/// Morado claro de los enlaces del chat, como el de Twitch en tema oscuro (`#BF94FF`).
+pub const LINK: Color32 = Color32::from_rgb(0xBF, 0x94, 0xFF);
+
 pub const LIVE: Color32 = Color32::from_rgb(235, 64, 72);
 pub const OK: Color32 = Color32::from_rgb(52, 199, 112);
 pub const WARN: Color32 = Color32::from_rgb(240, 180, 60);
@@ -440,6 +443,16 @@ pub fn name_color(login: &str) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_lifts_dark_user_colors_and_keeps_bright_ones() {
+        let dark = readable([12, 8, 30]);
+        let lum =
+            0.299 * f32::from(dark.r()) + 0.587 * f32::from(dark.g()) + 0.114 * f32::from(dark.b());
+        assert!(lum >= 90.0, "un color oscuro debe aclararse (lum={lum})");
+        // Los colores ya legibles se dejan tal cual.
+        assert_eq!(readable([200, 120, 40]), Color32::from_rgb(200, 120, 40));
+    }
 
     #[test]
     fn maps_system_font_once() {
