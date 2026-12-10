@@ -213,7 +213,7 @@ impl App {
             Tab::Twitch
         });
         let width = ui.available_width();
-        widgets::search_field(ui, &mut picker.query, "🔍", "Buscar emote", width);
+        widgets::search_field(ui, &mut picker.query, "🔍\u{FE0E}", "Buscar emote", width);
         ui.add_space(4.0);
         let searching = !picker.query.trim().is_empty();
         if !searching {

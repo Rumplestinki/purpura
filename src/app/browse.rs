@@ -184,7 +184,7 @@ impl App {
     fn login_required(&mut self, ui: &mut egui::Ui, what: &str) {
         widgets::empty_state(
             ui,
-            "🔒",
+            "🔒\u{FE0E}",
             &format!("Inicia sesión para {what}"),
             "La API oficial de Twitch necesita una cuenta para estas consultas. Ver directos por nombre funciona sin sesión.",
         );

@@ -438,7 +438,7 @@ impl App {
             let label = if ignored {
                 "Dejar de ignorar"
             } else {
-                "🚫 Ignorar"
+                "🚫\u{FE0E} Ignorar"
             };
             if ui.button(label).clicked() {
                 actions.push(LineAction::Ignore(card.login.clone()));
@@ -476,7 +476,7 @@ fn card_mod_actions(ui: &mut egui::Ui, card: &UserCard, actions: &mut Vec<LineAc
             actions.push(LineAction::Warn(login.clone(), id.clone()));
         }
         if ui
-            .button(RichText::new("⛔ Banear…").color(style::LIVE))
+            .button(RichText::new("⛔\u{FE0E} Banear…").color(style::LIVE))
             .clicked()
         {
             actions.push(LineAction::Ban(login.clone(), id.clone()));

@@ -203,7 +203,14 @@ impl App {
                             .get(focused)
                             .map(|t| t.props())
                             .unwrap_or_default();
-                        if ui.small_button(if p.mute { "🔇" } else { "🔊" }).clicked() {
+                        if ui
+                            .small_button(if p.mute {
+                                "🔇\u{FE0E}"
+                            } else {
+                                "🔊\u{FE0E}"
+                            })
+                            .clicked()
+                        {
                             self.player_key(Some(focused), "m", &ctx);
                         }
                         if ui.small_button(if p.pause { "▶" } else { "⏸" }).clicked() {
@@ -259,7 +266,7 @@ impl App {
             }
             TileStatus::Playing => {
                 if t.props().video.is_none() || !t.props().vid_on {
-                    child.label(RichText::new("🎧").size(32.0));
+                    child.label(RichText::new("🎧\u{FE0E}").size(32.0));
                     child.label(widgets::dim("Sólo audio"));
                 } else {
                     widgets::loading(&mut child);

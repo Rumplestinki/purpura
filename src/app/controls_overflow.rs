@@ -228,20 +228,20 @@ fn toggle_texts(c: Control, s: &OverflowState) -> (&'static str, &'static str, &
     match c {
         Control::Theater if s.theater_on => ("▭", "Salir del modo cine", "T", true),
         Control::Theater => ("▭", "Modo cine", "T", false),
-        Control::Chat if s.chat_shown && s.chat_fits => ("💬", "Ocultar chat", "H", true),
-        Control::Chat => ("💬", "Mostrar chat", "H", false),
-        Control::Listen if s.listening => ("🎧", "Volver al vídeo", "A", true),
-        Control::Listen => ("🎧", "Sólo audio", "A", false),
+        Control::Chat if s.chat_shown && s.chat_fits => ("💬\u{FE0E}", "Ocultar chat", "H", true),
+        Control::Chat => ("💬\u{FE0E}", "Mostrar chat", "H", false),
+        Control::Listen if s.listening => ("🎧\u{FE0E}", "Volver al vídeo", "A", true),
+        Control::Listen => ("🎧\u{FE0E}", "Sólo audio", "A", false),
         Control::Pip => ("⧉", "Ventana flotante", "P", false),
-        _ => ("🎬", "Guardar clip local", "C", false),
+        _ => ("🎬\u{FE0E}", "Guardar clip local", "C", false),
     }
 }
 
 fn skip_rows(ui: &mut egui::Ui) -> Option<OverflowPick> {
     let mut pick = None;
     for (icon, label, key, secs) in [
-        ("⏪", "Retroceder 10 s", "←", -10.0),
-        ("⏩", "Avanzar 10 s", "→", 10.0),
+        ("⏪\u{FE0E}", "Retroceder 10 s", "←", -10.0),
+        ("⏩\u{FE0E}", "Avanzar 10 s", "→", 10.0),
     ] {
         if menu_row(ui, icon, label, key, false).clicked() {
             pick = Some(OverflowPick::Skip(secs));
@@ -257,7 +257,11 @@ fn volume_row(ui: &mut egui::Ui, volume: f64) -> Option<OverflowPick> {
         .horizontal(|ui| {
             ui.set_height(ROW_H);
             ui.add_space(ICON_X - ui.spacing().item_spacing.x.min(ICON_X));
-            ui.label(RichText::new("🔊").size(14.0).color(style::TEXT_DIM));
+            ui.label(
+                RichText::new("🔊\u{FE0E}")
+                    .size(14.0)
+                    .color(style::TEXT_DIM),
+            );
             ui.label(RichText::new("Volumen").size(13.0).color(style::TEXT_DIM));
             let slider = widgets::mini_slider(ui, &mut vol, 0.0..=130.0, MENU_VOLUME_W);
             ui.label(widgets::faint(format!("{vol:.0} %")).size(12.0));
