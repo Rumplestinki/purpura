@@ -27,7 +27,7 @@ struct VideoOverlayController {
     win: Option<OverlayWindow>,
     last_tile_id: u64,
     last_props: Option<Arc<Mutex<Props>>>,
-    last_live_cfg: Option<(bool, u32)>,
+    last_live_cfg: Option<(bool, Option<u32>)>,
     last_rect: Option<PixelRect>,
     last_ppp_milli: i32,
     last_state: Option<OverlayViewState>,
@@ -97,7 +97,11 @@ fn timeline_to_state(tl: Timeline) -> TimelineState {
     }
 }
 
-fn make_sampler(props: Arc<Mutex<Props>>, live: bool, rewind_minutes: u32) -> TimelineSampler {
+fn make_sampler(
+    props: Arc<Mutex<Props>>,
+    live: bool,
+    rewind_minutes: Option<u32>,
+) -> TimelineSampler {
     Box::new(move || {
         let p = props.lock().ok()?.clone();
         Some(timeline_to_state(controls::compute_timeline(
@@ -257,7 +261,7 @@ impl App {
             matches!(t.source, Some(Source::Vod { .. } | Source::Clip { .. })).then_some(t.speed);
         let listening = t.quality == modes::AUDIO_ONLY;
         let qlabel = seen_quality_label(&t.quality, &t.qualities);
-        let rewind_minutes = self.cfg.rewind_minutes;
+        let rewind_minutes = self.tile_rewind(focused);
 
         let chat_button = !self.fullscreen && self.focused_chat_login().is_some();
         let chat_shown = !self.cfg.chat_hidden;
@@ -275,7 +279,7 @@ impl App {
             .with(Control::Speed, speed.is_some())
             .with(Control::Clip, live)
             .with(Control::Volume, true)
-            .with(Control::Skip, true);
+            .with(Control::Skip, rewind_minutes.is_some());
         let logical_w = (ov_px.w as f32 / ppp).max(1.0);
         let set = ControlSet::for_width(logical_w, present, true, !self.quality_in_tile_header());
 
@@ -299,6 +303,7 @@ impl App {
             show_skip: set.bar.has(Control::Skip),
             show_volume: set.bar.has(Control::Volume),
             show_clip: set.bar.has(Control::Clip),
+            clip_enabled: rewind_minutes.is_some(),
             show_speed: set.bar.has(Control::Speed),
             show_pip: set.bar.has(Control::Pip),
             show_listen: set.bar.has(Control::Listen),
@@ -437,6 +442,7 @@ impl App {
             listening,
             speed,
             volume: props.volume,
+            clip_enabled: rewind_minutes.is_some(),
         };
         let more = more_open.then_some((set.overflow, overflow_state));
         self.draw_overlay_menus(ctx, focused, anchors, quality_open, more);
@@ -609,6 +615,7 @@ mod tests {
             listening: false,
             speed: None,
             volume: 100.0,
+            clip_enabled: true,
         }
     }
 

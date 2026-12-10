@@ -13,6 +13,7 @@ use super::reply::{
 };
 use super::{App, BadgeMap, ChatTab, UserCard, layout, style, widgets};
 use crate::chat::{ChatLine, LineKind, Token};
+use crate::config::REWIND_OFF_HINT;
 use crate::images::{ImageCache, ImgKind};
 
 /// Alto base reservado para la fila de entrada (campo de texto + espaciado).
@@ -261,13 +262,14 @@ impl App {
 
     fn draw_moments_tab(&mut self, ui: &mut egui::Ui, chat: &mut ChannelChat) {
         chat.unread_moments = 0;
-        ui.label(
-            widgets::dim(format!(
-                "Picos de actividad del chat. Puedes volver a ellos mientras sigan en el búfer de retroceso ({} min).",
-                self.cfg.rewind_minutes
-            ))
-            .size(12.0),
-        );
+        let rewind = self.cfg.rewind_window();
+        let intro = match rewind {
+            Some(minutes) => format!(
+                "Picos de actividad del chat. Puedes volver a ellos mientras sigan en el búfer de retroceso ({minutes} min)."
+            ),
+            None => "Picos de actividad del chat. Para volver a ellos o guardarlos, activa el retroceso en Ajustes.".into(),
+        };
+        ui.label(widgets::dim(intro).size(12.0));
         if !self.cfg.moments_enabled {
             ui.label(RichText::new("La detección está desactivada en Ajustes.").color(style::WARN));
         }
@@ -324,25 +326,32 @@ impl App {
                                 });
                             }
                             let target = m.player_pos.map(|p| p - 8.0);
-                            let available = match (tile_idx, target, cache) {
-                                (Some(_), Some(t), Some((s, e))) => t >= s && t <= e,
-                                _ => false,
-                            };
+                            let available = rewind.is_some()
+                                && match (tile_idx, target, cache) {
+                                    (Some(_), Some(t), Some((s, e))) => t >= s && t <= e,
+                                    _ => false,
+                                };
                             ui.horizontal(|ui| {
-                                let ver = ui.add_enabled(available, egui::Button::new("▶ Ver"));
+                                let mut ver = ui.add_enabled(available, egui::Button::new("▶ Ver"));
+                                if rewind.is_none() {
+                                    ver = ver.on_disabled_hover_text(REWIND_OFF_HINT);
+                                }
                                 if ver.clicked()
                                     && let (Some(i), Some(t)) = (tile_idx, target)
                                 {
                                     seek = Some((i, t));
                                 }
-                                let c =
+                                let mut c =
                                     ui.add_enabled(available, egui::Button::new("🎬 Guardar clip"));
+                                if rewind.is_none() {
+                                    c = c.on_disabled_hover_text(REWIND_OFF_HINT);
+                                }
                                 if c.clicked()
                                     && let (Some(i), Some(t)) = (tile_idx, target)
                                 {
                                     clip = Some((i, t + 8.0));
                                 }
-                                if !available {
+                                if !available && rewind.is_some() {
                                     ui.label(widgets::dim("fuera del búfer").size(11.0));
                                 }
                             });

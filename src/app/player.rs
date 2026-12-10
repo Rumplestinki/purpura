@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::player_swap::{MpvRoute, QualityChangeArgs, TileSwapSnapshot};
 use super::tile::{
     MAX_TILES, Meta, PlayerEv, Props, Source, Tile, TileStatus, apply_prop, parse_channel,
-    tile_uses_disk_cache,
+    rewind_for, tile_uses_disk_cache,
 };
 use super::{App, Event, Page};
 use crate::helix;
@@ -21,8 +21,16 @@ const PRIMARY_TILE_IDX: usize = 0;
 const SINGLE_TILE_COUNT: usize = 1;
 
 impl App {
+    /// Retroceso que vale ahora en el recuadro `idx` (ver [`rewind_for`]).
+    pub(super) fn tile_rewind(&self, idx: usize) -> Option<u32> {
+        rewind_for(
+            &self.cfg,
+            self.tiles.get(idx).and_then(|t| t.source.as_ref()),
+        )
+    }
+
     pub(super) fn tile_wants_disk_cache(&self, idx: usize) -> bool {
-        tile_uses_disk_cache(idx, self.focused, self.tiles.len())
+        self.tile_rewind(idx).is_some() && tile_uses_disk_cache(idx, self.focused, self.tiles.len())
     }
 
     pub(super) fn stream_opts(&self) -> StreamOpts {
@@ -32,14 +40,7 @@ impl App {
         }
     }
 
-    fn build_mpv_options(
-        &self,
-        host: RawHwnd,
-        volume: f64,
-        muted: bool,
-        slot: usize,
-        disk_cache: bool,
-    ) -> Result<MpvOptions, String> {
+    fn build_mpv_options(&self, cfg: &MpvSpawnCfg) -> Result<MpvOptions, String> {
         let exe = self
             .tools
             .mpv
@@ -54,16 +55,16 @@ impl App {
             && crate::mpv::use_no_media_controls(self.tools.mpv_media_controls);
         Ok(MpvOptions {
             exe,
-            wid: Some(host),
-            volume,
-            muted,
+            wid: Some(cfg.host),
+            volume: cfg.volume,
+            muted: cfg.muted,
             hwdec: self.cfg.hwdec,
-            rewind_minutes: self.cfg.rewind_minutes,
-            disk_cache,
+            rewind_minutes: cfg.rewind_minutes,
+            disk_cache: cfg.disk_cache,
             input_conf,
             // El registro de mpv es muy detallado: sólo se activa para diagnosticar problemas.
             log_file: std::env::var_os("PURPURA_MPV_LOG")
-                .map(|_| crate::paths::logs_dir().join(format!("mpv-{slot}.log"))),
+                .map(|_| crate::paths::logs_dir().join(format!("mpv-{}.log", cfg.slot))),
             // Con nuestra sesión de medios activa, la de mpv sobraría (saldrían dos).
             no_media_controls,
         })
@@ -75,8 +76,7 @@ impl App {
         props: Arc<Mutex<Props>>,
         route: Arc<Mutex<MpvRoute>>,
     ) -> Result<Mpv, String> {
-        let opts =
-            self.build_mpv_options(cfg.host, cfg.volume, cfg.muted, cfg.slot, cfg.disk_cache)?;
+        let opts = self.build_mpv_options(&cfg)?;
         if let Ok(mut p) = props.lock() {
             p.vid_on = cfg.video_enabled;
         }
@@ -110,6 +110,9 @@ impl App {
         }
         let parent = self.main_hwnd.ok_or("La ventana aún no está lista.")?;
         let host = win::create_video_host(parent).map_err(|e| format!("{e:#}"))?;
+        // Todavía sin fuente: lo que toque a un vídeo o clip se aplica antes de cargarlo.
+        let rewind_minutes = rewind_for(&self.cfg, None);
+        let disk_cache = disk_cache && rewind_minutes.is_some();
         let id = self.next_tile_id;
         self.next_tile_id += 1;
         let slot = self.free_log_slot();
@@ -128,6 +131,7 @@ impl App {
             muted,
             slot,
             disk_cache,
+            rewind_minutes,
             video_enabled,
         };
         let mpv = match self.spawn_mpv(id, 0, mpv_cfg, props.clone()) {
@@ -432,7 +436,7 @@ impl App {
             }
             return;
         };
-        if !self.ensure_tile_mpv(idx) {
+        if !self.ensure_tile_mpv(idx, &source) {
             return;
         }
         let (tile_id, epoch) =
@@ -454,7 +458,8 @@ impl App {
         );
     }
 
-    fn ensure_tile_mpv(&mut self, idx: usize) -> bool {
+    /// Relanza el mpv del recuadro si ya no corre, con la caché que pide `source`.
+    fn ensure_tile_mpv(&mut self, idx: usize, source: &Source) -> bool {
         let respawn = self.tiles[idx].mpv.as_mut().is_none_or(|m| !m.is_running());
         if !respawn {
             return true;
@@ -469,7 +474,9 @@ impl App {
             p.mute
         };
         let (host, id, props, volume, slot) = (t.host, t.id, t.props.clone(), p.volume, t.log_slot);
-        let disk_cache = self.tile_wants_disk_cache(idx);
+        let rewind_minutes = rewind_for(&self.cfg, Some(source));
+        let disk_cache =
+            rewind_minutes.is_some() && tile_uses_disk_cache(idx, self.focused, self.tiles.len());
         let video_enabled = self
             .power
             .tile_should_enable_video(self.cfg.audio_only_when_minimized, id);
@@ -479,6 +486,7 @@ impl App {
             muted,
             slot,
             disk_cache,
+            rewind_minutes,
             video_enabled,
         };
         match self.spawn_mpv(id, next_gen, mpv_cfg, props) {
@@ -501,6 +509,8 @@ impl App {
         quality: String,
         keep_probe: bool,
     ) -> (u64, u64) {
+        // La fuente va primero: de ella depende la caché que toca.
+        self.tiles[idx].source = Some(source);
         let want_disk_cache = self.tile_wants_disk_cache(idx);
         let tile = &mut self.tiles[idx];
         tile.epoch += 1;
@@ -517,10 +527,12 @@ impl App {
         if let Ok(mut p) = tile.props.lock() {
             p.time_pos = None;
             p.cache = None;
+            p.forward_bytes = 0;
             p.duration = None;
             p.video = None;
         }
-        tile.source = Some(source);
+        // La pausa de mpv sigue tras cargar otro flujo: el nuevo lleva en pausa desde ahora.
+        tile.paused_since = tile.paused_since.map(|_| Instant::now());
         tile.status = TileStatus::Starting;
         if tile.speed != 1.0 {
             tile.speed = 1.0;
@@ -820,18 +832,27 @@ impl App {
     /// difiere del de su papel (`tile_wants_disk_cache`), sin recargar nunca el directo.
     pub(super) fn sync_tile_disk_cache(&mut self, idx: usize) {
         let want = self.tile_wants_disk_cache(idx);
-        let Some(t) = self.tiles.get_mut(idx) else {
+        let Some(t) = self.tiles.get(idx) else {
             return;
         };
         if t.disk_cache == want || t.disk_cache_pending.is_some_and(|(e, _)| e == t.epoch) {
             return;
         }
+        self.send_tile_cache(idx);
+    }
+
+    /// Manda por IPC al mpv del recuadro `idx` la caché que le toca ahora.
+    fn send_tile_cache(&mut self, idx: usize) {
+        let want = self.tile_wants_disk_cache(idx);
+        let cache = crate::mpv::cache_config_for_role(want, self.tile_rewind(idx));
+        let Some(t) = self.tiles.get_mut(idx) else {
+            return;
+        };
         let Some(handle) = t.mpv().map(|m| m.handle()) else {
             return;
         };
         let (tile_id, epoch) = (t.id, t.epoch);
         t.disk_cache_pending = Some((epoch, want));
-        let cache = crate::mpv::cache_config_for_role(want, self.cfg.rewind_minutes);
         let b = self.bridge.clone();
         self.bridge.spawn(async move {
             let result = handle
@@ -847,6 +868,23 @@ impl App {
                 },
             });
         });
+    }
+
+    /// El retroceso del directo se encendió o apagó con directos abiertos: la caché nueva vale
+    /// al momento, también en los reproductores de un cambio de calidad en curso.
+    pub(super) fn apply_rewind_setting(&mut self) {
+        for idx in 0..self.tiles.len() {
+            self.send_tile_cache(idx);
+            let (tile_id, want) = (self.tiles[idx].id, self.tile_wants_disk_cache(idx));
+            let rewind = self.tile_rewind(idx);
+            if let Some(swap) = self.swaps.active_for_tile_mut(tile_id) {
+                swap.disk_cache = want;
+                if let Some(m) = &swap.mpv {
+                    let cache = crate::mpv::cache_config_for_role(want, rewind);
+                    m.apply_cache_config(&cache, &crate::paths::video_cache_dir());
+                }
+            }
+        }
     }
 
     /// Pasa `idx` al primer puesto (el grande con «poner en principal») y le da el foco.
@@ -871,6 +909,8 @@ pub(super) struct MpvSpawnCfg {
     pub muted: bool,
     pub slot: usize,
     pub disk_cache: bool,
+    /// Retroceso que vale para lo que va a reproducir (`None` = apagado).
+    pub rewind_minutes: Option<u32>,
     pub video_enabled: bool,
 }
 
@@ -1031,6 +1071,7 @@ mod tests {
         use crate::app::tile::tests::new_for_test as test_live_tile;
 
         let mut app = test_app();
+        app.cfg.rewind_enabled = true;
         let mut t0 = test_live_tile(1, "ibai");
         t0.quality = "best".into();
         t0.disk_cache = true;
