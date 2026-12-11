@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use super::ad_notice::TileAd;
 use crate::config::Config;
 use crate::mpv::{Mpv, MpvEvent};
 use crate::streamlink::{self, ProbeError};
@@ -164,6 +165,8 @@ pub struct Tile {
     pub qualities: Vec<String>,
     pub quality: String,
     pub(super) server: Option<tokio::process::Child>,
+    /// Pausas publicitarias de ese Streamlink.
+    pub(super) ad: TileAd,
     pub(super) last_rect: Option<PixelRect>,
     pub(super) hidden: bool,
     pub(super) placed: bool,
@@ -216,6 +219,7 @@ impl Tile {
             speed: 1.0,
             quality: "best".into(),
             server: None,
+            ad: TileAd::default(),
             last_rect: None,
             hidden: true,
             placed: false,
@@ -411,6 +415,7 @@ pub(super) mod tests {
             qualities: vec!["1080p60".into(), "720p60".into(), "audio_only".into()],
             quality: "best".into(),
             server: None,
+            ad: Default::default(),
             last_rect: None,
             hidden: false,
             placed: false,

@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, RichText, Sense};
 
+use super::ad_notice::paint_centered;
 use super::tile::TileStatus;
 use super::{App, Page, style};
 use crate::config::{MINI_MAX_W, MINI_MIN_W};
@@ -114,6 +115,7 @@ impl App {
         let audio_only =
             mini_is_audio_only(&self.tiles[idx].status, Self::shows_video(&self.tiles[idx]));
         ui.painter().rect_filled(rect, 4, egui::Color32::BLACK);
+        let ad = self.tiles[idx].ad_notice();
         if audio_only {
             let center = rect.center();
             ui.painter().text(
@@ -130,14 +132,14 @@ impl App {
                 egui::FontId::proportional(14.0),
                 style::TEXT_DIM,
             );
+            if let Some(ad) = &ad {
+                let top = egui::pos2(rect.left(), center.y + 30.0);
+                let below = egui::Rect::from_min_max(top, rect.max);
+                paint_centered(ui.painter(), below, ad, 11.0, style::TEXT_DIM);
+            }
         } else {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "…",
-                egui::FontId::proportional(14.0),
-                style::TEXT_DIM,
-            );
+            let text = ad.as_deref().unwrap_or("…");
+            paint_centered(ui.painter(), rect, text, 14.0, style::TEXT_DIM);
         }
         self.mini_rect = Some(rect);
         if resp.clicked() || drag.double_clicked() {

@@ -16,6 +16,7 @@ use super::player::{MpvSpawnCfg, StreamTaskTarget};
 use super::swap_queue::{MAX_CONCURRENT_SWAPS, QueueDecision, SwapRequest, SwapScheduler};
 use super::tile::{MAX_TILES, Meta, PlayerEv, Props, Source, TileStatus, rewind_for};
 use super::{App, Event};
+use crate::ad_break::AdWatch;
 use crate::mpv::{Mpv, MpvEvent};
 use crate::streamlink::{self, DirectCacheKey, ProbeError};
 use crate::win::{self, PixelRect, RawHwnd};
@@ -110,6 +111,8 @@ pub(super) struct PendingSwap {
     pub props: Arc<Mutex<Props>>,
     pub route: Option<Arc<Mutex<MpvRoute>>>,
     pub server: Option<tokio::process::Child>,
+    /// Pausas publicitarias de ese Streamlink; pasan al recuadro al conmutar.
+    pub ads: AdWatch,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
     pub probe_result: Option<streamlink::Probe>,
     pub cut: (i32, i32, Vec<PixelRect>),
@@ -142,6 +145,7 @@ impl PendingSwap {
             props: Arc::new(Mutex::new(Props::default())),
             route: None,
             server: None,
+            ads: AdWatch::default(),
             tasks: Vec::new(),
             probe_result: None,
             cut: (0, 0, Vec::new()),
@@ -722,6 +726,7 @@ impl App {
                     m.load(&server.url, &[]);
                 }
                 swap.server = Some(server.child);
+                swap.ads = server.ads;
                 swap.on_stream_loaded();
             }
             Err(e) => {
@@ -958,6 +963,7 @@ impl App {
         if let Some(mut s) = std::mem::replace(&mut t.server, new_server) {
             let _ = s.start_kill();
         }
+        t.ad.watch = std::mem::take(&mut swap.ads);
         drop(old_mpv);
         if bound_overlay.is_some() {
             self.rebind_overlay_host(old_host, new_host);

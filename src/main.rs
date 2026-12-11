@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Purpura: cliente de escritorio ligero (no oficial) para ver directos de Twitch.
 
+mod ad_break;
 mod alerts;
 mod app;
 mod auth;
