@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText, Sense};
 
+use super::ad_notice::paint_centered;
 use super::mosaic::TileAction;
 use super::stream_info_bar::INFO_MARGIN;
 use super::tile::{Tile, TileStatus};
@@ -221,14 +222,8 @@ impl App {
                     let ppp = ui.ctx().pixels_per_point();
                     self.place(focused, area, ppp);
                 } else {
-                    let status = status_text(t);
-                    ui.painter().text(
-                        area.center(),
-                        egui::Align2::CENTER_CENTER,
-                        status,
-                        egui::FontId::proportional(14.0),
-                        style::TEXT_DIM,
-                    );
+                    let status = t.ad_notice().unwrap_or_else(|| status_text(t));
+                    paint_centered(ui.painter(), area, &status, 14.0, style::TEXT_DIM);
                 }
             }
         });
@@ -255,12 +250,18 @@ impl App {
         match &t.status {
             TileStatus::Starting | TileStatus::Idle => {
                 widgets::loading(&mut child);
-                child.label(widgets::dim(format!("Conectando con {}…", t.label())));
+                let text = t
+                    .ad_notice()
+                    .unwrap_or_else(|| format!("Conectando con {}…", t.label()));
+                child.label(widgets::dim(text));
             }
             TileStatus::Playing => {
                 if t.props().video.is_none() || !t.props().vid_on {
                     child.label(RichText::new("🎧").size(32.0));
                     child.label(widgets::dim("Sólo audio"));
+                    if let Some(ad) = t.ad_notice() {
+                        child.label(widgets::dim(ad));
+                    }
                 } else {
                     widgets::loading(&mut child);
                 }

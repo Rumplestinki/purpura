@@ -13,6 +13,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::ad_break::{self, AdWatch};
+
 /// Evita que se abra una consola al lanzar procesos.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Tiempo máximo de espera a que Streamlink devuelva el JSON de calidades o URL.
@@ -683,6 +685,8 @@ pub async fn stream_url(
 pub struct LiveServer {
     pub child: Child,
     pub url: String,
+    /// Pausas publicitarias que va registrando mientras vive.
+    pub ads: AdWatch,
 }
 
 /// Lanza Streamlink como servidor HTTP local (baja latencia y filtrado de anuncios incluidos).
@@ -704,13 +708,14 @@ pub async fn start_live_server(
     let stderr = child.stderr.take().context("sin stderr de streamlink")?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let listening = Arc::new(AtomicBool::new(true));
+    let ads = AdWatch::default();
     // Se siguen leyendo ambas salidas durante toda la vida del proceso; si no, el búfer de la
     // tubería se llenaría y streamlink se bloquearía.
     for reader in [
         Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Send + Unpin>,
         Box::new(stderr),
     ] {
-        spawn_output_drain(reader, tx.clone(), Arc::clone(&listening));
+        spawn_output_drain(reader, tx.clone(), Arc::clone(&listening), Arc::clone(&ads));
     }
     drop(tx);
 
@@ -722,6 +727,7 @@ pub async fn start_live_server(
     Ok(LiveServer {
         child,
         url: found??,
+        ads,
     })
 }
 
@@ -729,6 +735,7 @@ fn spawn_output_drain(
     reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     tx: tokio::sync::mpsc::UnboundedSender<String>,
     listening: Arc<AtomicBool>,
+    ads: AdWatch,
 ) {
     tokio::spawn(async move {
         let mut tx = Some(tx);
@@ -736,6 +743,12 @@ fn spawn_output_drain(
         while let Ok(Some(line)) = lines.next_line().await {
             if line.contains("[error]") || line.contains("error:") {
                 log::warn!("streamlink: {line}");
+            }
+            if let Some(ad) = ad_break::parse_line(&line) {
+                log::info!("streamlink: {line}");
+                if let Ok(mut state) = ads.lock() {
+                    state.apply(ad, Instant::now());
+                }
             }
             if !listening.load(Ordering::Relaxed) {
                 tx = None;
@@ -746,6 +759,10 @@ fn spawn_output_drain(
             {
                 tx = None;
             }
+        }
+        // Sin Streamlink ya no hay pausa que valga.
+        if let Ok(mut state) = ads.lock() {
+            *state = Default::default();
         }
     });
 }
@@ -1249,7 +1266,12 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(TEST_PIPE_CAPACITY);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let listening = Arc::new(AtomicBool::new(true));
-        spawn_output_drain(Box::new(reader), tx, Arc::clone(&listening));
+        spawn_output_drain(
+            Box::new(reader),
+            tx,
+            Arc::clone(&listening),
+            AdWatch::default(),
+        );
 
         writer
             .write_all(b"[cli][info] http://127.0.0.1:50000/\n")
@@ -1269,6 +1291,60 @@ mod tests {
             .await
             .expect("la escritura no debe bloquearse")
             .expect("debe drenarse sin error");
+    }
+
+    /// Los anuncios llegan cuando ya nadie espera la URL (también el pre-roll, porque
+    /// Streamlink abre el directo al conectarse mpv).
+    #[tokio::test]
+    async fn output_drain_follows_ad_breaks_after_the_url_until_the_process_ends() {
+        use tokio::io::AsyncWriteExt;
+
+        /// Límite de espera holgado para que la tarea procese lo escrito.
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+        async fn wait_for(ads: &AdWatch, paused: bool) {
+            tokio::time::timeout(WAIT_TIMEOUT, async {
+                while ads.lock().unwrap().countdown(Instant::now()).is_some() != paused {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("la pausa debía quedar en {paused}"));
+        }
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        drop(rx);
+        let ads = AdWatch::default();
+        spawn_output_drain(
+            Box::new(reader),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&ads),
+        );
+
+        writer
+            .write_all(
+                b"[plugins.twitch][info] Detected advertisement break of 30 seconds\n\
+                  [stream.hls][info] Filtering out segments and pausing stream output\n",
+            )
+            .await
+            .expect("escribir la pausa");
+        wait_for(&ads, true).await;
+
+        writer
+            .write_all(b"[stream.hls][info] Resuming stream output\n")
+            .await
+            .expect("escribir la reanudación");
+        wait_for(&ads, false).await;
+
+        writer
+            .write_all(b"[plugins.twitch][info] Waiting for pre-roll ads to finish, be patient\n")
+            .await
+            .expect("escribir el pre-roll");
+        wait_for(&ads, true).await;
+        drop(writer);
+        wait_for(&ads, false).await;
     }
 
     #[test]

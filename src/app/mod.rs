@@ -1,6 +1,7 @@
 //! Interfaz principal (egui). El estado vive aquí; las vistas están en los submódulos.
 
 mod about;
+mod ad_notice;
 mod background;
 mod browse;
 mod categories;

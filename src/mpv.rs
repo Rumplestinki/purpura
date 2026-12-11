@@ -410,6 +410,18 @@ impl MpvHandle {
     pub fn show_text(&self, text: &str) {
         self.command(json!(["show-text", text, 1800]));
     }
+
+    /// Pone en el OSD el overlay `id`: `(texto ASS, ancho y alto de su lienzo)`; `None` lo quita.
+    pub fn osd_overlay(&self, id: u32, ass: Option<(&str, u32, u32)>) {
+        let (format, data, res_x, res_y) = match ass {
+            Some((data, res_x, res_y)) => ("ass-events", data, res_x, res_y),
+            None => ("none", "", 0, 720),
+        };
+        self.command(json!({
+            "name": "osd-overlay", "id": id, "format": format, "data": data,
+            "res_x": res_x, "res_y": res_y,
+        }));
+    }
 }
 
 impl Drop for Mpv {

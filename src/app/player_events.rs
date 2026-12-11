@@ -87,6 +87,7 @@ impl App {
                     m.load(&server.url, &[]);
                 }
                 tile.server = Some(server.child);
+                tile.ad.watch = server.ads;
             }
             Err(e) => {
                 tile.status =
@@ -293,6 +294,7 @@ impl App {
         for i in due {
             self.save_vod_position(i);
         }
+        self.ad_notice_tick();
     }
 
     pub(super) fn save_vod_position(&mut self, idx: usize) {
