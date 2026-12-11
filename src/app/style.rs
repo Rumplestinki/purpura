@@ -227,6 +227,7 @@ pub fn bold_font(size: f32) -> FontId {
 
 pub fn apply(ctx: &egui::Context, cfg: &Config) {
     ctx.set_fonts(fonts());
+    ctx.add_glyph_rasterizer(crate::emoji::rasterizer());
     apply_theme(ctx, cfg);
     ctx.global_style_mut(|s| {
         s.text_styles = [
@@ -447,6 +448,7 @@ pub fn name_color(login: &str) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::epaint::text::{Fonts, TextOptions};
 
     #[test]
     fn readable_lifts_dark_user_colors_and_keeps_bright_ones() {
@@ -470,6 +472,72 @@ mod tests {
     #[test]
     fn missing_font_is_none() {
         assert!(mapped_font("no-existe-purpura.ttf").is_none());
+    }
+
+    /// Lo que se pinta de `text`: ancho y, por glifo visible, posición y píxeles del atlas.
+    fn drawn(fonts: &mut Fonts, text: &str, size: f32, ppp: f32) -> (f32, Vec<DrawnGlyph>) {
+        let galley = fonts.with_pixels_per_point(ppp).layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(size),
+            Color32::WHITE,
+        );
+        let atlas = fonts.image();
+        let glyphs = galley.rows[0]
+            .glyphs
+            .iter()
+            .filter(|g| g.uv_rect.max != g.uv_rect.min)
+            .map(|g| {
+                let (min, max) = (g.uv_rect.min, g.uv_rect.max);
+                let pixels = (min[1]..max[1])
+                    .flat_map(|y| (min[0]..max[0]).map(move |x| (x, y)))
+                    .map(|(x, y)| atlas[(usize::from(x), usize::from(y))])
+                    .collect();
+                (
+                    g.pos.x,
+                    g.uv_rect.offset,
+                    g.uv_rect.size,
+                    g.is_color,
+                    pixels,
+                )
+            })
+            .collect();
+        (galley.size().x, glyphs)
+    }
+
+    type DrawnGlyph = (f32, egui::Vec2, egui::Vec2, bool, Vec<Color32>);
+
+    fn app_fonts() -> Fonts {
+        Fonts::new(TextOptions::default(), fonts())
+    }
+
+    /// Los iconos de la interfaz que son emoji, tal como los escribe el código.
+    const ICONS: [&str; 29] = [
+        "🔊", "🔇", "🎧", "🎬", "💬", "🔔", "🔕", "⏪", "⏩", "🔍", "🔒", "👤", "👥", "🌙", "🌐",
+        "🔥", "💎", "👑", "🎁", "⚡", "📣", "👋", "💜", "🧹", "⛔", "📋", "🚫", "🔗", "📺",
+    ];
+
+    #[test]
+    fn icons_with_text_selector_look_as_before_color_emoji() {
+        let mut before = app_fonts();
+        let mut after = app_fonts().with_glyph_rasterizer(crate::emoji::rasterizer());
+        for icon in ICONS {
+            let text = format!("{icon}\u{FE0E} 12");
+            for (size, ppp) in [(14.0, 1.0), (14.0, 1.5), (32.0, 1.25)] {
+                let old = drawn(&mut before, &format!("{icon} 12"), size, ppp);
+                let new = drawn(&mut after, &text, size, ppp);
+                let colored = drawn(&mut after, icon, size, ppp);
+                assert!(
+                    colored.1[0].3,
+                    "sin selector, {icon} sí saldría en color (si no, la prueba no vale)"
+                );
+                assert!(!new.1.iter().any(|g| g.3), "{icon} no debe salir en color");
+                assert_eq!(new.1.len(), 3, "{icon}: icono y dos cifras");
+                assert_eq!(
+                    old, new,
+                    "{icon} a {size} px (×{ppp}) debe verse como antes"
+                );
+            }
+        }
     }
 
     #[test]

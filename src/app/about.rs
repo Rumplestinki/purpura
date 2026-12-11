@@ -183,9 +183,12 @@ fn about_main(ui: &mut egui::Ui, d: &ChannelAbout) {
     ui.horizontal_wrapped(|ui| {
         if let Some(n) = d.followers {
             ui.label(
-                RichText::new(format!("👥 {} seguidores", helix::compact_number(n)))
-                    .family(style::bold())
-                    .color(style::TEXT),
+                RichText::new(format!(
+                    "👥\u{FE0E} {} seguidores",
+                    helix::compact_number(n)
+                ))
+                .family(style::bold())
+                .color(style::TEXT),
             );
         }
         if let Some(kind) = channel_about::broadcaster_label(&d.user.broadcaster_type) {
@@ -195,7 +198,7 @@ fn about_main(ui: &mut egui::Ui, d: &ChannelAbout) {
             channel_about::since_label(&d.user.created_at),
             Some(channel_about::language_name(&d.info.broadcaster_language))
                 .filter(|l| !l.is_empty())
-                .map(|l| format!("🌐 {l}")),
+                .map(|l| format!("🌐\u{FE0E} {l}")),
             d.team.as_ref().map(|t| format!("Equipo: {t}")),
         ];
         for fact in facts.into_iter().flatten() {
@@ -276,9 +279,9 @@ fn about_schedule(
             } else if is_future(s, now) {
                 let set = reminders.iter().any(|r| r.matches(login, &s.start));
                 let text = if set {
-                    "🔔 Te avisaré"
+                    "🔔\u{FE0E} Te avisaré"
                 } else {
-                    "🔔 Avisarme"
+                    "🔔\u{FE0E} Avisarme"
                 };
                 let hint = if set {
                     "Pulsa para quitar el recordatorio"

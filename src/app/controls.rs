@@ -412,7 +412,14 @@ fn draw_volume_controls(ui: &mut egui::Ui, bar: &Bar, act: &mut Vec<Deferred>) {
     let (idx, p) = (bar.idx, &bar.props);
     let muted = p.mute || p.volume <= 0.0;
     if ui
-        .add(widgets::ghost_button(if muted { "🔇" } else { "🔊" }, 15.0))
+        .add(widgets::ghost_button(
+            if muted {
+                "🔇\u{FE0E}"
+            } else {
+                "🔊\u{FE0E}"
+            },
+            15.0,
+        ))
         .on_hover_text("Silenciar (M)")
         .clicked()
     {
@@ -477,7 +484,10 @@ fn left_group(ui: &mut egui::Ui, bar: &Bar, tl: Timeline, act: &mut Vec<Deferred
         }));
     }
     if bar.shows(Control::Skip) {
-        for (label, secs, hint) in [("⏪", -10.0, "-10 s (←)"), ("⏩", 10.0, "+10 s (→)")] {
+        for (label, secs, hint) in [
+            ("⏪\u{FE0E}", -10.0, "-10 s (←)"),
+            ("⏩\u{FE0E}", 10.0, "+10 s (→)"),
+        ] {
             if ui
                 .add(widgets::ghost_button(label, 14.0))
                 .on_hover_text(hint)
@@ -537,15 +547,15 @@ fn mode_toggle(ui: &mut egui::Ui, bar: &Bar, c: Control) -> bool {
         Control::Theater if bar.theater_on => ("▭", 16.0, true, "Salir del modo cine (T o Esc)"),
         Control::Theater => ("▭", 16.0, false, "Modo cine: sólo vídeo y chat (T)"),
         Control::Chat if !bar.chat_fits => (
-            "💬",
+            "💬\u{FE0E}",
             14.0,
             false,
             "La ventana es demasiado pequeña para el chat",
         ),
-        Control::Chat => ("💬", 14.0, bar.chat_shown, chat_tip(bar.chat_shown)),
-        _ if bar.listening => ("🎧", 14.0, true, "Volver al vídeo (A)"),
+        Control::Chat => ("💬\u{FE0E}", 14.0, bar.chat_shown, chat_tip(bar.chat_shown)),
+        _ if bar.listening => ("🎧\u{FE0E}", 14.0, true, "Volver al vídeo (A)"),
         _ => (
-            "🎧",
+            "🎧\u{FE0E}",
             14.0,
             false,
             "Sólo audio: escuchar con el chat, gasta menos datos y CPU (A)",
@@ -617,7 +627,7 @@ fn right_group(ui: &mut egui::Ui, bar: &Bar, menu: QualityMenu<'_>, act: &mut Ve
     group_separator(ui);
     if bar.shows(Control::Clip)
         && ui
-            .add_enabled(bar.rewind, widgets::ghost_button("🎬", 14.0))
+            .add_enabled(bar.rewind, widgets::ghost_button("🎬\u{FE0E}", 14.0))
             .on_hover_text("Guardar clip local (C)")
             .on_disabled_hover_text(REWIND_OFF_HINT)
             .clicked()

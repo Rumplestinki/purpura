@@ -83,7 +83,7 @@ fn search_button(ui: &egui::Ui, rect: egui::Rect, id: egui::Id) -> egui::Respons
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
-        "🔍",
+        "🔍\u{FE0E}",
         egui::FontId::proportional(14.0),
         style::TEXT,
     );

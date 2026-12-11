@@ -273,11 +273,11 @@ pub(super) fn draw_line_context_menu(
         *action = LineAction::Mention(line.display.clone());
         ui.close();
     }
-    if ui.button("📋 Copiar mensaje").clicked() {
+    if ui.button("📋\u{FE0E} Copiar mensaje").clicked() {
         *action = LineAction::CopyMessage(line.text.clone());
         ui.close();
     }
-    if ui.button("🚫 Ignorar a este usuario").clicked() {
+    if ui.button("🚫\u{FE0E} Ignorar a este usuario").clicked() {
         *action = LineAction::Ignore(line.login.clone());
         ui.close();
     }
@@ -293,7 +293,7 @@ pub(super) fn draw_line_context_menu(
         *action = LineAction::Timeout(line.login.clone(), line.user_id.clone(), 600);
         ui.close();
     }
-    if ui.button("⛔ Banear…").clicked() {
+    if ui.button("⛔\u{FE0E} Banear…").clicked() {
         *action = LineAction::Ban(line.login.clone(), line.user_id.clone());
         ui.close();
     }

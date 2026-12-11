@@ -503,8 +503,8 @@ fn share_label(copied: bool, labels: bool) -> &'static str {
     match (copied, labels) {
         (true, true) => "✓ Copiado",
         (true, false) => "✓",
-        (false, true) => "🔗 Compartir",
-        (false, false) => "🔗",
+        (false, true) => "🔗\u{FE0E} Compartir",
+        (false, false) => "🔗\u{FE0E}",
     }
 }
 
@@ -523,7 +523,7 @@ fn live_stats(ui: &mut egui::Ui, d: &InfoData, fit: InfoFit) {
     }
     if let Some(v) = d.viewers {
         ui.label(
-            RichText::new(format!("👤 {}", crate::helix::compact_number(v)))
+            RichText::new(format!("👤\u{FE0E} {}", crate::helix::compact_number(v)))
                 .family(style::bold())
                 .size(LIVE_STATS_FONT)
                 .color(style::LIVE),
@@ -576,15 +576,15 @@ fn more_items(d: &InfoData) -> Vec<(&'static str, &'static str, bool, InfoAction
         items.push(("⊞", "Añadir al mosaico", false, InfoAction::Mosaic));
     }
     items.push((
-        "📺",
+        "📺\u{FE0E}",
         "Ver canal, vídeos y clips",
         false,
         InfoAction::Channel,
     ));
     let mute = if d.muted {
-        ("🔔", "Activar avisos del canal", true)
+        ("🔔\u{FE0E}", "Activar avisos del canal", true)
     } else {
-        ("🔕", "Silenciar avisos del canal", false)
+        ("🔕\u{FE0E}", "Silenciar avisos del canal", false)
     };
     items.push((mute.0, mute.1, mute.2, InfoAction::Mute));
     items
@@ -852,9 +852,9 @@ mod tests {
 
     #[test]
     fn share_button_confirms_the_copy_and_info_fit_counts_the_bigger_stats() {
-        assert_eq!(share_label(false, true), "🔗 Compartir");
+        assert_eq!(share_label(false, true), "🔗\u{FE0E} Compartir");
         assert_eq!(share_label(true, true), "✓ Copiado");
-        assert_eq!(share_label(false, false), "🔗");
+        assert_eq!(share_label(false, false), "🔗\u{FE0E}");
         assert_eq!(share_label(true, false), "✓");
         // La fila de datos es más ancha a 15 px: los umbrales suben con ella.
         assert!(!InfoFit::for_width(900.0).labels);
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_strip_is_drawn_inside_it() {
-        let viewers = format!("👤 {}", helix::compact_number(56_500));
+        let viewers = format!("👤\u{FE0E} {}", helix::compact_number(56_500));
         let always = [
             "caseoh_",
             "LOSING MY MIND",
@@ -1035,7 +1035,7 @@ mod tests {
             "English",
             "EN DIRECTO",
         ];
-        let wide = ["ℹ Acerca de", "♥ Siguiendo", "🔗 Compartir"];
+        let wide = ["ℹ Acerca de", "♥ Siguiendo", "🔗\u{FE0E} Compartir"];
         for (width, labels) in [(1178.0, &wide[..]), (950.0, &wide[..]), (640.0, &[][..])] {
             let mut app = app_with_full_strip();
             let (inner, texts) = strip_texts(&mut app, width);

@@ -40,7 +40,7 @@ fn draw_chat_tabs(ui: &mut egui::Ui, tabs: &mut widgets::TabGroup, chat: &mut Ch
         chat.tab = ChatTab::Chat;
     }
     let moments_label = if chat.unread_moments > 0 {
-        format!("🔥 Momentos ({})", chat.unread_moments)
+        format!("🔥\u{FE0E} Momentos ({})", chat.unread_moments)
     } else {
         format!("Momentos ({})", chat.moments.len())
     };
@@ -122,7 +122,7 @@ impl App {
             self.clear_all_chat_pauses();
             widgets::empty_state(
                 ui,
-                "💬",
+                "💬\u{FE0E}",
                 "Sin chat",
                 "El chat sólo está disponible en directos.",
             );
@@ -287,7 +287,7 @@ impl App {
             .show(ui, |ui| {
                 if chat.moments.is_empty() {
                     ui.label(widgets::dim(
-                        "Aún no hay momentos. Aparecerán cuando el chat explote. 🔥",
+                        "Aún no hay momentos. Aparecerán cuando el chat explote. 🔥\u{FE0E}",
                     ));
                 }
                 for m in chat.moments.iter().rev() {
@@ -300,8 +300,11 @@ impl App {
                             let ago = (chrono::Local::now() - m.at).num_seconds().max(0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("🔥 {}", m.at.format("%H:%M:%S")))
-                                        .family(style::bold()),
+                                    RichText::new(format!(
+                                        "🔥\u{FE0E} {}",
+                                        m.at.format("%H:%M:%S")
+                                    ))
+                                    .family(style::bold()),
                                 );
                                 ui.label(widgets::dim(format!(
                                     "hace {}",
@@ -341,8 +344,10 @@ impl App {
                                 {
                                     seek = Some((i, t));
                                 }
-                                let mut c =
-                                    ui.add_enabled(available, egui::Button::new("🎬 Guardar clip"));
+                                let mut c = ui.add_enabled(
+                                    available,
+                                    egui::Button::new("🎬\u{FE0E} Guardar clip"),
+                                );
                                 if rewind.is_none() {
                                     c = c.on_disabled_hover_text(REWIND_OFF_HINT);
                                 }
@@ -489,7 +494,7 @@ fn draw_line_wrapped_content(
         draw_tokens(ui, &line.tokens, font, text_color, images);
         if let Some(bits) = line.bits {
             ui.label(
-                RichText::new(format!("💎 {bits}"))
+                RichText::new(format!("💎\u{FE0E} {bits}"))
                     .size(font - 1.0)
                     .color(style::accent()),
             );

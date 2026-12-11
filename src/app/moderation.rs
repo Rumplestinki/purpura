@@ -479,7 +479,7 @@ impl App {
                         }
                         ui.separator();
                         if ui
-                            .button(RichText::new("🧹 Limpiar todo el chat…").color(style::WARN))
+                            .button(RichText::new("🧹\u{FE0E} Limpiar todo el chat…").color(style::WARN))
                             .clicked()
                         {
                             ask = Some(PendingKind::Clear);
@@ -518,7 +518,7 @@ impl App {
                     PendingKind::Ban => (
                         format!("¿Banear a {} en #{channel}?", p.login),
                         false,
-                        "⛔ Banear",
+                        "⛔\u{FE0E} Banear",
                     ),
                     PendingKind::Warn => (
                         format!("Advertir a {} en #{channel}", p.login),
@@ -528,7 +528,7 @@ impl App {
                     PendingKind::Clear => (
                         format!("¿Borrar todos los mensajes de #{channel} para todos?"),
                         false,
-                        "🧹 Limpiar",
+                        "🧹\u{FE0E} Limpiar",
                     ),
                     PendingKind::Shield => (
                         format!("¿Activar el modo escudo en #{channel}?"),

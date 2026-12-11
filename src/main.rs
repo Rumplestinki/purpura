@@ -11,6 +11,7 @@ mod chat_history;
 mod chat_notice;
 mod config;
 mod desktop;
+mod emoji;
 mod emotes;
 mod helix;
 mod history;
