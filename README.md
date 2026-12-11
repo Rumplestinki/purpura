@@ -13,7 +13,8 @@ resuelve [Streamlink](https://streamlink.github.io) y los datos de la cuenta vie
 
 | | CPU (% de un núcleo) | Memoria privada |
 |---|---|---|
-| Purpura (interfaz + mpv + Streamlink) | 13–19 % (la interfaz, 3–8,5 % según los emotes animados del chat; <0,1 % en reposo) | ~410–430 MB |
+| Purpura en reposo (Inicio, sin directo) | 0,05 % (29 ms en 60 s) | ~86 MB |
+| Purpura (interfaz + mpv + Streamlink) | 12–14 % (la interfaz, 2,9–4,9 % según el chat y sus emotes animados) | ~423–426 MB |
 | Purpura minimizado (sólo audio) | ~5 % | ~390 MB |
 | 3 directos en mosaico (modo ligero) | ~30 % | ~780–860 MB |
 | 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~40 % (2,5 % de 16 núcleos) | ~1,3–1,4 GB |
@@ -142,8 +143,8 @@ quedó a medias (clic derecho para quitarlo).
 
 **Chat:**
 
-- Sin cabecera: los modos activos (lento, seguidores, únicos…) van como etiquetas junto a
-  las pestañas.
+- Los modos activos (lento, seguidores, únicos…) y «🛡 Mod» salen en la ayuda de la caja de
+  escribir, con su explicación al pasar el ratón.
 - Al estrechar la ventana, el chat **baja debajo del vídeo** en cuanto así el vídeo se ve
   más grande, y vuelve al lateral al ensancharla.
 - Densidad compacta, normal o cómoda; **ignorar usuarios** (desde su ficha o clic derecho);
