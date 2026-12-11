@@ -13,8 +13,7 @@ resuelve [Streamlink](https://streamlink.github.io) y los datos de la cuenta vie
 
 | | CPU (% de un núcleo) | Memoria privada |
 |---|---|---|
-| Purpura en reposo (Inicio, sin directo) | 0,05 % (29 ms en 60 s) | ~86 MB |
-| Purpura (interfaz + mpv + Streamlink) | 12–14 % (la interfaz, 2,9–4,9 % según el chat y sus emotes animados) | ~423–426 MB |
+| Purpura (interfaz + mpv + Streamlink) | 12–14 % (la interfaz, 2,9–4,9 % según el chat y sus emotes animados; <0,1 % en reposo) | ~423–426 MB |
 | Purpura minimizado (sólo audio) | ~5 % | ~390 MB |
 | 3 directos en mosaico (modo ligero) | ~30 % | ~780–860 MB |
 | 6 directos en mosaico (1 a 1080p60 y 5 a 480p) | ~40 % (2,5 % de 16 núcleos) | ~1,3–1,4 GB |
