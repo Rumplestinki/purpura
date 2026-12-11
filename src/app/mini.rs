@@ -119,7 +119,7 @@ impl App {
             ui.painter().text(
                 egui::pos2(center.x, center.y + 6.0),
                 egui::Align2::CENTER_BOTTOM,
-                "🎧",
+                "🎧\u{FE0E}",
                 egui::FontId::proportional(32.0),
                 style::TEXT,
             );

@@ -141,9 +141,9 @@ impl App {
             let hint = if self.chat_window {
                 "El chat está abierto en otra ventana."
             } else {
-                "El chat está oculto. Pulsa 💬 o la tecla H para mostrarlo."
+                "El chat está oculto. Pulsa 💬\u{FE0E} o la tecla H para mostrarlo."
             };
-            widgets::empty_state(&mut child, "🎧", "Escuchando", hint);
+            widgets::empty_state(&mut child, "🎧\u{FE0E}", "Escuchando", hint);
         } else {
             self.strip(ui, chat, style::panel(), egui::vec2(12.0, 6.0), |a, ui| {
                 a.draw_chat_contents(ui)
@@ -189,7 +189,7 @@ impl App {
                 if let Some(s) = &info {
                     ui.label(
                         RichText::new(format!(
-                            "{} · 👤 {}",
+                            "{} · 👤\u{FE0E} {}",
                             s.game_name,
                             helix::compact_number(s.viewer_count)
                         ))
@@ -202,14 +202,14 @@ impl App {
                 }
                 ui.label(
                     widgets::faint(
-                        "🎧 Modo escucha: sólo se descarga el audio (menos datos y CPU)",
+                        "🎧\u{FE0E} Modo escucha: sólo se descarga el audio (menos datos y CPU)",
                     )
                     .size(12.0),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(widgets::accent_button("🎬  Volver al vídeo"))
+                    .add(widgets::accent_button("🎬\u{FE0E}  Volver al vídeo"))
                     .on_hover_text("Tecla A")
                     .clicked()
                 {

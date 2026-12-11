@@ -20,17 +20,17 @@ fn notice_visual(notice: &ChatNotice) -> NoticeVisual {
         ChatNotice::Sub { .. }
         | ChatNotice::Resub { .. }
         | ChatNotice::GiftPaidUpgrade { .. }
-        | ChatNotice::PrimePaidUpgrade { .. } => "👑",
+        | ChatNotice::PrimePaidUpgrade { .. } => "👑\u{FE0E}",
         ChatNotice::SubGift { .. }
         | ChatNotice::SubMysteryGift { .. }
         | ChatNotice::PayForward { .. }
-        | ChatNotice::RewardGift { .. } => "🎁",
-        ChatNotice::Raid { .. } | ChatNotice::Unraid => "⚡",
-        ChatNotice::Announcement { .. } => "📣",
-        ChatNotice::WatchStreak { .. } => "🔥",
-        ChatNotice::BitsBadgeTier { .. } => "💎",
-        ChatNotice::NewChatter => "👋",
-        ChatNotice::CharityDonation { .. } => "💜",
+        | ChatNotice::RewardGift { .. } => "🎁\u{FE0E}",
+        ChatNotice::Raid { .. } | ChatNotice::Unraid => "⚡\u{FE0E}",
+        ChatNotice::Announcement { .. } => "📣\u{FE0E}",
+        ChatNotice::WatchStreak { .. } => "🔥\u{FE0E}",
+        ChatNotice::BitsBadgeTier { .. } => "💎\u{FE0E}",
+        ChatNotice::NewChatter => "👋\u{FE0E}",
+        ChatNotice::CharityDonation { .. } => "💜\u{FE0E}",
         ChatNotice::Unknown { .. } => "",
     };
     let accent = match notice {
@@ -132,7 +132,7 @@ fn draw_notice_header(
             widgets::tag(ui, channel, style::name_color(channel), style::panel_hi());
         }
         if !vis.icon.is_empty() {
-            let icon = if vis.icon == "👑" {
+            let icon = if vis.icon == "👑\u{FE0E}" {
                 RichText::new(vis.icon).size(font).color(vis.accent)
             } else {
                 RichText::new(vis.icon).size(font)
@@ -377,7 +377,7 @@ mod tests {
                 plan: SubPlan::Prime
             })
             .icon,
-            "👑"
+            "👑\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::Resub {
@@ -386,11 +386,11 @@ mod tests {
                 streak_months: None,
             })
             .icon,
-            "👑"
+            "👑\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::GiftPaidUpgrade { gifter: None }).icon,
-            "👑"
+            "👑\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::WatchStreak {
@@ -399,28 +399,28 @@ mod tests {
                 points: None,
             })
             .icon,
-            "🔥"
+            "🔥\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::BitsBadgeTier { threshold: 100 }).icon,
-            "💎"
+            "💎\u{FE0E}"
         );
-        assert_eq!(notice_visual(&ChatNotice::NewChatter).icon, "👋");
-        assert_eq!(notice_visual(&ChatNotice::Unraid).icon, "⚡");
+        assert_eq!(notice_visual(&ChatNotice::NewChatter).icon, "👋\u{FE0E}");
+        assert_eq!(notice_visual(&ChatNotice::Unraid).icon, "⚡\u{FE0E}");
         assert_eq!(
             notice_visual(&ChatNotice::CharityDonation {
                 amount: "5 USD".into(),
                 charity: "X".into(),
             })
             .icon,
-            "💜"
+            "💜\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::PrimePaidUpgrade {
                 plan: SubPlan::Tier1
             })
             .icon,
-            "👑"
+            "👑\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::SubGift {
@@ -429,7 +429,7 @@ mod tests {
                 anonymous: false,
             })
             .icon,
-            "🎁"
+            "🎁\u{FE0E}"
         );
         assert_eq!(
             notice_visual(&ChatNotice::SubMysteryGift {
@@ -438,13 +438,16 @@ mod tests {
                 anonymous: true,
             })
             .icon,
-            "🎁"
+            "🎁\u{FE0E}"
         );
-        assert_eq!(notice_visual(&ChatNotice::Raid { viewers: 500 }).icon, "⚡");
+        assert_eq!(
+            notice_visual(&ChatNotice::Raid { viewers: 500 }).icon,
+            "⚡\u{FE0E}"
+        );
         let ann_blue = notice_visual(&ChatNotice::Announcement {
             color: Some("BLUE".into()),
         });
-        assert_eq!(ann_blue.icon, "📣");
+        assert_eq!(ann_blue.icon, "📣\u{FE0E}");
         assert_eq!(ann_blue.accent, Color32::from_rgb(59, 130, 246));
         assert_eq!(
             notice_visual(&ChatNotice::Announcement {
@@ -475,7 +478,18 @@ mod tests {
         let cfg = crate::config::Config::default();
         style::apply(&ctx, &cfg);
 
-        let icons = ["👑", "🎁", "⚡", "📣", "🔥", "💎", "👋", "💜", "↩", "✕"];
+        let icons = [
+            "👑\u{FE0E}",
+            "🎁\u{FE0E}",
+            "⚡\u{FE0E}",
+            "📣\u{FE0E}",
+            "🔥\u{FE0E}",
+            "💎\u{FE0E}",
+            "👋\u{FE0E}",
+            "💜\u{FE0E}",
+            "↩",
+            "✕",
+        ];
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for icon in icons {
                 ui.label(RichText::new(icon).size(14.0));
@@ -519,8 +533,8 @@ mod tests {
 
         let texts = render_texts(&line);
         assert!(
-            texts.iter().any(|t| t == "👑"),
-            "debe pintar icono 👑: {texts:?}"
+            texts.iter().any(|t| t == "👑\u{FE0E}"),
+            "debe pintar icono 👑\u{FE0E}: {texts:?}"
         );
         assert!(
             texts.iter().any(|t| t == "Ana"),
@@ -598,7 +612,7 @@ mod tests {
 
         let texts = render_texts(&line);
         let expected = [
-            "🔥",
+            "🔥\u{FE0E}",
             "met4lix",
             "+450",
             "¡Racha de visualizaciones conseguida!",
@@ -633,7 +647,10 @@ mod tests {
         line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
 
         let texts = render_texts(&line);
-        assert!(texts.iter().any(|t| t == "📣"), "icono 📣: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "📣\u{FE0E}"),
+            "icono 📣\u{FE0E}: {texts:?}"
+        );
         assert!(
             texts.iter().any(|t| t == "Anuncio"),
             "etiqueta Anuncio: {texts:?}"
@@ -742,7 +759,7 @@ mod tests {
         line.system_text = Some(crate::chat::format_notice(line.notice.as_ref().unwrap()));
 
         let shapes = render_notice_shapes(&line, 320.0);
-        let crown = find_text_shape(&shapes, "👑");
+        let crown = find_text_shape(&shapes, "👑\u{FE0E}");
         let author = find_text_shape(&shapes, "janpar7");
         let sub = find_text_shape(&shapes, "se ha suscrito con Prime.");
 

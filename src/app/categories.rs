@@ -268,7 +268,7 @@ impl App {
             widgets::search_field(
                 ui,
                 &mut self.categories.search.input,
-                "🔍",
+                "🔍\u{FE0E}",
                 "Buscar categorías",
                 SEARCH_WIDTH,
             );

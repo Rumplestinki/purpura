@@ -692,15 +692,15 @@ impl App {
         let focused = i == self.focused;
         let (icon, color, tip) = if focused {
             (
-                "🔊",
+                "🔊\u{FE0E}",
                 style::accent(),
                 "Sonido principal: también su chat y sus controles",
             )
         } else if self.audible(i) {
-            ("🔊", style::TEXT, "Dejar de escuchar este directo")
+            ("🔊\u{FE0E}", style::TEXT, "Dejar de escuchar este directo")
         } else {
             (
-                "🔇",
+                "🔇\u{FE0E}",
                 style::TEXT_FAINT,
                 "Escuchar también este directo, sin quitar el principal",
             )
@@ -773,10 +773,10 @@ impl App {
                 .filter(|&j| j != i && self.audible(j))
                 .count();
             if audible > 0 {
-                ui.label(widgets::dim(format!("🔊 +{audible}")).size(12.0))
+                ui.label(widgets::dim(format!("🔊\u{FE0E} +{audible}")).size(12.0))
                     .on_hover_text(format!(
                         "{audible} de los otros {others} directos también suenan; se \
-                         silencian desde su 🔊 al volver al mosaico"
+                         silencian desde su 🔊\u{FE0E} al volver al mosaico"
                     ));
             }
             return;
@@ -905,11 +905,12 @@ impl HeaderInfo {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| t.label());
         let detail = match live {
-            Some(s) if s.game_name.is_empty() => {
-                Some(format!("👤 {}", helix::compact_number(s.viewer_count)))
-            }
+            Some(s) if s.game_name.is_empty() => Some(format!(
+                "👤\u{FE0E} {}",
+                helix::compact_number(s.viewer_count)
+            )),
             Some(s) => Some(format!(
-                "{} · 👤 {}",
+                "{} · 👤\u{FE0E} {}",
                 s.game_name,
                 helix::compact_number(s.viewer_count)
             )),

@@ -59,7 +59,7 @@ impl App {
                     if self.followed_live.is_empty() {
                         widgets::empty_state(
                             ui,
-                            "🌙",
+                            "🌙\u{FE0E}",
                             "Ninguno de tus canales está en directo",
                             "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
                         );
@@ -144,7 +144,7 @@ impl App {
                     if live.is_empty() {
                         widgets::empty_state(
                             ui,
-                            "🌙",
+                            "🌙\u{FE0E}",
                             "Ninguno de tus canales está en directo",
                             "Te avisaremos cuando empiecen. Mientras tanto, mira qué hay en Explorar.",
                         );
@@ -182,7 +182,7 @@ impl App {
                     widgets::centered(ui, style::CONTENT_MAX_W, |ui| {
                         widgets::empty_state(
                             ui,
-                            "👥",
+                            "👥\u{FE0E}",
                             "Aún no sigues a ningún canal",
                             "Los canales que sigas aparecerán aquí.",
                         );

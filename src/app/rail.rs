@@ -41,9 +41,9 @@ pub(super) fn live_menu(
             ),
             (
                 if muted {
-                    "🔔 Activar avisos"
+                    "🔔\u{FE0E} Activar avisos"
                 } else {
-                    "🔕 Silenciar avisos"
+                    "🔕\u{FE0E} Silenciar avisos"
                 },
                 SideAction::ToggleMute(login.to_string()),
             ),
