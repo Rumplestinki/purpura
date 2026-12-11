@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::categories::CategoriesEvent;
 use super::following_extra::FollowingExtraEvent;
 use super::home::HomeEvent;
 use super::install_ui::InstallEvent;
@@ -103,11 +104,13 @@ pub enum Event {
     TwitchEmotes(String, Vec<helix::TwitchEmote>),
     /// Datos de la sección «Acerca de» de un canal.
     About(String, Result<crate::channel_about::ChannelAbout, String>),
-    TopGames(Result<Vec<helix::Game>, String>),
+    TopGames(Result<helix::Paged<helix::Game>, String>),
     Streams {
         key: String,
-        result: Result<Vec<helix::Stream>, String>,
+        result: Result<helix::Paged<helix::Stream>, String>,
     },
+    /// Búsqueda de categorías y páginas siguientes de categorías y de sus directos.
+    Categories(CategoriesEvent),
     Search {
         query: String,
         result: Result<Vec<helix::ChannelResult>, String>,
@@ -277,8 +280,9 @@ impl App {
             Event::TopGames(r) => {
                 self.home.top_games_refreshing = false;
                 match r {
-                    Ok(g) => {
-                        self.top_games = Loadable::Ready(g);
+                    Ok(page) => {
+                        self.categories.top_loaded(page.next);
+                        self.top_games = Loadable::Ready(page.items);
                         self.home.top_games_at = Some(Instant::now());
                     }
                     Err(e) => {
@@ -291,6 +295,7 @@ impl App {
                 }
             }
             Event::Streams { key, result } => self.handle_streams_loaded(key, result),
+            Event::Categories(ev) => self.handle_categories_event(ev),
             Event::Search { query, result } => {
                 if self.search.0 == query {
                     self.search.1 = match result {
@@ -403,9 +408,15 @@ impl App {
         self.prune_avatars();
     }
 
-    fn handle_streams_loaded(&mut self, key: String, result: Result<Vec<helix::Stream>, String>) {
+    fn handle_streams_loaded(
+        &mut self,
+        key: String,
+        result: Result<helix::Paged<helix::Stream>, String>,
+    ) {
         match result {
-            Ok(list) => {
+            Ok(page) => {
+                self.categories.streams_loaded(&key, page.next);
+                let list = page.items;
                 self.request_avatars(list.iter().map(|s| s.user_id.clone()).collect());
                 self.streams.insert(key.clone(), Loadable::Ready(list));
                 self.streams_cache.record(key, Instant::now());
@@ -425,6 +436,7 @@ impl App {
             feeds::MAX_APP_CACHE_ENTRIES,
             &protected,
         );
+        self.categories.retain_streams(&self.streams);
     }
 
     fn handle_channel_page_loaded(
