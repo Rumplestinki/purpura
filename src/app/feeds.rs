@@ -507,7 +507,7 @@ impl App {
         self.home.top_games_refreshing = true;
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
-            let r = h.top_games().await.map_err(|e| format!("{e:#}"));
+            let r = h.top_games(None).await.map_err(|e| format!("{e:#}"));
             b.send(Event::TopGames(r));
         });
     }
@@ -516,10 +516,15 @@ impl App {
         begin_load_entry(&mut self.streams, &mut self.streams_cache, &key);
         let (b, h) = (self.bridge.clone(), self.helix.clone());
         self.bridge.spawn(async move {
-            let result = h
-                .top_streams(game_id.as_deref(), language.as_deref())
-                .await
-                .map_err(|e| format!("{e:#}"));
+            // Los de una categoría traen cursor para pedir más al bajar.
+            let result = match game_id.as_deref() {
+                Some(id) => h.category_streams(id, language.as_deref(), None).await,
+                None => h
+                    .top_streams(None, language.as_deref())
+                    .await
+                    .map(helix::Paged::last),
+            }
+            .map_err(|e| format!("{e:#}"));
             b.send(Event::Streams { key, result });
         });
     }

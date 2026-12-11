@@ -284,7 +284,10 @@ pub struct BadgeSet {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct Page<T> {
+    /// `/search/categories` manda `null` cuando no hay resultados.
+    #[serde(deserialize_with = "null_as_default")]
     data: Vec<T>,
     #[serde(default)]
     pagination: Pagination,
@@ -293,6 +296,43 @@ struct Page<T> {
 #[derive(Debug, Default, Deserialize)]
 struct Pagination {
     cursor: Option<String>,
+}
+
+/// Una página de una lista y el cursor de la siguiente (`None` si era la última).
+#[derive(Debug, Clone)]
+pub struct Paged<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+impl<T> From<Page<T>> for Paged<T> {
+    fn from(page: Page<T>) -> Self {
+        let next = page
+            .pagination
+            .cursor
+            .filter(|c| !c.is_empty() && !page.data.is_empty());
+        Self {
+            items: page.data,
+            next,
+        }
+    }
+}
+
+impl<T> Paged<T> {
+    /// Lista sin más páginas.
+    pub fn last(items: Vec<T>) -> Self {
+        Self { items, next: None }
+    }
+}
+
+/// Elementos por página en las listas que cargan más al bajar (el máximo de Helix).
+const PAGE_SIZE: usize = 100;
+
+/// `/search/categories` da la carátula con un tamaño fijo (52×72) en lugar de la plantilla de
+/// `/games/top`: se convierte en plantilla para pedirla al mismo tamaño que las demás.
+fn with_box_art_template(mut game: Game) -> Game {
+    game.box_art_url = game.box_art_url.replace("-52x72.", "-{width}x{height}.");
+    game
 }
 
 #[derive(Clone)]
@@ -455,6 +495,19 @@ impl Helix {
         query: &[(&str, String)],
     ) -> anyhow::Result<Vec<T>> {
         Ok(self.get_page(path, query).await?.data)
+    }
+
+    /// Una página de la lista, a partir del cursor `after`.
+    async fn get_paged<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        mut query: Vec<(&str, String)>,
+        after: Option<&str>,
+    ) -> anyhow::Result<Paged<T>> {
+        if let Some(after) = after {
+            query.push(("after", after.to_string()));
+        }
+        Ok(self.get_page(path, &query).await?.into())
     }
 
     /// Recorre varias páginas hasta `max_items`.
@@ -672,8 +725,40 @@ impl Helix {
         self.get_list("/streams", &query).await
     }
 
-    pub async fn top_games(&self) -> anyhow::Result<Vec<Game>> {
-        self.get_list("/games/top", &[("first", "60".into())]).await
+    /// Página de las categorías más vistas, a partir del cursor `after`.
+    pub async fn top_games(&self, after: Option<&str>) -> anyhow::Result<Paged<Game>> {
+        let query = vec![("first", PAGE_SIZE.to_string())];
+        self.get_paged("/games/top", query, after).await
+    }
+
+    /// Página de las categorías cuyo nombre coincide con `text`.
+    pub async fn search_categories(
+        &self,
+        text: &str,
+        after: Option<&str>,
+    ) -> anyhow::Result<Paged<Game>> {
+        let query = vec![
+            ("query", text.to_string()),
+            ("first", PAGE_SIZE.to_string()),
+        ];
+        let page = self
+            .get_paged::<Game>("/search/categories", query, after)
+            .await?;
+        Ok(Paged {
+            items: page.items.into_iter().map(with_box_art_template).collect(),
+            next: page.next,
+        })
+    }
+
+    /// Página de los directos de una categoría, a partir del cursor `after`.
+    pub async fn category_streams(
+        &self,
+        game_id: &str,
+        language: Option<&str>,
+        after: Option<&str>,
+    ) -> anyhow::Result<Paged<Stream>> {
+        let query = top_streams_query_with_limit(Some(game_id), language, PAGE_SIZE);
+        self.get_paged("/streams", query, after).await
     }
 
     pub async fn search_channels(&self, text: &str) -> anyhow::Result<Vec<ChannelResult>> {
@@ -1109,6 +1194,50 @@ mod tests {
                 .expect("json");
         assert_eq!(p.data.len(), 1);
         assert!(p.pagination.cursor.is_none());
+    }
+
+    fn paged(json: &str) -> Paged<Game> {
+        serde_json::from_str::<Page<Game>>(json)
+            .expect("json")
+            .into()
+    }
+
+    #[test]
+    fn paged_reads_the_cursor_of_the_next_page() {
+        let p = paged(r#"{"data":[{"id":"1","name":"Chess"}],"pagination":{"cursor":"abc"}}"#);
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.next.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn paged_without_cursor_is_the_last_page() {
+        for json in [
+            r#"{"data":[{"id":"1","name":"Chess"}]}"#,
+            r#"{"data":[{"id":"1","name":"Chess"}],"pagination":{}}"#,
+            r#"{"data":[{"id":"1","name":"Chess"}],"pagination":{"cursor":""}}"#,
+            // Una página vacía con cursor no lleva a ninguna parte.
+            r#"{"data":[],"pagination":{"cursor":"abc"}}"#,
+            // La búsqueda de categorías sin resultados llega con `data` a null.
+            r#"{"data":null}"#,
+        ] {
+            assert_eq!(paged(json).next, None, "{json}");
+        }
+    }
+
+    #[test]
+    fn search_category_box_art_becomes_a_template() {
+        let g = |url: &str| Game {
+            id: "1".into(),
+            name: "Chess".into(),
+            box_art_url: url.into(),
+        };
+        let found = with_box_art_template(g("https://x/ttv-boxart/743-52x72.jpg"));
+        assert_eq!(
+            found.box_art(188, 250),
+            "https://x/ttv-boxart/743-188x250.jpg"
+        );
+        let top = with_box_art_template(g("https://x/743-{width}x{height}.jpg"));
+        assert_eq!(top.box_art(188, 250), "https://x/743-188x250.jpg");
     }
 
     fn test_session(access: &str, refresh: Option<&str>) -> auth::Session {

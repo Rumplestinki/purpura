@@ -487,6 +487,9 @@ pub fn search_field(
                         .id(id)
                         .frame(egui::Frame::NONE)
                         .hint_text(hint)
+                        // El texto a la altura del icono, no pegado arriba de la fila.
+                        .align(egui::Align2::LEFT_CENTER)
+                        .min_size(egui::vec2(0.0, ui.available_height()))
                         .desired_width(ui.available_width());
                     ui.add(edit)
                 },
@@ -1159,6 +1162,29 @@ mod tests {
         });
         // Una fila: interior + márgenes y borde + separación con el siguiente widget.
         assert!(height <= SEARCH_MAX_H + 12.0, "alto {height}");
+    }
+
+    #[test]
+    fn search_field_text_is_level_with_its_icon() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            search_field(ui, &mut text, "🔍", "Buscar", 300.0);
+        });
+        out.textures_delta.clear();
+        let center = |wanted: &str| {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => {
+                        Some(t.pos.y + t.galley.size().y / 2.0)
+                    }
+                    _ => None,
+                })
+                .expect("texto pintado")
+        };
+        let (icon, hint) = (center("🔍"), center("Buscar"));
+        assert!((icon - hint).abs() <= 1.0, "icono {icon}, texto {hint}");
     }
 
     /// Regresión: el campo con marco medía 2 px más que el espacio dado y la barra lateral
